@@ -1,0 +1,14 @@
+# 密钥与运行期产物：永远不要提交
+.env
+.cache/
+logs/
+__pycache__/
+*.pyc
+.dsh-bridge-fallback/
+.proxy/
+*.zip
+*.png
+*.log
+
+# 桌面快捷方式用的图标保留（很小）
+!*.ico

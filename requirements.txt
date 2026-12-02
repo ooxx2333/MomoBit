@@ -1,0 +1,5 @@
+# 运行时依赖（Python 3.14 / Windows）
+# 装到系统 Python 的 user site，不要在 DSH 工作区里建 venv（会继承 Low IL，见 README 第四节）：
+#   C:\Python314\python.exe -m pip install --user -r requirements.txt
+lark-oapi>=1.7.5,<2
+websockets>=11,<16

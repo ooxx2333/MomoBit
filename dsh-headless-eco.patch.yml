@@ -1,0 +1,18 @@
+# 省电档（预算用到 80% 之后自动切到这个）：
+# 同样用桌面端登录的 DeepSeek 账号，但把推理强度降到 low，
+# 少了长思考链，token 消耗和耗时都会明显下降，答案会更短更直接。
+- insert:
+    - id: credentials
+      name: "@deepseek-ai/dsh-credentials-local"
+    - id: authorization
+      name: "@deepseek-ai/dsh-authorization"
+    - id: deepseek-account
+      name: "@deepseek-ai/dsh-deepseek-account"
+    - id: llm-deepseek-account
+      name: "@deepseek-ai/dsh-llm-deepseek-account"
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-account
+    model: deepseek-flash
+    reasoningEffort: low
