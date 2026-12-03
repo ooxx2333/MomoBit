@@ -171,7 +171,8 @@ def auth_help() -> str:
         f"后台已经配好了重定向地址 {OAUTH_REDIRECT}，你不用再改任何设置。\n"
         "在浏览器打开下面这个链接（1 小时内有效），点「同意」就行：\n"
         f"{url}\n\n"
-        "页面显示「✅ 授权成功」就好了，回我一句，我马上试订一间给你看。" + tail
+        "页面显示「✅ 授权成功」就好了——之后你说订哪间，会议就直接记在你自己日历里。"
+        "（我不会自己乱订房间，你说一句才动。）" + tail
     )
 
 
@@ -855,9 +856,8 @@ def handle_text(text: str) -> str:
     cands = list(rooms[:4]) + _fallback_rooms(rooms)[:4]
     # 订会议室必须用**你本人**的身份：没有授权就明说，绝不静默记到 MomoBit 名下
     if not user_mode():
-        return ("⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n"
-                "先发一句「/授权」，在电脑浏览器里点一下同意，之后我订的会议就都在你自己的日历里，"
-                "组织者也是你。")
+        return ("⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n\n"
+                + auth_help())
     tried, last = [], None
     for r in cands:
         try:
