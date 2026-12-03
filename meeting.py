@@ -58,19 +58,41 @@ OPEN_HOUR = int(os.environ.get("ROOM_BOOK_OPEN_HOUR", "7"))
 # --------------------------------------------------------------- 基础工具
 class _Cal:
     """有用户授权就用**用户身份**动日历（会议归你、你就是组织者），
-    会议室目录等非日历接口仍走机器人身份（用户 token 没有机房权限）。"""
+    会议室目录等非日历接口仍走机器人身份（用户 token 没有机房权限）。
+
+    重要：日历接口**绝不**静默降级到机器人身份。以前取不到 user token 时会
+    悄悄用 tenant token 建日程，结果会议挂在 MomoBit 名下（用户在家遇到的就是这个），
+    现在直接报 NO_USER_TOKEN，让上层提示去授权。"""
 
     def __init__(self) -> None:
         from feishu_client import FeishuClient
 
         self.fs = FeishuClient.from_env()
+        self._user: str | None = None
+        self._resolve_user()
+
+    def _resolve_user(self) -> str | None:
         try:
-            self.user = self.fs.user_token()
+            self._user = self.fs.user_token()  # 过期会自动用 refresh_token 续
         except Exception:  # noqa: BLE001
-            self.user = None
+            self._user = None
+        return self._user
+
+    @property
+    def user(self) -> str | None:
+        """每次都重新确认（token 可能刚被别处刷新/过期），不要缓存死在实例上。"""
+        return self._user or self._resolve_user()
 
     def _call(self, method: str, path: str, **kw):
-        if self.user and path.startswith("/open-apis/calendar/"):
+        if path.startswith("/open-apis/calendar/"):
+            if not self.user:
+                from feishu_client import FeishuError
+
+                raise FeishuError(
+                    "NO_USER_TOKEN",
+                    "没有拿到你本人的授权，这么订会把会议记在 MomoBit 名下——先发 /授权 让我用你的身份订",
+                    path=path,
+                )
             return self.fs._call_user(method, path, **kw)
         return self.fs._call(method, path, **kw)
 
@@ -831,23 +853,30 @@ def handle_text(text: str) -> str:
                 f"{opens.strftime('%H%M%S')} 订 {text}」就行。")
     title = _clean_title(text)
     cands = list(rooms[:4]) + _fallback_rooms(rooms)[:4]
+    # 订会议室必须用**你本人**的身份：没有授权就明说，绝不静默记到 MomoBit 名下
+    if not user_mode():
+        return ("⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n"
+                "先发一句「/授权」，在电脑浏览器里点一下同意，之后我订的会议就都在你自己的日历里，"
+                "组织者也是你。")
     tried, last = [], None
     for r in cands:
-        res = book(r, start, end, title=title)
+        try:
+            res = book(r, start, end, title=title)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "NO_USER_TOKEN" in msg or "没有拿到你本人的授权" in msg:
+                return ("⚠ 你的授权刚好过期了（或者刷新失败），这次没订——不然会议会挂在我名下。\n"
+                        "发一句「/授权」重新点一下就好。")
+            return f"❌ 订的时候出错了：{type(exc).__name__} {msg[:120]}"
         tried.append(room_label(r))
         if res["ok"]:
             extra = ""
             if len(tried) > 1:
                 extra = f"\n（前面 {'、'.join(tried[:-1])} 这个时段被占了）"
-            whose = (
-                "在你的飞书日历里（你能直接看到、能邀请人）"
-                if user_mode()
-                else "在我的日历里；发 /授权 可以改记到你自己的日历"
-            )
             return (f"✅ 订好了：{res['label']}\n"
                     f"时间：{_fmt_when(start, end)}"
                     + f"{extra}\n打开：{res['link']}\n"
-                    f"这条会议记{whose}\n"
+                    "这条会议记在你的飞书日历里（组织者是你本人，你能直接改时间、拉人）\n"
                     "要改时间或取消，说一声。")
         last = res
     hint = ""

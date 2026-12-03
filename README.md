@@ -692,6 +692,13 @@ python oauth.py --status   # 看还剩几天
 > 需开启：`calendar:calendar`、`calendar:calendar.event:create`、`calendar:calendar.event:update`、
 > `offline_access`；会议室目录仍用 `vc:room:readonly`（租户身份，用户 token 没这个权限）。
 
+> **没有授权就绝不订房**（2026-12-03 修）：以前 `_Cal` 取不到 user token 时会
+> **静默降级**成机器人身份，结果会议挂在 MomoBit 名下（用户在家那份就是这么中招的）。
+> 现在所有 `/open-apis/calendar/...` 调用都强制要求用户 token，取不到直接抛
+> `NO_USER_TOKEN`，回复变成「先发 /授权」，`_Cal::user` 也改成每次调用重新确认
+> （token 在别处刚续期/过期都能立刻反映），不会把 `None` 缓存死在一个实例上。
+
+
 ## 十一、代发消息（帮我把话转给同事）
 
 在飞书里直接说人话，桥接**本地拦截**，不走 agent（agent 没有人际关系，也不该随便发消息）：
