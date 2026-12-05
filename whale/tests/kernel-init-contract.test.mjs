@@ -1,6 +1,7 @@
-// R5：Kernel 共享初始化接入契约测试（KI-1…KI-6）
-// 覆盖：PRAGMA 读回、guard 触发器、并发首建、busy_timeout 恢复、旧库升级/锁冲突、初始化失败错误形状。
-// 子进程由 kernel-init-child.mjs 提供；不使用自定义小预算绕过 INIT_BUDGET_MS。
+// R5/R6/R7：Kernel 共享初始化接入契约测试（KI-1…KI-10）
+// 覆盖：PRAGMA 读回、guard 触发器、并发首建、busy_timeout 恢复、旧库升级/锁冲突、初始化失败错误形状、
+// begin/checkpoint/archiveWrite deadline 争用、open 阶段失败。子进程由 kernel-init-child.mjs 提供；
+// 不使用自定义小预算绕过 INIT_BUDGET_MS。
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -82,8 +83,13 @@ await test('KI-2 begin 结束后 busy_timeout 恢复 5000（成功/租约/归档
   assert.equal(readBusyTimeout(k._raw), 5000)
   // gate 层面的超时（stage='gate'）：外部租约占住 gate，tx 在 gate 队列里耗尽 deadline。
   // begin 层面的超时由 KI-7 用真实外部进程持锁覆盖，不再用 lock() 冒充。
+  // 下界证明是等满 deadline，而不是 gate 立即拒绝。
   const lease2 = await k.lock()
+  const tGate = Date.now()
   await assert.rejects(() => k.tx(s => { s.count = 99 }), e => e.code === 'MEMORY_DB_BUSY' && e.info?.stage === 'gate')
+  const gateElapsed = Date.now() - tGate
+  assert.ok(gateElapsed >= 3000, `gate 应等满 deadline 再拒绝：${gateElapsed}ms`)
+  assert.ok(gateElapsed <= OP_DEADLINE_MS + 1500, `gate 超时不应超过 op deadline 太多：${gateElapsed}ms`)
   assert.equal(readBusyTimeout(k._raw), 5000)
   await lease2.release()
   k.close()
@@ -231,6 +237,7 @@ await test('KI-6 初始化失败错误形状：KERNEL_INIT_FAILED + stage + caus
   assert.equal(f.causeCode, 'ERR_SQLITE_ERROR', 'driver 原始码必须原样透出')
   assert.equal(typeof f.cause, 'string', 'info.cause 必须是可观测的字符串')
   assert.match(f.cause, /no such column/, 'info.cause 保留原始错误文本')
+  assert.ok(!f.cause.startsWith('初始化失败'), 'info.cause 不得混入 KERNEL_INIT_FAILED 的包装 message')
   assert.ok(f.elapsedMs < 3000, `确定性失败应立即返回：${f.elapsedMs}ms`)
 })
 
@@ -296,7 +303,13 @@ await test('KI-9 archiveWrite 争用：外部持锁时以 archive stage 超时�
     const elapsed = Date.now() - t0
     assert.ok(elapsed >= 3500 && elapsed <= 6000, `archiveWrite 应在 op deadline 附近超时：${elapsed}ms`)
     assert.equal(readBusyTimeout(k._raw), 5000, 'archiveWrite 失败后必须恢复契约 busy_timeout')
-    // 失败发生在 begin 之前已写文件，因此会留下孤儿文件；此处不断言文件不存在，只清理临时目录。
+    // 已知行为（A 阶段改为临时文件/rename）：archiveWrite 在 begin 之前就写了文件，失败会留下孤儿文件；
+    // 但 DB 里不得出现 a-lock 的任何行（archives / archive_items 均为 0）。
+    const archRows = k._raw.prepare("SELECT COUNT(*) AS c FROM archives WHERE name = 'a-lock'").get().c
+    const itemRows = k._raw.prepare("SELECT COUNT(*) AS c FROM archive_items WHERE archive_name = 'a-lock'").get().c
+    assert.equal(archRows, 0, '失败的归档不得留下 archives 行')
+    assert.equal(itemRows, 0, '失败的归档不得留下 archive_items 行')
+    assert.equal(fs.existsSync(path.join(dir, 'archives', 'a-lock.json')), true, '当前实现会在 begin 前留下孤儿文件（已知风险，A 阶段修）')
   } finally {
     await stopChild(holder)
   }
@@ -322,4 +335,4 @@ await test('KI-10 open 失败：momo.sqlite 为目录时 KERNEL_INIT_FAILED stag
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-console.log(`\nR6 Kernel 初始化契约全部通过：${results.length} 项`)
+console.log(`\nKernel 初始化契约全部通过：${results.length} 项（KI-1…KI-10）`)
