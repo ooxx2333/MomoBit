@@ -18,6 +18,7 @@
 | `tools/lib/life-store.mjs` | `tx()` 改为委托 Kernel | 抽取持久化，业务逻辑保留 |
 | `tests/kernel-atomic-parity.test.mjs` | 新增 | 原子写/归档 digest/锁重试/锁后预算/no-op 投影 |
 | `tests/kernel-s1-acceptance.test.mjs` | 新增 | S1-1…S1-8 |
+| `tests/kernel-s1-legacy-parity.test.mjs` | 新增 | 旧版 `c21de62` 与新版字节级对照（state/checkpoint 逐字节 + SHA-256） |
 | `docs/phase22/` | 新增 | 方案、验收日志、本报告 |
 
 ## 三、测试矩阵
@@ -31,7 +32,8 @@
 | S1-5 | 投影失败后权威 checkpoint 仍为新值 | 失败反向污染 |
 | S1-6 | 子进程持锁 → 父进程等待 ≥250ms 后提交；锁后预算第 4 次检查抛错；随后正常事务成功 | 假并发、检查点缺失、锁泄漏 |
 | S1-7 | afterMutate 抛错 → checkpoint 字节不变 | 归档失败仍提交 |
-| S1-8 | 两个独立目录逐字节相同 | 序列化漂移 |
+| S1-8a | 两个独立目录逐字节相同（新版自确定性） | 序列化漂移 |
+| S1-8b | 旧版 `c21de62` vs 新版 `0070ef7` 字节级一致（state/checkpoint/SHA256） | 接线后持久化漂移 |
 
 ## 四、三轮回归
 
