@@ -94,6 +94,20 @@ export function createJsonKernel(opts) {
         }
         if (afterMutate) await afterMutate(state)
         if (JSON.stringify(state) === before && fs.existsSync(checkpointFile)) {
+          // 与旧 life-store.tx() 一致：业务数据无变化时，若兼容投影丢失/落后于权威状态，也要修复
+          let projectionRevision
+          try {
+            projectionRevision = JSON.parse(fs.readFileSync(file, 'utf8')).revision
+          } catch (e) {
+            if (e.code !== 'ENOENT') throw e
+          }
+          if (projectionRevision !== state.revision) {
+            try {
+              atomicJson(file, state)
+            } catch (e) {
+              if (!projectionOptional) throw e
+            }
+          }
           return afterCommit ? afterCommit(value) : value
         }
         state.revision = (state.revision ?? 0) + 1

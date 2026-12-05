@@ -27,7 +27,17 @@ fs.writeFileSync(checkpointFile, JSON.stringify({ schema: 1, digest: 'x', state 
 
 const kernel = createJsonKernel({
   dir, file, checkpointFile,
-  readState: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+  readState: () => {
+    // 与 createLifePersistence 一致：以 revision 更高的一方（checkpoint）为权威
+    const cp = JSON.parse(fs.readFileSync(checkpointFile, 'utf8'))
+    try {
+      const st = JSON.parse(fs.readFileSync(file, 'utf8'))
+      return (cp.state?.revision ?? -1) >= (st.revision ?? -1) ? cp.state : st
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e
+      return cp.state
+    }
+  },
   project: () => {},
 })
 
@@ -98,6 +108,42 @@ await assert.rejects(() => kernel.tx(s => s, { checkOperation: () => { throw err
   const recovered = await kernel.tx(s => { s.events.push({ id: 'after-budget-failure' }); return { ok: true } })
   assert.deepEqual(recovered, { ok: true })
   assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).events.some(e => e.id === 'after-budget-failure'), 'LOCK_LEAKED_AFTER_BUDGET_FAILURE')
+}
+
+
+// 9. no-op 早退时的投影修复（state.json 丢失 / 落后 / 正常 / projectionOptional）
+{
+  const noop = async (projectionOptional = false) =>
+    kernel.tx(() => undefined, { projectionOptional })
+
+  // 9.1 投影丢失 → 修复
+  fs.rmSync(file, { force: true })
+  await noop()
+  assert.ok(fs.existsSync(file), 'PROJECTION_NOT_RESTORED')
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).revision, JSON.parse(fs.readFileSync(checkpointFile, 'utf8')).state.revision)
+
+  // 9.2 投影落后 → 修复
+  const authoritative = JSON.parse(fs.readFileSync(checkpointFile, 'utf8')).state.revision
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), revision: authoritative - 1 }) + '\n')
+  await noop()
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).revision, authoritative, 'BEHIND_PROJECTION_NOT_REPAIRED')
+
+  // 9.3 投影正常 → 不重写（字节不变）
+  const beforeBytes = fs.readFileSync(file, 'utf8')
+  await noop()
+  assert.equal(fs.readFileSync(file, 'utf8'), beforeBytes, 'HEALTHY_PROJECTION_REWRITTEN')
+
+  // 9.4 修复失败：projectionOptional=false 必须抛，true 放行
+  const origRename = fs.renameSync
+  fs.renameSync = () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }) }
+  try {
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), revision: authoritative - 1 }) + '\n')
+    await assert.rejects(() => noop(false), /EACCES/, 'PROJECTION_FAILURE_NOT_THROWN')
+    assert.doesNotReject(() => noop(true), 'PROJECTION_OPTIONAL_NOT_TOLERATED')
+  } finally {
+    fs.renameSync = origRename
+    await noop()
+  }
 }
 
 fs.rmSync(home, { recursive: true, force: true })
