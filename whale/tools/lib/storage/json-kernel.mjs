@@ -82,6 +82,8 @@ export function createJsonKernel(opts) {
       }
       if (!release) throw lastError ?? new Error('LOCK_UNAVAILABLE')
       try {
+        // 旧 life-store.tx()：拿到锁后再校验一次预算（锁等待期间预算可能已耗尽）
+        if (checkOperation) checkOperation()
         const state = readState()
         const before = JSON.stringify(state)
         const value = mutator(state)

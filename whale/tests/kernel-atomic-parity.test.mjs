@@ -77,5 +77,23 @@ assert.equal(rejected, false, 'UNHANDLED_REJECTION')
 const err = new Error('BUDGET_EXCEEDED')
 await assert.rejects(() => kernel.tx(s => s, { checkOperation: () => { throw err } }), /BUDGET_EXCEEDED/)
 
+
+// 8. 锁后预算校验：等待锁期间预算失效，拿到锁后必须拒绝执行 mutator
+{
+  const release2 = await acquireProcessLock(file)
+  const deadline = Date.now() + 100
+  let mutatorRuns = 0
+  setTimeout(release2, 120)
+  await assert.rejects(
+    () => kernel.tx(s => { mutatorRuns += 1; s.events.push({ id: 'late' }) }, {
+      checkOperation: () => { if (Date.now() >= deadline) throw new Error('BUDGET_AFTER_LOCK') },
+    }),
+    /BUDGET_AFTER_LOCK/,
+  )
+  assert.equal(mutatorRuns, 0, 'MUTATOR_RAN_WITH_EXHAUSTED_BUDGET')
+  const finalState = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.ok(!finalState.events.some(e => e.id === 'late'), 'LATE_EVENT_PERSISTED')
+}
+
 fs.rmSync(home, { recursive: true, force: true })
 console.log('kernel 字节级对照通过')
