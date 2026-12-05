@@ -11,7 +11,7 @@ import {createScopedDelivery} from './scoped-delivery.js'
 import {stickerHint} from '../tools/lib/stickers.mjs'
 import { lifeStore, threadKey } from '../tools/lib/life-runtime.mjs'
 import { runtimeContext as memoryRuntimeContext } from '../tools/lib/memory-api.mjs'
-import { loadPersona } from '../tools/lib/persona.mjs'
+import { loadPersona, loadPersonaCached } from '../tools/lib/persona.mjs'
 import { lifeConfig } from '../tools/lib/life-config.mjs'
 import { createSessionDelivery, isUnconfirmedDelivery } from './session-delivery.js'
 import {deliveryStatus, updateDelivery, readDeliveries} from './delivery-state.js'
@@ -404,10 +404,18 @@ function initializeScheduler(ctx, opts, health) {
     // ── 身份注入（2026-10-19）────────────────────────────────────
     //   设置页「她是谁」那三个字段以前只是存着，没有任何代码读 ✗
     //   现在每次叫醒她，把这段塞到提示最前面 → 她真的按配置称呼自己/主人 ✓
+    //
+    // 阶段 1.1 修复：
+    //   · 人格文本按「文件 mtime+size」缓存（loadPersonaCached），一次投递里只真正读一次盘
+    //     （contextGeneration 会被调 2–3 次）；
+    //   · personaBlock / contextGeneration 都先过 personaTextNow() → 核心人格缺失一律 PERSONA_MISSING，
+    //     affect/diary 等子路径也不再有「静默无人格」的旁路。
+    const personaTextNow = () => loadPersonaCached({ scene: 'bili' })
     const personaBlock = () => {
       let cfg = {}
       cfg = readCfgNow()
       const p = cfg.persona ?? {}
+      personaTextNow() // 强制核心人格存在（缺失抛 PERSONA_MISSING），并顺带预热缓存
       const bits = []
       if (p.name) bits.push(`你是「${p.name}」`)
       if (p.ownerTitle) bits.push(`称用户「${p.ownerTitle}」`)
@@ -450,7 +458,7 @@ function initializeScheduler(ctx, opts, health) {
     },contextGeneration:()=>{
       const cfg=readCfgNow()
       let personaText=''
-      try { personaText=loadPersona({scene:'bili'}).text.slice(0,20000) } catch(error) {
+      try { personaText=personaTextNow().slice(0,20000) } catch(error) {
         // 阶段 1.1：核心人格缺失是明确失败，不再静默当作「没有人设」继续跑
         diagnose('persona',error)
         throw error

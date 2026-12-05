@@ -131,6 +131,28 @@ export function migrateLegacyPersona() {
   return { migrated: true, from: legacy.path, path: CORE_PATH, backup: fs.existsSync(backup) ? backup : '' }
 }
 
+/**
+ * 带缓存的取人格（阶段 1.1 修复）：同一份文件在 mtime+size 不变时只真正读一次。
+ * 缺失核心人格时抛 PersonaError(PERSONA_MISSING) —— 所有投递子路径都走这里，不再有旁路。
+ */
+let personaCache = { sig: '', text: '' }
+export function loadPersonaCached({ scene = 'bili' } = {}) {
+  let sig = ''
+  try {
+    const st = fs.statSync(CORE_PATH)
+    sig = st.mtimeMs + ':' + st.size
+  } catch { sig = '' }
+  if (sig && personaCache.sig === sig && personaCache.scene === scene) return personaCache.text
+  const loaded = loadPersona({ scene })
+  personaCache = { sig, scene, text: loaded.text }
+  return loaded.text
+}
+
+/** 清缓存（测试用：模拟文件变化）。 */
+export function resetPersonaCache() {
+  personaCache = { sig: '', scene: '', text: '' }
+}
+
 /** 人格体检：给 `memory persona` 用。 */
 export function personaStatus() {
   const core = loadCore()

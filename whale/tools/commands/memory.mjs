@@ -67,12 +67,16 @@ try {
       scan: !flag('no-scan'),
       sinceDays: Number(flat('since') ?? 7) || 7,
       dry: flag('dry'),
+      rebuildLedger: flag('rebuild-ledger'),
     })
     if (flag('json')) console.log(JSON.stringify(r, null, 2))
     else {
+      if (r.corrupt) console.log(`⚠️ 账本损坏：${r.corrupt.error}；已隔离到 ${r.corrupt.quarantinedTo || '(未隔离)'}`)
+      if (r.pruned?.length) console.log(`账本瘦身：清理 completed ${r.pruned.length} 条`)
       console.log(`镜像修复：补写 ${r.repaired.length} 条，失败 ${r.failed.length} 条，扫描 ${r.scanned} 条${r.dry ? '（dry-run，未写入）' : ''}`)
       for (const x of r.repaired) console.log(`  ✓ ${x.eventId} · ${x.kind} → ${x.target}`)
       for (const x of r.failed) console.log(`  ✗ ${x.eventId} · ${x.error}`)
+      if (r.dry) console.log('（dry-run：账本、日记、MEMORY_INDEX.md 均未改动）')
     }
     if (r.failed.length) process.exit(1)
   } else if (cmd === 'remember') {

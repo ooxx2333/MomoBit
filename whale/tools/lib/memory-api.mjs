@@ -43,7 +43,12 @@ export const SCENE_POLICY = {
 }
 
 export function scenePolicy(scene) {
-  return SCENE_POLICY[String(scene || '')] || SCENE_POLICY.wake
+  const key = String(scene ?? '').trim()
+  if (!key) return { ...SCENE_POLICY.wake, scene: 'wake', known: true }
+  const found = SCENE_POLICY[key]
+  if (found) return { ...found, scene: key, known: true }
+  // 阶段 1.1 修复：未知场景「失败关闭」——按最小可见处理，绝不回退到权限更宽的 wake
+  return { ...SCENE_POLICY['public-reply'], scene: key, known: false }
 }
 
 export class MemoryError extends Error {
@@ -165,21 +170,37 @@ export function context({ scene = 'wake', query = '', budget = 1200, snapshot = 
   const policy = scenePolicy(scene)
   const limit = Math.max(200, Math.min(8000, Number(budget) || 1200))
   const warnings = []
+  if (!policy.known) warnings.push('未知记忆场景「' + policy.scene + '」，已按最小可见处理（不会回退到 wake 的宽权限）')
   let life = store
   if (!life && (policy.experiences || policy.tasks)) {
     try { life = lifeStore() } catch (e) { warnings.push('life 存储不可用：' + e.message) }
   }
 
-  const state = mem.readState()
-  const stateLines = mem.stateLines(state).filter((l) => !/最近一次重要互动/.test(l))
+  // 阶段 1.1 修复：文件读取失败必须给出 warning，不能把「读失败」伪装成「没有记忆」。
+  const probe = (label, file, expect = 'file') => {
+    const r = mem.probeFile(file, { expect })
+    if (r.ok || !r.exists) return r.exists // ENOENT = 确实没有，不警告
+    warnings.push(label + '读取失败（' + (r.error || '原因未知') + '），本分区已跳过')
+    return false
+  }
+  const stateOk = probe('当前状态', mem.STATE_JSON) || probe('当前状态', mem.STATE_MD)
+  const identityOk = probe('身份', mem.IDENTITY)
+  const factsOk = policy.facts ? probe('主人档案', mem.OWNER) : false
+  const tasksOk = policy.tasks ? probe('任务进度', mem.TASKS_DIR, 'dir') : false
+  const diaryOk = policy.diary ? probe('日记', mem.DIARY_DIR, 'dir') : false
+  const styleOk = policy.style ? probe('表达习惯', mem.STYLE_FILE) : false
 
-  const facts = policy.facts
+  const state = stateOk ? mem.readState() : {}
+  const stateLines = mem.stateLines(state).filter((l) => !/最近一次重要互动/.test(l))
+  if (stateOk && state?._recoveredFrom === 'state.md') warnings.push('state.json 缺失或为空，当前状态是从 state.md 投影反推的')
+
+  const facts = factsOk
     ? mem.effectiveFacts(8).map((l) => l.replace(/^\|\s*\[f\d+\]\s*\|\s*/, '- ').replace(/\s*\|\s*/g, ' · ').replace(/\s·\s有效$/, ''))
     : []
 
-  const tasks = policy.tasks ? mem.recentTaskLines(5) : []
-  const diary = policy.diary ? mem.recentDiaryText(2, 8) : ''
-  const style = policy.style ? mem.readStyle(5) : []
+  const tasks = tasksOk ? mem.recentTaskLines(5) : []
+  const diary = diaryOk ? mem.recentDiaryText(2, 8) : ''
+  const style = styleOk ? mem.readStyle(5) : []
 
   let hits = []
   if (policy.experiences && query && life?.search) {
@@ -197,7 +218,7 @@ export function context({ scene = 'wake', query = '', budget = 1200, snapshot = 
   if (snapshotWarning) warnings.push(snapshotWarning)
 
   const sections = []
-  if (policy.identity) sections.push({ title: '【身份】', lines: [mem.identityDigest()] })
+  if (policy.identity) sections.push({ title: '【身份】', lines: [identityOk ? mem.identityDigest() : '（身份文件读取失败，已跳过）'] })
   if (policy.state && stateLines.length) sections.push({ title: '【当前状态】', lines: stateLines })
   if (policy.tasks && tasks.length) sections.push({ title: '【任务进度】', lines: tasks })
   if (policy.facts && facts.length) sections.push({ title: '【主人档案·事实】', lines: facts })

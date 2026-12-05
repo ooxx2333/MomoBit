@@ -21,6 +21,34 @@ function read(file, fallback = '') {
   try { return fs.readFileSync(file, 'utf8') } catch { return fallback }
 }
 
+/**
+ * 阶段 1.1：探测一个文件/目录能否读取，用来区分「确实没有」和「读失败」。
+ *   { exists: false }            → ENOENT，确实没有（正常）
+ *   { exists: true, ok: true }   → 可读
+ *   { exists: true, ok: false }  → 存在但读不了（权限/是目录/占用…），调用方必须给 warning
+ */
+export function probeFile(file, { expect = 'file' } = {}) {
+  let st
+  try {
+    st = fs.statSync(file)
+  } catch (e) {
+    if (e.code === 'ENOENT') return { exists: false, ok: false, error: '' }
+    return { exists: true, ok: false, error: e.code || e.message }
+  }
+  try {
+    if (expect === 'dir') {
+      if (!st.isDirectory()) return { exists: true, ok: false, error: 'ENOTDIR' }
+      fs.readdirSync(file)
+      return { exists: true, ok: true, error: '' }
+    }
+    if (st.isDirectory()) return { exists: true, ok: false, error: 'EISDIR' }
+    fs.readFileSync(file, 'utf8')
+    return { exists: true, ok: true, error: '' }
+  } catch (e) {
+    return { exists: true, ok: false, error: e.code || e.message }
+  }
+}
+
 function write(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, text, 'utf8')

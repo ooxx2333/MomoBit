@@ -56,27 +56,104 @@ function withLedgerLock(fn) {
   try { return fn() } finally { try { fs.rmSync(LOCK_FILE, { force: true }) } catch { /* ignore */ } }
 }
 
-export function loadLedger() {
+const EMPTY_LEDGER = () => ({ schema: 1, entries: {}, corrupt: null })
+const REBUILD_MARKER = LEDGER_FILE + '.rebuild-needed'
+
+function quarantineCorrupt(file, error) {
+  const target = file + '.corrupt-' + Date.now()
   try {
-    const raw = fs.readFileSync(LEDGER_FILE, 'utf8').replace(/^\uFEFF/, '')
-    const json = JSON.parse(raw)
-    return { schema: 1, entries: json.entries && typeof json.entries === 'object' ? json.entries : {} }
-  } catch {
-    return { schema: 1, entries: {} }
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.renameSync(file, target)
+    fs.writeFileSync(REBUILD_MARKER, JSON.stringify({ at: new Date().toISOString(), error: String(error || ''), quarantinedTo: target }) + '\n', 'utf8')
+  } catch (e) {
+    // 隔离失败也不能把损坏文件当成空账本用掉
+    throw ledgerCorrupt(file, '账本损坏且隔离失败：' + e.message)
+  }
+  return { file, error, quarantinedTo: target }
+}
+
+function ledgerCorrupt(file, detail) {
+  const err = new Error('镜像账本损坏，已停止写入以免覆盖证据：' + (detail || file))
+  err.code = 'MEMORY_LEDGER_CORRUPT'
+  err.path = file
+  return err
+}
+
+/**
+ * 读账本。
+ *   · 文件不存在且无重建标记 → 空账本（正常首次启动）
+ *   · 解析失败 → 把坏文件改名隔离（.corrupt-<ts>）并留 .rebuild-needed 标记；
+ *     之后任何写操作都抛 MEMORY_LEDGER_CORRUPT，必须显式 rebuildLedger 才能继续。
+ */
+export function loadLedger() {
+  if (fs.existsSync(REBUILD_MARKER)) {
+    let info = {}
+    try { info = JSON.parse(fs.readFileSync(REBUILD_MARKER, 'utf8')) } catch { info = {} }
+    return { ...EMPTY_LEDGER(), corrupt: { file: LEDGER_FILE, error: info.error || '账本损坏待重建', quarantinedTo: info.quarantinedTo || '' } }
+  }
+  let raw
+  try {
+    raw = fs.readFileSync(LEDGER_FILE, 'utf8')
+  } catch (e) {
+    if (e.code === 'ENOENT') return EMPTY_LEDGER()
+    return { ...EMPTY_LEDGER(), corrupt: { file: LEDGER_FILE, error: '读取失败：' + e.message, quarantinedTo: '' } }
+  }
+  try {
+    const json = JSON.parse(String(raw).replace(/^\uFEFF/, ''))
+    if (!json || typeof json !== 'object' || typeof json.entries !== 'object' || json.entries === null) {
+      throw new Error('结构不是 { entries: {} }')
+    }
+    return { schema: 1, entries: json.entries, corrupt: null }
+  } catch (e) {
+    return { ...EMPTY_LEDGER(), corrupt: quarantineCorrupt(LEDGER_FILE, String(e.message || e)) }
   }
 }
 
 function saveLedger(ledger) {
-  atomicWrite(LEDGER_FILE, JSON.stringify(ledger, null, 2) + '\n')
+  atomicWrite(LEDGER_FILE, JSON.stringify({ schema: 1, entries: ledger.entries }, null, 2) + '\n')
+  // 写成功即说明账本可用：清掉「待重建」标记
+  try { fs.rmSync(REBUILD_MARKER, { force: true }) } catch { /* ignore */ }
 }
 
 function mutate(fn) {
   return withLedgerLock(() => {
     const ledger = loadLedger()
+    if (ledger.corrupt) throw ledgerCorrupt(ledger.corrupt.file, ledger.corrupt.error)
     const result = fn(ledger)
     saveLedger(ledger)
     return result
   })
+}
+
+/**
+ * 账本瘦身（阶段 1.1 修复）：
+ *   · completed 不再保存 snapshot（只留 eventId/kind/target/status/attempts/mirrors/时间）；
+ *   · prune 只清 completed：超过 keepDays 天的、或超出 keepCompleted 条以外的；
+ *   · pending / failed 永远不动（否则会丢掉待补写的快照）。
+ */
+export const LEDGER_KEEP_DAYS = 14
+export const LEDGER_KEEP_COMPLETED = 200
+
+function pruneEntries(ledger, { keepDays = LEDGER_KEEP_DAYS, keepCompleted = LEDGER_KEEP_COMPLETED } = {}) {
+  const nowMs = Date.now()
+  const maxAge = Math.max(1, Number(keepDays) || LEDGER_KEEP_DAYS) * 86400000
+  const completed = Object.values(ledger.entries)
+    .filter((e) => e.status === 'completed')
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+  const removed = []
+  completed.forEach((e, index) => {
+    const age = nowMs - Date.parse(e.updatedAt || e.createdAt || 0)
+    if (index >= keepCompleted || (Number.isFinite(age) && age > maxAge)) {
+      delete ledger.entries[e.eventId]
+      removed.push(e.eventId)
+    }
+  })
+  return removed
+}
+
+/** 手动瘦身（memory repair --prune）；默认也会在 completeMirror 后自动跑一次。 */
+export function prune(opts = {}) {
+  return mutate((ledger) => pruneEntries(ledger, opts))
 }
 
 /** 开始镜像：先记 pending（哪怕进程随后崩了，repair 也能找到它）。 */
@@ -103,7 +180,10 @@ export function beginMirror(snapshot) {
 export function completeMirror(eventId, mirrors = []) {
   return mutate((ledger) => {
     const cur = ledger.entries[eventId] || { eventId, status: 'pending', attempts: 0, createdAt: nowIso() }
-    ledger.entries[eventId] = { ...cur, status: 'completed', mirrors, error: '', updatedAt: nowIso() }
+    // completed 后不再需要快照：镜像已落盘，快照只是占空间
+    const { snapshot, ...rest } = cur
+    ledger.entries[eventId] = { ...rest, status: 'completed', mirrors, error: '', updatedAt: nowIso() }
+    pruneEntries(ledger)
     return ledger.entries[eventId]
   })
 }
@@ -125,10 +205,11 @@ export function pendingEntries() {
 }
 
 export function ledgerStats() {
-  const entries = Object.values(loadLedger().entries)
+  const ledger = loadLedger()
+  const entries = Object.values(ledger.entries)
   const by = { pending: 0, completed: 0, failed: 0 }
   for (const e of entries) if (STATUS.has(e.status)) by[e.status]++
-  return { total: entries.length, ...by }
+  return { total: entries.length, ...by, corrupt: ledger.corrupt || null }
 }
 
 export function targetOf(kind) {
@@ -194,11 +275,25 @@ export function applyMirror(snapshot) {
  * @param {object} opts
  *   store:  life store（用于扫描没有被账本记录的历史事件）
  *   scan:   是否顺带扫描最近事件（默认 true）
- *   sinceDays: 扫描窗口（默认 7 天）
- *   dry:    只报告不写
+ *   sinceDays: 扫描窗口（默认 7 天；**更早的事件不会被扫到**，这是已知限制）
+ *   dry:    只报告不写（连 MEMORY_INDEX.md 也不碰）
+ *   rebuildLedger: 账本损坏时重建（先隔离坏文件，再按事件重建 completed 记录）
  */
-export function repair({ store = null, scan = true, sinceDays = 7, dry = false } = {}) {
-  const report = { repaired: [], alreadyComplete: [], failed: [], scanned: 0, dry }
+export function repair({ store = null, scan = true, sinceDays = 7, dry = false, rebuildLedger = false } = {}) {
+  const report = { repaired: [], alreadyComplete: [], failed: [], scanned: 0, dry, corrupt: null, pruned: [] }
+  const initial = loadLedger()
+  if (initial.corrupt) {
+    report.corrupt = initial.corrupt
+    if (!rebuildLedger) {
+      const err = ledgerCorrupt(initial.corrupt.file, initial.corrupt.error)
+      err.corrupt = initial.corrupt
+      err.hint = '确认坏文件已隔离后，运行 memory repair --rebuild-ledger 依据事件重建账本'
+      throw err
+    }
+    if (!dry) saveLedger(EMPTY_LEDGER())
+  }
+
+  if (!dry) report.pruned = prune({})
   const todo = pendingEntries()
   for (const entry of todo) {
     const snap = entry.snapshot || { eventId: entry.eventId, kind: entry.kind, text: '', data: {} }
@@ -237,6 +332,7 @@ export function repair({ store = null, scan = true, sinceDays = 7, dry = false }
       }
     }
   }
-  mem.rebuildIndex()
+  // dry 必须真的只读：MEMORY_INDEX.md 也不动
+  if (!dry) mem.rebuildIndex()
   return report
 }
