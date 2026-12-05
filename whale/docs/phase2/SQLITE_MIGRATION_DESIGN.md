@@ -1,8 +1,9 @@
-# MomoBit 阶段 2：SQLite 迁移设计 v2（只设计，不实现）
+# MomoBit 阶段 2：SQLite 迁移设计 v3（只设计，不实现）
 
-- 基线：`feature/memory-reliability-integration` @ `86c13bf`
+- 基线：`feature/memory-reliability-integration` @ `7191467`
 - 状态：**仅设计文档 + DDL，未写实现代码、未建库、未部署、未触碰生产**
-- 本版修订：第一轮评审的五项问题 + 四项拍板结论，逐条见 [`REVIEW-ROUND1.md`](./REVIEW-ROUND1.md)
+- 修订记录：[`REVIEW-ROUND1.md`](./REVIEW-ROUND1.md)（v1→v2）、[`REVIEW-ROUND2.md`](./REVIEW-ROUND2.md)（v2→v3）
+- v3 变更：归档事件可检索（`archive_events` + `archive_fts`）、投影分两类协议、`settings` 单一权威、连接级 PRAGMA 契约、标题字段入 FTS
 - 配套 DDL：[`schema.sql`](./schema.sql)（已在临时目录用 `node:sqlite` 执行验证）
 
 ---
@@ -86,21 +87,31 @@
 | `"桃桃"`（2 字） | 命中 0 | 同上 |
 | `"harness"`（英文子串） | 命中 1 | 可用 |
 
-检索策略（三层）：
+检索策略（覆盖热区 + 历史归档，四层）：
 
-1. 查询长度 ≥ 3 字 → `events_fts MATCH`（trigram，子串匹配）。
-2. 查询长度 < 3 字 → `LIKE '%q%'`（实测可用；有 `ix_events_fp_at` 限量后扫描）。
+1. 查询长度 ≥ 3 字 → 先 `events_fts MATCH`（热区，trigram 子串），再 `archive_fts MATCH`（归档索引）；两路结果按 `at` 合并。
+2. 查询长度 < 3 字 → 对 `events` 与 `archive_events` 各做 `LIKE '%q%'`（限量后扫描）。
 3. 明确标签/人名/BV 号 → `event_keywords`（精确匹配，不依赖分词）。
+4. 命中归档 → 用 `archive_name` 读原始 `archive/*.json`，**校验 digest** 后返回完整事件；校验失败明确报错，不返回残缺内容。
 
-### 4.4 归档留在文件里
+**归档索引不等于归档载荷**：`archive_events` 只存 `id/fp/at/seq/kind/text/title/archive_name/hash`，完整事件（含 `data`）仍在 `archive/*.json`；索引是「找到它」的手段，文件是「它是什么」的权威。
 
-5.6 KB/事件 × 每天 200 条 ≈ 一年 2.2 GB，全放表会让库无限增长且 VACUUM 昂贵。热区（`maxEvents=1200`）在表内，溢出写 `archive/*.json`；`archives` 表存 digest/count/from/to/path，`allEvents()` 逐个校验 digest（沿用阶段 1.1 语义）。
+### 4.4 归档留在文件里，但索引进库
+
+5.6 KB/事件 × 每天 200 条 ≈ 一年 2.2 GB，全放表会让库无限增长且 VACUUM 昂贵。策略：
+
+- 热区（`maxEvents=1200`）在 `events` 表 + `events_fts`；
+- 溢出时把完整事件写 `archive/*.json`（登记 digest），**同时**把检索所需的最小字段写入 `archive_events` + `archive_fts`，并从 `events` 删除该行（FTS 触发器同步清理）；
+- `allEvents()` 读热区 + 归档索引 + 文件校验（沿用阶段 1.1 的 digest 语义）。
+
+这样「历史记忆可搜、载荷不膨胀」。归档索引体积 ≈ 文本本身（trigram 后 3–4 倍），仍远小于把 `data` 整块入库。
 
 ### 4.5 持久性（评审问题 5）
 
 `journal_mode=WAL`。
 
 - **默认 `synchronous=FULL`**：长期记忆是权威数据，接受写放大换「断电不丢最近已提交事务」。
+- **PRAGMA 是连接级设置，不是库文件属性**：DDL 里的 `PRAGMA` 只在建库连接上生效。adapter 每次 `open` 都必须重设并**读回验证**（见 §4.6 的连接契约）；测试要验证「新连接实际读到的值」，而不是「DDL 跑过」。
 - 允许配置 `synchronous=NORMAL`（性能档），但必须同时满足：① 配置项写明风险 ② 每日备份 + 每日 `integrity_check` ③ 备份保留 ≥ 14 天。
 - 备份节奏：每日一次 `VACUUM INTO` 快照（不阻塞读），保留 14 份；迁移前额外整目录 zip。
 
@@ -112,6 +123,25 @@
 - 遇到 `SQLITE_BUSY` 用**有上限的指数退避**（如 5 次，20/40/80/160/320 ms）后明确失败，不静默重试无限。
 - 读用 `BEGIN DEFERRED` 或无事务快照；长查询（FTS）不放在写事务里。
 - 单进程内不并发开多个 `DatabaseSync`；一个进程一个连接，串行执行。
+
+**连接初始化契约（每次 open 必做，且必须读回验证）**：
+
+```js
+db.exec('PRAGMA journal_mode = WAL');
+db.exec('PRAGMA synchronous = FULL');   // 或配置值
+db.exec('PRAGMA foreign_keys = ON');
+db.exec('PRAGMA busy_timeout = 5000');
+
+const got = {
+  journal_mode: db.prepare('PRAGMA journal_mode').get().journal_mode,
+  synchronous:  db.prepare('PRAGMA synchronous').get().synchronous,   // 2 = FULL, 1 = NORMAL
+  foreign_keys: db.prepare('PRAGMA foreign_keys').get().foreign_keys,
+  busy_timeout: db.prepare('PRAGMA busy_timeout').get().timeout,
+};
+// 与期望值不符 → 打开失败（不带着错误配置继续跑）
+```
+
+测试必须**新建连接后**断言这四个值，而不是只断言 DDL 执行成功。
 
 ### 4.7 每账号一库
 
@@ -125,18 +155,19 @@
 
 | state.json 字段 | 目标 | 是否保留完整原始结构 |
 | --- | --- | --- |
-| `events[]` | `events` + 归档文件 | 是（字段逐列，`data` 原样 JSON） |
+| `events[]` | `events` + `archive_events` + 归档文件 | 是（字段逐列，`data` 原样 JSON；`title` 可选提取） |
 | `memories[]` | `memories` | 是 |
 | `proposals/drafts/agenda/leases/threads/pending` | `proposals/drafts/agenda/leases/threads/pending_ops` | 是（`data` 原样） |
-| `archives[]` | `archives` + 文件 digest | 是 |
+| `archives[]` | `archives` + `archive_events` + 文件 digest | 是 |
 | `cognition` | `runtime_state('cognition')` | 是（整块 JSON） |
 | `affect` | `runtime_state('affect')` | 是 |
 | `dynamicMemory` | `runtime_state('dynamicMemory')` | 是 |
 | `relations` | `runtime_state('relations')` | 是 |
-| `settings`（含 diary/dmBatches/activityQueue/policyRevision…） | `meta('settings')` + `runtime_state('settings')` | 是 |
+| `settings`（含 diary/dmBatches/activityQueue/policyRevision…） | **只** `meta('settings')` | 是（唯一权威，不重复存储） |
 | `session boundary`（会话边界，若存在） | `runtime_state('sessionBoundary')` | 是 |
 | `version/revision/account/owner` | `namespace` + `meta` | 是 |
-| 其它未知顶层字段 | `runtime_state('extras')` | 是（迁移脚本兜底：**未知键一律写 extras**，不丢弃） |
+| 事件标题（`data` 里的 title/name 等） | `events.title` / `archive_events.title` | 可选提取；提取不到留空，**不修改原始 `data`**，也不因缺标题失败 |
+| 其它未知顶层字段 | `runtime_state('extras')` | 是（迁移脚本兜底：未知键一律写 extras） |
 
 导出时按同一映射反向还原 `state.json`，保证「库 → JSON」逐字段等价（测试 H）。
 
@@ -154,16 +185,30 @@
 
 ---
 
-## 7. 投影与权威
+## 7. 投影协议（两类，不可混用）
+
+| 类型 | 文件 | 写入方式 |
+| --- | --- | --- |
+| **事件型** | `diary/*.md`、`tasks/*.md`、`growth/style.md` 的追加行 | 按 eventId 幂等追加：每行带 `<!-- ev:<eventId> -->`；写前查标记，已存在即跳过；只追加，不回头改旧行 |
+| **汇总型** | `memory/owner.md`、`memory/identity.md`、`memory/state.md`、`growth/style.md` 的汇总段 | 由数据库权威数据**整文件重建**：写 `.tmp` → `fsync` → 原子 rename 覆盖；不做「在旧文件上修补」 |
+
+汇总型投影重建规则：
+
+1. 生成内容完全来自库（owner = `memories(kind=fact)`、state = `meta`/`runtime_state`）；
+2. 写入前保留上一版为 `.bak`（仅一份，便于人工比对）；
+3. rename 失败 → 保留旧文件并记 `projectionError`，不阻塞权威写入；
+4. 支持 `memory rebuild-projections` 从库完整重建任意投影。
+
+**共同底线**：投影失败只影响派生文件，**不影响已提交的库内记忆**；投影永远是「可再生」的，权威永远在库。
 
 | .md | 权威 | 失败策略 |
 | --- | --- | --- |
-| `memory/state.md` | DB `meta`/`runtime_state` | 写失败记 `projectionError`，不回退、不阻塞 |
+| `memory/state.md` | `meta`/`runtime_state` | 汇总型：重建失败记 `projectionError` |
 | `memory/identity.md` | `meta('identity')` | 同上 |
 | `memory/owner.md` | `memories(kind=fact)` | 同上 |
-| `diary/*.md` | `diary` 表 | 同上 |
-| `tasks/*.md` | `task_logs` | 同上 |
-| `growth/style.md` | `style_notes` | 同上 |
+| `diary/*.md` | `diary` 表 | 事件型：幂等追加，失败记 `projectionError` |
+| `tasks/*.md` | `task_logs` | 事件型 |
+| `growth/style.md` | `style_notes` | 事件型追加 + 定期汇总重建 |
 | `persona.md` | **仍是 Markdown 原文件** | 不变（人格加载方式不改） |
 
 ---
@@ -182,7 +227,17 @@
 | `~/.bili-ai/content-pool.json`、`up-pool.json`、`interest-profile.json` | 池子与兴趣 |
 | `~/.bili-ai/growth/style.md` | 表达习惯 |
 | `~/.bili-ai/traffic-state.json`、`dm-await-state.json` | 限流/等待状态（可选，纳入一致性比对） |
-| `~/.dsh/bili-whale.config.json` | 配置（不含凭证） |
+| `~/.dsh/bili-whale.config.json` | **按字段白名单备份**（见下），不整体复制 |
+
+配置白名单（只备份这些键；其余一律不入备份）：
+
+```
+night, listen, share, quota, risk, pools, ups, preferences, persona,
+reportLevel, searchSort, searchPages, excludeWords, commentLength,
+modelProvider, modelName, storage, transcribe, asrModel
+```
+
+明确**排除**：`credentials`、`sessdata`、`bili_jct`、`dedeuserid`、`buvid3`、`token`、`apiKey`、`dshBin`、`pythonPath`（路径可重建）、任何 `*secret*`/`*token*`/`*key*` 字段。实现要求：白名单过滤后**再扫一遍**，命中排除键即中止备份并报错（宁可不备份，也不泄漏）。
 
 备份产物：`backup/<ts>.zip` + `backup/<ts>.manifest.json`（逐文件 sha256 + 总清单），写入 `migration-report.json`。
 
@@ -191,9 +246,10 @@
 1. 预检 schema 与文件完整性。
 2. 按 8.1 打包 + 生成 manifest。
 3. 建库并执行 `schema.sql`（`schema_migrations` 幂等）。
-4. 导入：`namespace/meta/runtime_state/events/memories/proposals/.../mirrors/pool/ups/interest/diary/tasks/style`。
+4. 导入：`namespace/meta/runtime_state/events/archive_events/memories/proposals/.../mirrors/pool/ups/interest/diary/tasks/style`。
+   - `title` 尽量从 `data` 提取，提取不到留空（**不因缺标题中止**，也不改 `data`）；
    - 未知顶层字段 → `runtime_state('extras')`；
-   - 归档逐个校验 digest，失败即中止（不部分成功）。
+   - 归档逐个校验 digest，失败即中止（不部分成功）；归档事件同时写入 `archive_events` 供检索。
 5. 校验：计数逐项比对、`PRAGMA integrity_check`、抽样字段全等、归档 digest 全等、`state.json` 反向导出与原件逐字段等价比对。
 6. 产出 `migration-report.json`（计数/差异/耗时/库大小/备份路径）。
 7. **不切引擎**。
@@ -249,6 +305,10 @@
 | H | `state.json ↔ DB` 双向导出逐字段等价（含 extras 兜底） |
 | I | 双写 7 天六项指标全 0（含模拟写入） |
 | J | 切回 json 引擎可只读启动并通过 smoke |
+| K | 归档事件可检索：hot 之外的事件用 trigram 命中，回读文件 digest 校验通过；篡改文件 → 明确 `ARCHIVE_DIGEST_MISMATCH` |
+| L | 投影两类协议：事件型重复执行不产生重复行；汇总型（owner/state/identity）修正/撤回后整文件重建正确，`.tmp` 失败不破坏旧文件 |
+| M | 新连接 PRAGMA 契约：`journal_mode=wal`、`synchronous=2`、`foreign_keys=1`、`busy_timeout=5000` 读回断言 |
+| N | 标题可选：无标题事件迁移成功；有标题事件可被 `title` 检索命中；`data` 原样不变 |
 
 ---
 

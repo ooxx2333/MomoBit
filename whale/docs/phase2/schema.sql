@@ -1,13 +1,15 @@
--- MomoBit 记忆数据库设计草案 v2（阶段 2 · 仅设计，不执行）
+-- MomoBit 记忆数据库设计草案 v3（阶段 2 · 仅设计，不执行）
 -- 驱动：node:sqlite（Node 24 内置，零原生依赖）
--- 修订：见 docs/phase2/REVIEW-ROUND1.md
---   · 中文检索改 FTS5 trigram（短查询走 LIKE 回退），不再用 unicode61 作为主方案
---   · synchronous 默认 FULL（长期记忆权威存储，接受写放大换断电安全）
---   · 新增 runtime_state：cognition / affect / dynamicMemory / relations / session boundary
---     等复杂结构以原始 JSON 无损入库（不拆表，避免迁移丢字段）
+-- 修订记录：docs/phase2/REVIEW-ROUND1.md、REVIEW-ROUND2.md
+--   v2 → v3：
+--   · events 增加 title；FTS 索引 (text, title)
+--   · 新增 archive_events + archive_fts：历史归档可检索，原始 JSON 仍是权威载荷
+--   · 明确 settings 只落 meta（不再写 runtime_state）
+--   · PRAGMA 属连接级：adapter 每次打开都必须设置并验证（见契约 §4.6）
+--   · 投影分两类：事件型幂等追加 / 汇总型整文件原子重建
 
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL;          -- 权威记忆：断电不丢最近已提交事务；性能代价见 DESIGN §4.6
+PRAGMA synchronous = FULL;          -- 连接级设置，adapter 每次 open 都要执行并校验
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -19,77 +21,91 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS namespace (          -- 一个账号+主人组合 = 一个命名空间
-  fp         TEXT PRIMARY KEY,                  -- fingerprint(account|owner)，沿用现有
+CREATE TABLE IF NOT EXISTS namespace (
+  fp         TEXT PRIMARY KEY,
   account    TEXT NOT NULL,
   owner      TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS meta (               -- 小体积单例状态：settings/revision/identity 等
+-- 小体积单例：settings / revision / identity / account 等（唯一权威位置）
+CREATE TABLE IF NOT EXISTS meta (
   fp    TEXT NOT NULL,
   key   TEXT NOT NULL,
-  value TEXT NOT NULL,                          -- JSON
+  value TEXT NOT NULL,
   PRIMARY KEY (fp, key)
 );
 
--- 复杂运行状态原样保存：cognition / affect / dynamicMemory / relations /
--- sessionBoundary / settings.diary / settings.dmBatches / settings.activityQueue …
--- 迁移时整块写入，导出时整块还原 —— 新 schema 不认识某字段也不会丢。
+-- 复杂运行状态原样保存：cognition / affect / dynamicMemory / relations / sessionBoundary
+-- 不含 settings（settings 只在 meta，避免双权威）。
 CREATE TABLE IF NOT EXISTS runtime_state (
   fp         TEXT NOT NULL,
-  key        TEXT NOT NULL,                     -- 例如 'cognition' / 'affect' / 'settings'
-  value      TEXT NOT NULL,                     -- 原始 JSON（不裁剪、不重排）
-  digest     TEXT,                              -- sha256(value)，迁移校验用
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  digest     TEXT,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (fp, key)
 );
 
--- ── 事件（append-only，热区） ─────────────────────────────────
+-- ── 事件（热区，append-only） ─────────────────────────────────
 CREATE TABLE IF NOT EXISTS events (
-  id         TEXT PRIMARY KEY,                  -- 事件 id（全局唯一，幂等键）
+  id         TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
   seq        INTEGER,
   at         INTEGER NOT NULL,
   kind       TEXT NOT NULL,
   text       TEXT NOT NULL DEFAULT '',
+  title      TEXT,                              -- 可选：从 data 提取的标题，不提也不影响
   dedupe_key TEXT,
   data       TEXT,
-  hash       TEXT,
-  archived   INTEGER NOT NULL DEFAULT 0
+  hash       TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_events_dedupe
   ON events(fp, dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_events_fp_at   ON events(fp, at DESC);
 CREATE INDEX IF NOT EXISTS ix_events_fp_kind ON events(fp, kind, at DESC);
 
--- 中文全文检索：trigram（实测 Node 24.21 可用）
---   · ≥3 字：子串匹配（'区零里' 能命中 '…绝区零里…'）
---   · <3 字：trigram 返回 0 条，必须走 LIKE 回退（见 DESIGN §4.4）
+-- 热区检索：text + title，trigram（≥3 字子串；<3 字走 LIKE 回退）
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-  text, content='events', content_rowid='rowid', tokenize='trigram'
+  text, title, content='events', content_rowid='rowid', tokenize='trigram'
 );
 CREATE TRIGGER IF NOT EXISTS trg_events_ai AFTER INSERT ON events BEGIN
-  INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
+  INSERT INTO events_fts(rowid, text, title) VALUES (new.rowid, new.text, new.title);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_events_ad AFTER DELETE ON events BEGIN
-  INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+  INSERT INTO events_fts(events_fts, rowid, text, title) VALUES ('delete', old.rowid, old.text, old.title);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_events_au AFTER UPDATE ON events BEGIN
-  INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
-  INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
+  INSERT INTO events_fts(events_fts, rowid, text, title) VALUES ('delete', old.rowid, old.text, old.title);
+  INSERT INTO events_fts(rowid, text, title) VALUES (new.rowid, new.text, new.title);
 END;
 
--- 关键词/标签检索（明确的话题、人名、BV 号等走这里，不依赖分词）
-CREATE TABLE IF NOT EXISTS event_keywords (
-  event_id TEXT NOT NULL,
-  fp       TEXT NOT NULL,
-  keyword  TEXT NOT NULL,
-  PRIMARY KEY (event_id, keyword)
+-- ── 历史归档：检索索引（轻量）+ 原始文件（权威载荷） ──────────
+-- 归档动作：把 events 行「迁出」到 archive_events（同时从 events 删除，FTS 触发同步清理），
+-- 原始完整事件写 archive/*.json 并登记 digest。检索命中后按 archive_name 读文件校验 digest。
+CREATE TABLE IF NOT EXISTS archive_events (
+  id           TEXT PRIMARY KEY,
+  fp           TEXT NOT NULL,
+  at           INTEGER NOT NULL,
+  seq          INTEGER,
+  kind         TEXT NOT NULL,
+  text         TEXT NOT NULL DEFAULT '',
+  title        TEXT,
+  archive_name TEXT NOT NULL,
+  hash         TEXT
 );
-CREATE INDEX IF NOT EXISTS ix_event_keywords_kw ON event_keywords(fp, keyword);
+CREATE INDEX IF NOT EXISTS ix_archive_fp_at ON archive_events(fp, at DESC);
 
--- ── 归档（元数据入库，载荷仍是文件，保留 digest 链） ────────────
+CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
+  text, title, content='archive_events', content_rowid='rowid', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS trg_archive_ai AFTER INSERT ON archive_events BEGIN
+  INSERT INTO archive_fts(rowid, text, title) VALUES (new.rowid, new.text, new.title);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_archive_ad AFTER DELETE ON archive_events BEGIN
+  INSERT INTO archive_fts(archive_fts, rowid, text, title) VALUES ('delete', old.rowid, old.text, old.title);
+END;
+
 CREATE TABLE IF NOT EXISTS archives (
   name       TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
@@ -101,14 +117,23 @@ CREATE TABLE IF NOT EXISTS archives (
   created_at INTEGER NOT NULL
 );
 
--- ── 镜像账本（替代 mirror-state.json；event_id 主键 = 幂等） ────
+-- 明确标签/人名/BV 号（精确匹配，不依赖分词）
+CREATE TABLE IF NOT EXISTS event_keywords (
+  event_id TEXT NOT NULL,
+  fp       TEXT NOT NULL,
+  keyword  TEXT NOT NULL,
+  PRIMARY KEY (event_id, keyword)
+);
+CREATE INDEX IF NOT EXISTS ix_event_keywords_kw ON event_keywords(fp, keyword);
+
+-- ── 镜像账本 ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS mirrors (
   event_id   TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
   status     TEXT NOT NULL CHECK (status IN ('pending','completed','failed')),
   attempts   INTEGER NOT NULL DEFAULT 0,
-  snapshot   TEXT,                              -- 仅 pending/failed 保留
-  targets    TEXT,                              -- JSON: [{target, marker, writtenAt}]
+  snapshot   TEXT,
+  targets    TEXT,
   error      TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -132,7 +157,7 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS ix_memories_fp_kind ON memories(fp, kind, updated_at DESC);
 
--- ── 派生日志（.md 投影的权威源） ──────────────────────────────
+-- ── 派生日志（事件型投影的权威源） ────────────────────────────
 CREATE TABLE IF NOT EXISTS diary (
   date       TEXT NOT NULL,
   fp         TEXT NOT NULL,
