@@ -26,38 +26,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { canonicalJson, eventHash, fileDigest, idsDigest, resolveEventHash } from './hash.mjs';
-
-const SCHEMA_PATH = fileURLToPath(new URL('../../../docs/phase2/schema.sql', import.meta.url));
-
-const PRAGMA_CONTRACT = {
-  journal_mode: 'wal',
-  synchronous: 2,
-  foreign_keys: 1,
-  busy_timeout: 5000,
-};
-
-const REQUIRED_TABLES = ['events', 'archive_events', 'archives', 'archive_items', 'mirrors', 'memories'];
-
-/** archive_items：清单不可改；未完成的归档清单也不许随便删。 */
-const GUARD_TRIGGERS_SQL = `
-CREATE TRIGGER IF NOT EXISTS trg_archive_items_immutable
-BEFORE UPDATE OF archive_name, event_id, event_hash, fp ON archive_items
-BEGIN
-  SELECT RAISE(ABORT, 'archive_items 清单不可修改（只允许释放 active）');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_archive_items_no_delete
-BEFORE DELETE ON archive_items
-WHEN EXISTS (
-  SELECT 1 FROM archives a
-   WHERE a.name = old.archive_name AND a.status IN ('file_written','indexed','completed')
-)
-BEGIN
-  SELECT RAISE(ABORT, '已完成/进行中的归档清单不可删除');
-END;
-`;
+import { readContract, assertContract, applyWritableContract, assertReadableContract } from './init.mjs';
 
 function storeError(code, message, extra = {}) {
   const err = new Error(message);
@@ -121,43 +91,6 @@ export function tx(db, fn, { retries = 5 } = {}) {
   }, retries);
 }
 
-function setWritableContract(db) {
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA synchronous = FULL');
-  db.exec('PRAGMA foreign_keys = ON');
-  db.exec('PRAGMA busy_timeout = 5000');
-  return readContract(db);
-}
-
-function readContract(db) {
-  return {
-    journal_mode: String(db.prepare('PRAGMA journal_mode').get().journal_mode || '').toLowerCase(),
-    synchronous: Number(db.prepare('PRAGMA synchronous').get().synchronous),
-    foreign_keys: Number(db.prepare('PRAGMA foreign_keys').get().foreign_keys),
-    busy_timeout: Number(db.prepare('PRAGMA busy_timeout').get().timeout),
-  };
-}
-
-function assertContract(actual, { allowSynchronousMismatch = false } = {}) {
-  for (const [key, want] of Object.entries(PRAGMA_CONTRACT)) {
-    if (allowSynchronousMismatch && key === 'synchronous') continue;
-    if (actual[key] !== want) {
-      throw storeError('PRAGMA_CONTRACT_FAILED', `PRAGMA ${key} 读回 ${actual[key]}，期望 ${want}`, {
-        pragma: key,
-        actual: actual[key],
-        expected: want,
-      });
-    }
-  }
-}
-
-function missingTables(db) {
-  const names = new Set(
-    db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map((r) => r.name),
-  );
-  return REQUIRED_TABLES.filter((t) => !names.has(t));
-}
-
 export function archiveFileName(fp, now = Date.now()) {
   const d = new Date(now);
   const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -180,19 +113,10 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
   let pragmas;
   if (readOnly) {
     // 只读连接不做任何写初始化：只设置连接级、只读检查已有配置。
-    db.exec('PRAGMA foreign_keys = ON');
-    db.exec('PRAGMA busy_timeout = 5000');
-    pragmas = readContract(db);
-    assertContract(pragmas, { allowSynchronousMismatch: true });
-    const missing = missingTables(db);
-    if (missing.length) {
-      throw storeError('SCHEMA_MISSING', `只读打开失败：缺少表 ${missing.join(',')}`, { missing });
-    }
+    pragmas = assertReadableContract(db);
   } else {
-    pragmas = setWritableContract(db);
-    assertContract(pragmas);
-    db.exec(fs.readFileSync(SCHEMA_PATH, 'utf8'));
-    db.exec(GUARD_TRIGGERS_SQL);
+    // 可写连接：PRAGMA → 读回校验 → 正式 schema → 清单保护触发器（init.mjs 统一负责）。
+    pragmas = applyWritableContract(db);
   }
   const q = (sql, ...args) => db.prepare(sql).all(...args);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
