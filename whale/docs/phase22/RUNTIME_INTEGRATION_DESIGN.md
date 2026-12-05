@@ -4,6 +4,10 @@
 > 基线提交：`395fe5a`（阶段 2.1 迁移工具最终验收版）。
 > 本阶段不创建生产库、不改生产 JSON、不部署、不恢复桃桃。
 
+> **修订 v2（2026-12-05，针对审查意见）**：修复 outbox 崩溃窗口（改为「outbox 与事件同处 state.json 同一事务」）；
+> 补全 StoragePort 接口清单（按命名空间分组，覆盖 life-store 全部公开方法）；影子比对升级为「最终 context 文本
+> SHA-256 必须一致」的 P1 门槛；新增 DualWrite 逐操作契约与 outbox 故障矩阵；确定 staging HOME 验收与采样率策略。
+
 ---
 
 ## 0. 一句话方案
@@ -153,6 +157,29 @@ tools/lib/storage/index.mjs       openStorage(cfg)：按配置返回实现；单
 
 ---
 
+### 4.5 完整接口清单（life-store 全部公开方法 → Port）
+
+原则：**任何持久化数据都必须从 Port 进出**。下表按 life-store 的公开方法逐项归类；「不进 Port」的项必须写明理由。
+
+| 命名空间 | 覆盖能力 | 对应 life-store / memory-api 方法 |
+|---|---|---|
+| `events` | 事件读写与检索 | `record`、`search`、`allEvents`、`sources`、`archive`、`rebuildIndex` |
+| `context` | 运行时记忆读取（唯一入口） | `captureContext`、`compileSnapshot`、`contextSnapshot`、`context`、`reader` |
+| `memory` | 记忆写入与治理 | `remember`（memory-api）、`propose`、`review`、`revoke`、`suppress`、`consolidate`、`preferences` |
+| `delivery` | 投递账本与发送状态 | `recordDelivery`、`recordScheduler`、`recordVisibility`、`check`、`reserve`、`settle` |
+| `threads` | 线程状态 | `closeThread`、`reviewWake`、`reopenThread` |
+| `activity` | 租约与活动预算 | `beginActivity`、`consumeActivity`、`endActivity`、`scheduleActivity`、`beginScheduledActivity`、`finishScheduledActivity` |
+| `agenda` | 议程 | `agendaAdd`、`agendaDone` |
+| `legacy` | 旧来源绑定与召回 | `bindLegacy`、`legacyRecall`、`legacySource` |
+| `ops` | 运维与一致性 | `checkpointStatus`、`replayCheck`、`export`、`status`、`pause`、`repair` |
+| **不进 Port** | `attachAffect` / `attachDiary` / `attachDynamicMemory` / `attachCognition` | 理由：它们是**装配**（把子 API 挂到 store 上），不是持久化原语；由 `openStorage()` 内部完成 |
+
+审计要求（实现阶段的验收项）：
+
+1. 用脚本统计 `lifeStore(` / `createLifeStore(` 的调用点，迁移后必须为 0（测试与 Port 内部实现除外）。
+2. 任何 `readFileSync/JSON.parse` 直接读 `state.json`、`memory/*.json`、`content-pool.json` 的代码，必须改为 Port 方法或标注 `// storage-bypass: <理由>` 并在报告中列出。
+3. `lib/index.js`、`lib/scheduler.js`、`lib/session-delivery.js`、`tools/commands/*.mjs` 逐个走查，产出「调用点 → Port 方法」对照表附在实现报告里。
+
 ## 5. 兼容层：谁接到哪
 
 | 调用点 | 现在 | 阶段 2.2 |
@@ -178,15 +205,25 @@ tools/lib/storage/index.mjs       openStorage(cfg)：按配置返回实现；单
 3. 比对两者结果，把差异写 `~/.bili-ai/storage/shadow-diff.jsonl`；
 4. 副读失败**不影响**主读，但计入 `shadow.errors`。
 
-### 6.2 比对什么
+### 6.2 比对什么（切读 P1 门槛）
 
-| 项 | 比对方式 | 容忍 |
-|---|---|---|
-| 事件集合 | id 集合的对称差 | 必须为 0 |
-| 事件内容 | `eventHash` 三元组 | 必须一致 |
-| 检索排序 | 前 20 条 id 序列 | 允许位置差 ≤ 2 |
-| 记忆文本 | 分区文本 hash | 允许 empty 分区差异 |
-| 预算截断 | 是否截断 + 截断点 | 必须一致 |
+切读验收以**最终输出**为准，不以底层数据为准。以下任一项不一致即为 **P1**，阻断切读：
+
+| 比对项 | 要求 |
+|---|---|
+| 事件 ID 集合 | 完全一致 |
+| 事件内容 hash（逐条） | 完全一致 |
+| scene 过滤结果（纳入/排除的事件与记忆 ID） | 完全一致；`bili` 不得读入 private-only 记忆，`public-reply` 不得读入主人档案与私人经历 |
+| 记忆分区内容与顺序 | 完全一致（含 `extras`、`life-diary` 分区） |
+| 预算截断位置 | 完全一致（SQLite 不得比 JSON 多塞或少塞） |
+| warnings 类型与数量 | 完全一致；唯一例外：明确标注为「环境差异」的条目，且必须在报告里逐条解释 |
+| `used` 引用 | 事件/记忆来源完全一致 |
+| 检索排序（影响文本时） | 完全一致 |
+| **最终 context 文本 SHA-256** | **完全一致（P1 硬门槛）** |
+
+> 上一版把「记忆文本 hash 分区差异」列为可容忍的 P3 —— 该口径作废。只要最终文本 hash 不同，就是 P1。排序差异本身可以记为 P2 供定位，但**一旦导致文本 hash 不同就升级为 P1**。
+
+影子失败（SQLite 打不开/查询报错）不计入 P1，但必须计入 `shadow.errors` 并在日报里单列；连续 3 天有 error 视为未通过。
 
 ### 6.3 差异分级
 
@@ -202,34 +239,73 @@ tools/lib/storage/index.mjs       openStorage(cfg)：按配置返回实现；单
 
 ## 7. 双写（阶段 B）
 
-### 7.1 顺序
+### 7.0 结论先说：outbox 与事件同处一个 JSON 事务（方案 A）
+
+`state.json` 本身就是 JSON 存储的提交点，所以 outbox **不需要独立的文件**：
 
 ```
-JSON tx 提交成功
-   → 写 outbox 行（同一进程内，先落盘）
-   → 写 SQLite（事件 + 镜像，同事务）
-   → 成功：outbox 标记 done
-   → 失败：outbox 保留 pending，后台补偿（指数退避，上限 24h）
+JSON tx 开始（同一份 state.json）
+   ├── s.events.push(event)
+   └── s.outbox.push({ id, op, payload, status: 'pending', attempts: 0 })
+JSON tx 提交（tmp + rename）
+   ↓
+后台消费者（同进程定时 + 启动时各一次）
+   取 pending → 写 SQLite（幂等）→ 成功则 JSON tx 里标记 done
 ```
 
-**SQLite 永远不是提交点**：JSON 提交成功即对调用方返回成功。SQLite 失败只影响一致性指标，不影响行为。
+这样「事件写入成功但 outbox 没落盘」这个窗口**在结构上不存在**：两者是同一次 rename。
 
-### 7.2 为什么要 outbox
+为什么可行：`life-store.tx()` 已经是「读 → 改 → tmp 写 → rename」的原子提交，outbox 只是同一对象里的一个新分区（`state.schema` 升 2，老文件读入时补 `outbox: []`）。
 
-- 避免「JSON 成功、SQLite 失败 → 事件丢失」；
-- 避免反向依赖（不能先写 SQLite 再写 JSON，否则回滚时 SQLite 有脏数据）；
-- 补偿可重放，天然幂等（`event.id` 唯一键）。
+### 7.1 消费者（SQLite 侧）
 
-### 7.3 事务边界
+| 步骤 | 行为 |
+|---|---|
+| 取任务 | `outbox` 中 `status='pending'` 且 `nextAttemptAt<=now` 的前 N 条（默认 50） |
+| 执行 | 按 `op` 分派到 SQLite 语句（见 §7.2） |
+| 成功 | JSON tx：`status='done'`、`doneAt`；SQLite 侧写入与标记同事务 |
+| 失败 | JSON tx：`attempts++`、`lastError`、`nextAttemptAt = now + 2^n*5s`（上限 10 分钟） |
+| 超限 | `attempts>=10` → `status='failed'`，写入告警事件 `storage-outbox-failed`，指标置红 |
+| 启动 | 先跑一次消费，再启动定时器（5s） |
 
-| 操作 | JSON | SQLite |
-|---|---|---|
-| `record` | 单次 tx | 单事务（事件 + FTS 由触发器维护） |
-| `remember` | 事件 + md 镜像 | 事件 + `mirrors` pending 同事务 |
-| `settle` | 单次 tx | 单事务 |
-| `prune/归档` | 文件移动 + 状态 | `archives` 状态机（阶段 2.1 协议） |
+**幂等**：SQLite 侧一律 `INSERT ... ON CONFLICT(id) DO UPDATE`（事件）或 `INSERT OR IGNORE` + 内容比对（镜像/账本）；重复执行不改变结果。
 
----
+**顺序**：同一账号的 outbox 必须**串行**消费（单进程、单写事务），避免事件先于其依赖（如 `memory` 先于 `mirror`）乱序。
+
+### 7.2 逐操作契约（不允许一个通用任务类型糊过去）
+
+| op | payload | 幂等键 | JSON 事务内动作 | SQLite 动作 | 失败重试 |
+|---|---|---|---|---|---|
+| `event` | 完整事件对象（含 data） | `event.id` | 事件 + outbox 同 tx | `upsert events`（hash 由 Adapter 重算校验） | 指数退避，重算 hash 后重试 |
+| `memory` | `{id, kind, text, confidence, source, task, eventId}` | `mem:<kind>:<sha256(text)>` | 事件 + memory 引用 + outbox 同 tx | `upsert memories` + `mirrors` pending | 同 event；镜像失败不撤事件（阶段 1.1 语义） |
+| `settle` | `{token, status, receipt, verified, at}` | `token` | pending 状态变更 + outbox 同 tx | `upsert mirrors`（completed/failed） | 只重试 SQLite 侧，不改 JSON |
+| `reserve` | `{requestId, channel, target, textHash, at}` | `requestId` | reserve + outbox 同 tx | `upsert deliveries` | 同上 |
+| `prune` | `{movedEventIds, archiveName, digest, path}` | `archiveName` | 归档状态 + outbox 同 tx | 走阶段 2.1 `beginArchive` 状态机 | 状态机恢复，不重放文件复制 |
+
+补充规则：
+
+- `remember()` 的 Markdown 镜像**仍由 JSON 侧完成**（它就是 JSON 权威的一部分）；SQLite 只记 `mirrors` 账本，不重写 md。
+- `prune/archive` 的 outbox 最小：SQLite 侧的归档由阶段 2.1 协议的 `repair archives` 兜底，不靠 outbox 重放文件。
+- 任何 op 的 payload 必须是**不可变快照**（深拷贝 + `canonicalJson` 后存），避免后续修改原对象导致重放不一致。
+
+### 7.3 崩溃恢复矩阵（P1 修复的核心）
+
+| 崩溃点 | JSON 状态 | SQLite 状态 | 恢复行为 |
+|---|---|---|---|
+| JSON tx 提交前 | 无事件、无 outbox | 无 | 调用方收到失败，无残留 |
+| JSON 提交后、SQLite 写入前 | 事件 + outbox pending | 无 | 消费者重放；事件不丢 |
+| SQLite 写入中（事务未提交） | outbox pending | 无（回滚） | 消费者重放；幂等 |
+| SQLite 提交后、JSON 标记 done 前 | outbox pending | 已有 | 重放时 upsert 命中，内容一致 → 标记 done |
+| 标记 done 时崩溃 | 可能 pending | 已有 | 同上，重复消费幂等 |
+| outbox 自身损坏 | — | — | JSON tx 是原子写，不存在半份；若人工改坏 → `STORAGE_CORRUPT`，拒绝启动，提示 repair |
+
+**兜底扫描（方案 B，作为安全网而非主路径）**：`storage repair --scan-outbox` 从 `allEvents({archives:true})` 反查「SQLite 里没有的事件 id」，按 id 补建 outbox 行（幂等）。它覆盖归档事件、覆盖「state 被人工回滚」的极端情况；因为主路径已原子，它平时应为 0 条。
+
+### 7.4 outbox 容量
+
+- `done` 行保留 7 天 / 最多 5000 条，超出在 tx 里裁剪；
+- `failed` 行不自动删，等人工 `storage repair --outbox`；
+- 指标：`outbox.pending`、`outbox.oldestPendingSeconds`、`outbox.failed`。
 
 ## 8. 一致性指标与切换门槛
 
@@ -251,6 +327,16 @@ JSON tx 提交成功
 ---
 
 ## 9. 切换与回滚
+
+### 9.0 已确定的环境决策（v2）
+
+| 决策 | 内容 |
+|---|---|
+| 影子采样率 | 开发/验收 **1.0 全量**；0.2 只用于性能观察，不能作为验收依据 |
+| 切读验收 | 连续 7 天、全量、最终 context 文本 SHA-256 全部一致 |
+| M4 双写环境 | **只允许 staging HOME**：生产 JSON 只读快照 → 复制到独立 HOME → 在 staging 初始化 SQLite → 真实数据迁移与回放 → 双写 + 多进程模拟 |
+| 生产库写入 | 需要用户**单独批准**；M4 不自动获得生产写权限 |
+| 切权威 | 可选里程碑，另行批准 |
 
 ### 9.1 切换顺序
 
@@ -299,12 +385,18 @@ json → shadow（只读比对，7 天）
 | SQLite 文件被删 | 报 P1，不切读 | 停止跟随，告警 | 回退 JSON 读 + 告警 |
 | 库损坏 | 报 P1 | 停止跟随 | 回退 JSON 读 |
 | 锁超时 | 跳过本次比对 | 记 outbox 重试 | 重试 3 次后回退 |
-| 磁盘满 | 不写 diff | outbox 落盘失败 → 停写并告警 | 报错 |
+| 磁盘满（写 diff/写库） | 不写 diff，记 error | JSON 事务写不动 → **调用方直接失败**，不得返回成功 | 报错 |
+| **JSON 提交成功但 outbox 落盘失败** | — | 不可能（同一事务）；若 state.json 写失败则整个操作失败 | 同左 |
+| **进程被强杀（任意时刻）** | — | 消费者重启后重放 pending；事件不丢 | 见 §7.3 |
+| **outbox 积压超过 24h** | — | 指标置红，暂停切写流程并告警 | 阻断切权威 |
+| **outbox 单条 attempts≥10** | — | 标 failed + 告警事件；不阻塞其它条目 | 阻断 |
 | JSON 损坏 | 无法读 → 报错 | 停止（权威坏了） | 停止 |
 
-原则：**影子/双写的失败不允许污染主路径**；读写切换的失败必须**显式报错**，不能静默返回空记忆。
+原则：
 
----
+1. 影子/双写的失败**不允许污染主路径**（主路径已提交的返回成功就是成功）。
+2. 但「主路径自己写不进去」（磁盘满、state.json 损坏）必须**显式失败**，不能静默。
+3. 任何切换（读或写）的失败必须报错并给明确恢复指引，**绝不能返回空记忆冒充没有历史**。
 
 ## 12. 测试计划
 
