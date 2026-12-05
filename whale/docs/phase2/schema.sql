@@ -1,10 +1,13 @@
--- MomoBit 记忆数据库设计草案（阶段 2 · 仅设计，不执行）
+-- MomoBit 记忆数据库设计草案 v2（阶段 2 · 仅设计，不执行）
 -- 驱动：node:sqlite（Node 24 内置，零原生依赖）
--- 一个数据库文件承载「长期记忆 + 运行状态 + 派生视图的权威源」；
--- 只读投影（persona/owner/state/diary 的 .md）不在此库中，见 DESIGN.md §7。
+-- 修订：见 docs/phase2/REVIEW-ROUND1.md
+--   · 中文检索改 FTS5 trigram（短查询走 LIKE 回退），不再用 unicode61 作为主方案
+--   · synchronous 默认 FULL（长期记忆权威存储，接受写放大换断电安全）
+--   · 新增 runtime_state：cognition / affect / dynamicMemory / relations / session boundary
+--     等复杂结构以原始 JSON 无损入库（不拆表，避免迁移丢字段）
 
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;          -- 权威记忆：断电不丢最近已提交事务；性能代价见 DESIGN §4.6
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -23,10 +26,22 @@ CREATE TABLE IF NOT EXISTS namespace (          -- 一个账号+主人组合 = �
   created_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS meta (               -- 单例状态：revision / settings 等
+CREATE TABLE IF NOT EXISTS meta (               -- 小体积单例状态：settings/revision/identity 等
   fp    TEXT NOT NULL,
   key   TEXT NOT NULL,
   value TEXT NOT NULL,                          -- JSON
+  PRIMARY KEY (fp, key)
+);
+
+-- 复杂运行状态原样保存：cognition / affect / dynamicMemory / relations /
+-- sessionBoundary / settings.diary / settings.dmBatches / settings.activityQueue …
+-- 迁移时整块写入，导出时整块还原 —— 新 schema 不认识某字段也不会丢。
+CREATE TABLE IF NOT EXISTS runtime_state (
+  fp         TEXT NOT NULL,
+  key        TEXT NOT NULL,                     -- 例如 'cognition' / 'affect' / 'settings'
+  value      TEXT NOT NULL,                     -- 原始 JSON（不裁剪、不重排）
+  digest     TEXT,                              -- sha256(value)，迁移校验用
+  updated_at INTEGER NOT NULL,
   PRIMARY KEY (fp, key)
 );
 
@@ -34,22 +49,25 @@ CREATE TABLE IF NOT EXISTS meta (               -- 单例状态：revision / set
 CREATE TABLE IF NOT EXISTS events (
   id         TEXT PRIMARY KEY,                  -- 事件 id（全局唯一，幂等键）
   fp         TEXT NOT NULL,
-  seq        INTEGER,                           -- 认知游标用
+  seq        INTEGER,
   at         INTEGER NOT NULL,
   kind       TEXT NOT NULL,
   text       TEXT NOT NULL DEFAULT '',
-  dedupe_key TEXT,                              -- 语义去重键（可空）
-  data       TEXT,                              -- JSON
+  dedupe_key TEXT,
+  data       TEXT,
   hash       TEXT,
-  archived   INTEGER NOT NULL DEFAULT 0         -- 1 = 已进入归档文件
+  archived   INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_events_dedupe
   ON events(fp, dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_events_fp_at   ON events(fp, at DESC);
 CREATE INDEX IF NOT EXISTS ix_events_fp_kind ON events(fp, kind, at DESC);
 
+-- 中文全文检索：trigram（实测 Node 24.21 可用）
+--   · ≥3 字：子串匹配（'区零里' 能命中 '…绝区零里…'）
+--   · <3 字：trigram 返回 0 条，必须走 LIKE 回退（见 DESIGN §4.4）
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-  text, content='events', content_rowid='rowid', tokenize='unicode61'
+  text, content='events', content_rowid='rowid', tokenize='trigram'
 );
 CREATE TRIGGER IF NOT EXISTS trg_events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
@@ -62,15 +80,24 @@ CREATE TRIGGER IF NOT EXISTS trg_events_au AFTER UPDATE ON events BEGIN
   INSERT INTO events_fts(rowid, text) VALUES (new.rowid, new.text);
 END;
 
+-- 关键词/标签检索（明确的话题、人名、BV 号等走这里，不依赖分词）
+CREATE TABLE IF NOT EXISTS event_keywords (
+  event_id TEXT NOT NULL,
+  fp       TEXT NOT NULL,
+  keyword  TEXT NOT NULL,
+  PRIMARY KEY (event_id, keyword)
+);
+CREATE INDEX IF NOT EXISTS ix_event_keywords_kw ON event_keywords(fp, keyword);
+
 -- ── 归档（元数据入库，载荷仍是文件，保留 digest 链） ────────────
 CREATE TABLE IF NOT EXISTS archives (
-  name       TEXT PRIMARY KEY,                  -- 文件名
+  name       TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
   count      INTEGER NOT NULL,
   from_at    INTEGER,
   to_at      INTEGER,
-  digest     TEXT NOT NULL,                     -- sha256(文件原始字节)
-  path       TEXT NOT NULL,                     -- 相对 state 目录
+  digest     TEXT NOT NULL,
+  path       TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
 
@@ -80,19 +107,19 @@ CREATE TABLE IF NOT EXISTS mirrors (
   fp         TEXT NOT NULL,
   status     TEXT NOT NULL CHECK (status IN ('pending','completed','failed')),
   attempts   INTEGER NOT NULL DEFAULT 0,
-  snapshot   TEXT,                              -- 仅 pending 时保留
-  targets    TEXT,                              -- JSON: [{target, marker}]
+  snapshot   TEXT,                              -- 仅 pending/failed 保留
+  targets    TEXT,                              -- JSON: [{target, marker, writtenAt}]
   error      TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_mirrors_fp_status ON mirrors(fp, status);
 
--- ── 记忆条目（取代 memories[] 与 owner.md 的事实部分） ─────────
+-- ── 记忆条目 ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS memories (
   id         TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
-  kind       TEXT NOT NULL,                     -- fact/inference/pending/experience/important/task/style/correction
+  kind       TEXT NOT NULL,
   text       TEXT NOT NULL,
   topic      TEXT,
   confidence REAL,
@@ -105,9 +132,9 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS ix_memories_fp_kind ON memories(fp, kind, updated_at DESC);
 
--- ── 派生日志：日记 / 任务日志 / 表达习惯 ──────────────────────
+-- ── 派生日志（.md 投影的权威源） ──────────────────────────────
 CREATE TABLE IF NOT EXISTS diary (
-  date       TEXT NOT NULL,                     -- YYYY-MM-DD
+  date       TEXT NOT NULL,
   fp         TEXT NOT NULL,
   body       TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -129,7 +156,7 @@ CREATE TABLE IF NOT EXISTS style_notes (
   body       TEXT NOT NULL
 );
 
--- ── 运营状态（低容量，JSON 列足够） ───────────────────────────
+-- ── 运营状态 ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS pending_ops (
   token      TEXT PRIMARY KEY,
   fp         TEXT NOT NULL,
@@ -178,7 +205,7 @@ CREATE TABLE IF NOT EXISTS leases (
   holder     TEXT
 );
 
--- ── 养鱼业务（取代三个 JSON） ────────────────────────────────
+-- ── 养鱼业务 ────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS pool_items (
   bvid       TEXT NOT NULL,
   fp         TEXT NOT NULL,
@@ -217,7 +244,7 @@ CREATE TABLE IF NOT EXISTS interest_events (
   id     TEXT PRIMARY KEY,
   fp     TEXT NOT NULL,
   at     INTEGER NOT NULL,
-  signal TEXT NOT NULL,      -- like/treasure/dislike/skip/like_up
+  signal TEXT NOT NULL,
   topic  TEXT,
   delta  REAL,
   text   TEXT,
