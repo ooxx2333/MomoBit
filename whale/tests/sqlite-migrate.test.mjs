@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 迁移工具测试（阶段 2.1）
  * 全部使用临时目录 + 合成数据；不碰 ~/.bili-ai、不碰 ~/.dsh 的真实数据。
  */
@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { loadSources, preflight, backup, migrate, verify, runMigration } from '../tools/lib/sqlite/migrate.mjs';
 import { canonicalJson, eventHash } from '../tools/lib/sqlite/hash.mjs';
 import { fingerprint } from '../tools/lib/life-store.mjs';
+import { openStore } from '../tools/lib/sqlite/store.mjs';
 
 const results = [];
 function test(name, fn) {
@@ -453,16 +454,24 @@ test('U 单独备份：源有问题时必须拒绝，不能备份出半份数据
   );
 });
 
-test('V 真强杀：子进程迁移中途被杀，续跑后仍能完整迁移', () => {
+test('V 真强杀：子进程迁移中途被杀，续跑后仍能完整迁移', async () => {
   const h = makeHome({ eventCount: 2500, archiveCount: 2, perArchive: 150 });
   const tdb = path.join(h.root, 'v.sqlite');
   const adir = path.join(h.root, 'va');
-  const child = spawn(process.execPath, [
-    path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'sqlite-migrate-child.mjs'),
-    h.home, h.dshHome, tdb, adir,
-  ], { stdio: 'ignore' });
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);
+  const phase = path.join(h.root, 'phase.txt');
+  const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const child = spawn(process.execPath, [path.join(here, 'sqlite-migrate-child.mjs'), h.home, h.dshHome, tdb, adir, 'fresh', phase], { stdio: 'ignore' });
+
+  // 等子进程自己报告「事件事务已提交」（确定性时点，不再靠 sleep 猜）。
+  const deadline = Date.now() + 60000;
+  while (!fs.existsSync(phase) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  assert.ok(fs.existsSync(phase), '子进程没有到达 afterEventsCommit 阶段');
   child.kill('SIGKILL');
+
+  // 必须等它真正退出：它没退出前还握着 WAL 锁，续跑会撞 SQLITE_BUSY。
+  const exited = await new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  assert.equal(exited.signal, 'SIGKILL', '子进程应被 SIGKILL 杀掉：' + JSON.stringify(exited));
+
   let lastErr = null;
   for (let i = 0; i < 5; i++) {
     try {
@@ -479,6 +488,58 @@ test('V 真强杀：子进程迁移中途被杀，续跑后仍能完整迁移', 
   const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
   assert.equal(ver.ok, true, JSON.stringify(ver.problems));
   assert.equal(ver.actual.events, h.eventCount);
+});
+
+test('W 状态摘要：runtime_state 被改，verify 必须发现', () => {
+  const h = makeHome({ eventCount: 3 });
+  const tdb = path.join(h.root, 'w.sqlite');
+  const adir = path.join(h.root, 'wa');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir }).ok, true);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(tdb);
+  db.prepare("UPDATE runtime_state SET value = ? WHERE key = 'checkpoint'").run(JSON.stringify({ tampered: true }));
+  db.close();
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(ver.problems.some((p) => p.code === 'STATE_DIGEST_MISMATCH'), JSON.stringify(ver.problems));
+});
+
+test('X 损坏库：拒绝自动重建，也不能给它改名', () => {
+  const h = makeHome({ eventCount: 2 });
+  const tdb = path.join(h.root, 'x.sqlite');
+  const adir = path.join(h.root, 'xa');
+  // 造一个「有 SQLite 头但没有合法页结构」的文件：探针应判 corrupt，而不是改名重来。
+  const junk = Buffer.alloc(4096);
+  Buffer.from('SQLite format 3\0', 'binary').copy(junk, 0);
+  for (let i = 16; i < junk.length; i++) junk[i] = (i * 37) & 0xff;
+  fs.writeFileSync(tdb, junk);
+  const before = fs.readFileSync(tdb);
+  assert.throws(
+    () => migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true }),
+    (e) => e.code === 'MIGRATE_TARGET_CORRUPT',
+  );
+  assert.ok(fs.existsSync(tdb), '损坏库必须原地保留');
+  assert.deepEqual(fs.readFileSync(tdb), before, '损坏库内容不能被改动');
+  assert.equal(fs.readdirSync(h.root).filter((n) => n.includes('x.sqlite.broken-')).length, 0, '不许出现 .broken-* 改名');
+});
+
+test('Y 空 schema 库：连同 WAL/SHM 一起隔离，再新建', () => {
+  const h = makeHome({ eventCount: 4 });
+  const tdb = path.join(h.root, 'y.sqlite');
+  const adir = path.join(h.root, 'ya');
+  const store = openStore({ file: tdb, fp: h.fp, archiveRoot: adir });
+  store.close();
+  fs.writeFileSync(tdb + '-wal', 'wal');
+  fs.writeFileSync(tdb + '-shm', 'shm');
+  const out = migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true });
+  assert.equal(out.ok, true);
+  const moved = fs.readdirSync(h.root).filter((n) => n.includes('y.sqlite.broken-'));
+  // 探测时 SQLite 自己会重放并清理这两份文件；这里能验的是「旧库没有被留下」。
+  assert.ok(moved.length >= 1, '空库必须被隔离');
+  assert.equal(fs.existsSync(tdb + '-wal'), false, '旧 WAL 不许留下');
+  assert.equal(fs.existsSync(tdb + '-shm'), false, '旧 SHM 不许留下');
+  assert.equal(verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir }).ok, true);
 });
 
 const failed = results.filter((r) => !r.ok);

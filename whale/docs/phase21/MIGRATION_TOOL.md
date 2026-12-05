@@ -121,3 +121,19 @@ node tools/bili.mjs migrate verify --db <file.sqlite>
 附带：`--resume` 遇到「上次强杀留下的空库」（schema 已建、meta 未写、零数据）会改名为 `<db>.broken-<ts>` 后重来；有数据的库仍严格拒绝。
 
 测试：`tests/sqlite-migrate.test.mjs` 22 个用例，连续三轮 22/22；Adapter 回归 36 项全过；`node --check` 全 0。
+
+## 9. 第四轮修复（v4：只改四项阻断）
+
+1. **空库/损坏库三分（P1-1）**：`probeCrashedDatabase()` 改成四态返回 `{state, reason}`：
+   - `empty-schema`：schema 完整或「建表被强杀、现有表全空」，且所有业务表 0 行、meta 无迁移记录 → 唯一允许隔离重建的情况；隔离时连同 `-wal` / `-shm` 一起改名。
+   - `has-data`：有 `migration.id`，或任何业务表有行，或 meta 有非 `schema_version` 记录 → 走正常续跑。
+   - `not-sqlite` / `corrupt`：文件头不对、缺表、`schema_version` 不符、未知表有数据、打不开 → **一律拒绝自动改名**，报 `MIGRATE_TARGET_CORRUPT` / `MIGRATE_TARGET_INVALID`，原文件一字节不动。
+   - 探针用读写连接打开（只为让 SQLite 重放上次强杀留下的 WAL；没有只读连接会因 WAL 恢复失败而把空库误判成损坏）。
+   - FTS5 影子表（`*_fts_data` 等）不计入「未知表有数据」。
+2. **热区事件内容校验（P1-2）**：`verify()` 对每条源事件用 `eventHash(normalizeLegacyEvent(ev))` 重算，与库内 `events.hash` 逐条比对（`EVENT_MISSING` / `EVENT_HASH_MISMATCH`）。不再依赖可能为空的 `legacyHash` 摘要。
+3. **状态内容摘要（P2-1）**：新增 `stateSnapshotOf(src)` / `stateSnapshotFromDb(db, fp)`，把 `runtime_state` 全部分区 + `meta.settings` 规范化后算 SHA-256，与源快照摘要比对，不一致报 `STATE_DIGEST_MISMATCH`（带前 10 个差异 key）。
+4. **SIGKILL 测试（P2-2）**：`tests/sqlite-migrate-child.mjs` 接受阶段文件参数，事件事务提交后写 `events-committed` 并挂起；V 用例轮询阶段文件 → `SIGKILL` → **`await child.once('exit')`** → 断言 `signal === 'SIGKILL'` → 再续跑。不再用 sleep 猜时点。
+
+新增测试：`W`（改 `runtime_state` 后 verify 报 `STATE_DIGEST_MISMATCH`）、`X`（损坏库拒绝重建且原文件字节不变、无 `.broken-*`）、`Y`（空 schema 库连同 WAL/SHM 隔离后重建、verify 通过）。
+
+测试：`tests/sqlite-migrate.test.mjs` **25 个用例，连续三轮 25/25**；Adapter 回归 43 项全过；`node --check` 三个文件全 0。

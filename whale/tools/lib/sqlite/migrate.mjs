@@ -1,4 +1,4 @@
-/**
+﻿/**
  * JSON → SQLite 迁移工具（阶段 2.1）
  *
  * 设计约束（对应 SQLITE_MIGRATION_DESIGN.md v6）：
@@ -312,6 +312,37 @@ export function loadSources({ home, dshHome, sourceLabel = '~/.bili-ai' }) {
 
 /** 旧 JSON 事件的 hash 属于另一套算法（字段 schema 不同），迁移时按 SQLite 契约重算，
  *  旧 hash 原样保留在 data.legacyHash 里，并在报告与 verify 里做内容级对照。 */
+/** 迁移时写进库里的状态分区快照（与 migrate() 的写入规则一一对应）。 */
+function stateSnapshotOf(src) {
+  const st = src.state || {};
+  const runtime = {};
+  for (const [srcKey, dstKey] of Object.entries(STATE_FIELDS)) {
+    if (st[srcKey] !== undefined) runtime[dstKey] = st[srcKey];
+  }
+  const knownKeys = new Set([...Object.keys(STATE_FIELDS), 'settings', 'events', 'memories']);
+  for (const [k, v] of Object.entries(st)) {
+    if (!knownKeys.has(k)) runtime['extras:' + k] = v;
+  }
+  if (src.checkpoint) runtime.checkpoint = src.checkpoint;
+  if (src.docs.memoryState) runtime.memory_state = src.docs.memoryState;
+  for (const d of src.docs.lifeDiaries || []) runtime['life-diary:' + d.name] = { body: d.body };
+  return { runtime, settings: st.settings === undefined ? null : st.settings };
+}
+
+/** 从库里读回同一份状态快照，用于摘要比对。 */
+function stateSnapshotFromDb(db, fp) {
+  const runtime = {};
+  for (const r of db.prepare('SELECT key, value FROM runtime_state WHERE fp = ?').all(fp)) {
+    try { runtime[r.key] = JSON.parse(r.value); } catch { runtime[r.key] = { __unparsable: r.value }; }
+  }
+  const row = db.prepare("SELECT value FROM meta WHERE fp = ? AND key = 'settings'").get(fp);
+  let settings = null;
+  if (row) {
+    try { settings = JSON.parse(row.value); } catch { settings = { __unparsable: row.value }; }
+  }
+  return { runtime, settings };
+}
+
 function legacyEventsDigest(events) {
   const rows = events.map((e) => ({ id: String(e.id), at: Number(e.at) || 0, kind: String(e.kind ?? ''), hash: e.hash ?? null }));
   return sha256(Buffer.from(canonicalJson(rows)));
@@ -397,28 +428,86 @@ function manifestDigestOf(src) {
   return sha256(canonicalJson(src.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))));
 }
 
-/** 判断 --resume 目标是不是「上次被强杀留下的空库」。 */
+/** 迁移身份表：判断一个库「能不能确认是空的」时，必须把这些表都数一遍。 */
+const BUSINESS_TABLES = [
+  'events', 'archive_events', 'archive_items', 'archives', 'memories', 'mirrors',
+  'runtime_state', 'pool_items', 'ups', 'interest_topics', 'interest_events',
+  'diary', 'task_logs', 'style_notes',
+];
+
+/**
+ * 判断 --resume 指向的库属于哪种情况。四态：
+ *   empty-schema —— schema 完整、版本匹配、所有业务表为 0 行（唯一允许自动隔离重建的情况）
+ *   has-data     —— 能确认有迁移身份或任何业务数据（走正常续跑）
+ *   not-sqlite   —— 文件头不是 SQLite
+ *   corrupt      —— 损坏 / 缺表 / 版本不符 / 无法判断（一律拒绝自动改名重建）
+ */
 function probeCrashedDatabase(file) {
-  let head = '';
+  if (!fs.existsSync(file)) return { state: 'corrupt', reason: '文件不存在' };
+  let head;
   try {
     head = fs.readFileSync(file).subarray(0, 16).toString('binary');
-  } catch {
-    return 'broken';
+  } catch (e) {
+    return { state: 'corrupt', reason: '无法读取文件：' + e.message };
   }
-  if (!head.startsWith('SQLite format 3')) return 'not-sqlite';
+  if (!head.startsWith('SQLite format 3')) return { state: 'not-sqlite', reason: '文件头不是 SQLite' };
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   let db = null;
   try {
-    db = new DatabaseSync(file, { readOnly: true });
+    // 注意：这里不能 readOnly 打开。强杀会把已提交事务留在 -wal 里，
+    // 只读连接没有写权限去重放 WAL，SQLite 会直接报错，于是「刚被杀掉的空库」
+    // 会被误判成 corrupt。用读写连接只为让它完成 WAL 恢复，下面全是读操作。
+    db = new DatabaseSync(file);
     const hasId = db.prepare("SELECT value FROM meta WHERE key = 'migration.id'").get();
-    if (hasId) return 'has-id';
-    const counts = db.prepare('SELECT (SELECT COUNT(*) FROM events) + (SELECT COUNT(*) FROM archives) + (SELECT COUNT(*) FROM memories) + (SELECT COUNT(*) FROM archive_events) c').get();
-    return Number(counts.c) === 0 ? 'empty' : 'has-id';
-  } catch {
-    return 'broken';
+    if (hasId) return { state: 'has-data', reason: '已写入 migration.id' };
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+    // 缺表本身不判死：强杀可能发生在建表过程中（schema 只建了一半）。
+    // 真正判死的是「有任何一行数据」或「有迁移身份但版本对不上」。
+    const missing = ['meta', ...BUSINESS_TABLES].filter((t) => !tables.has(t));
+    const ver = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    // schema_version 缺失本身不判死：强杀可能发生在建表之后、写版本之前。
+    // 但「版本存在且不一致」一定是别的库/旧库，不能碰。
+    if (ver && Number(ver.value) !== MIGRATION_VERSION) {
+      return { state: 'corrupt', reason: `schema_version=${ver.value} 与迁移工具期望的 ${MIGRATION_VERSION} 不一致` };
+    }
+    // 逐个已存在的业务表检查：有任何一行，就不许自动重建。
+    const nonEmpty = BUSINESS_TABLES.filter((t) => tables.has(t)).map((t) => ({ t, n: Number(db.prepare('SELECT COUNT(*) c FROM ' + t).get().c) })).filter((r) => r.n > 0);
+    if (nonEmpty.length) return { state: 'has-data', reason: '业务表有数据：' + nonEmpty.map((r) => r.t + '=' + r.n).join(',') };
+    // meta 里除了 schema_version 之外的内容都算「写过东西」，不认它是空库。
+    if (tables.has('meta')) {
+      const metaRows = Number(db.prepare('SELECT COUNT(*) c FROM meta').get().c);
+      const allowedMeta = ver ? 1 : 0;
+      if (metaRows > allowedMeta) return { state: 'has-data', reason: 'meta 里有 ' + (metaRows - allowedMeta) + ' 条非 schema_version 记录' };
+    }
+    // 我们 schema 之外的表：有数据就判断不了来历，一律当真数据对待，不许动。
+    const known = new Set(['meta', ...BUSINESS_TABLES]);
+    // FTS5 的影子表（events_fts_data/_config/_idx/_docsize 等）由索引自己维护，
+    // 它们有行不代表有业务数据，直接排除。
+    const isFtsInternal = (t) => /_fts(_data|_config|_idx|_docsize|_content)?$/.test(t);
+    const unknownWithData = [...tables].filter((t) => !known.has(t) && !isFtsInternal(t) && Number(db.prepare('SELECT COUNT(*) c FROM ' + t).get().c) > 0);
+    if (unknownWithData.length) return { state: 'corrupt', reason: '未知表里有数据：' + unknownWithData.join(',') };
+    // 强杀可能发生在建表过程中：schema 不完整，但现有表全是空的 → 仍然可证明没有数据。
+    if (missing.length) return { state: 'empty-schema', reason: 'schema 不完整（缺 ' + missing.join(',') + '），但现有表全为空' };
+    return { state: 'empty-schema', reason: 'schema 完整、版本匹配、全部业务表为空' };
+  } catch (e) {
+    return { state: 'corrupt', reason: '无法判断（' + e.message + '）' };
   } finally {
     try { db?.close(); } catch {}
   }
+}
+
+/** 只隔离「已被证明是空 schema」的库；连同 WAL/SHM 一起改名，别把上次强杀的辅助文件留下。 */
+function quarantineCrashedDatabase(file) {
+  const stamp = '.broken-' + Date.now();
+  const moved = [];
+  for (const suffix of ['', '-wal', '-shm']) {
+    const from = file + suffix;
+    if (!fs.existsSync(from)) continue;
+    const to = from + stamp;
+    fs.renameSync(from, to);
+    moved.push(to);
+  }
+  return moved;
 }
 
 function insertMeta(db, fp, key, value) {
@@ -428,7 +517,7 @@ function insertMeta(db, fp, key, value) {
 /**
  * 迁移：把 JSON 源写进新的 SQLite。重复执行幂等；--resume 允许在已有库上继续。
  */
-export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, src: lockedSrc = null, expectDigest = null }) {
+export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, src: lockedSrc = null, expectDigest = null, hooks = {} }) {
   // 允许上层把「同一个已锁定快照」传进来（runMigration 就是这么做的），
   // 这样备份、迁移、校验用的都是同一份源，而不是各自重新读一遍。
   const src = lockedSrc || loadSources({ home, dshHome });
@@ -437,6 +526,8 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, sr
     throw err;
   }
   if (!dbPath) fail('MIGRATE_NO_TARGET', '没有指定目标 .sqlite 路径');
+  // 预警在「目标库探测」之前就要可用：探测本身可能会产生 EMPTY_TARGET_QUARANTINED。
+  const warnings = [];
   let exists = fs.existsSync(dbPath);
   if (exists && !resume) {
     fail('MIGRATE_TARGET_EXISTS', `目标已存在：${dbPath}（确认要续跑请加 --resume）`);
@@ -445,16 +536,20 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, sr
   // 这种库没有数据可丢，改名归档后重来；有数据的库仍然严格拒绝。
   if (exists && resume) {
     const probe = probeCrashedDatabase(dbPath);
-    if (probe === 'not-sqlite') fail('MIGRATE_TARGET_INVALID', '目标文件不是 SQLite 数据库：' + dbPath);
-    if (probe === 'empty' || probe === 'broken') {
-      fs.renameSync(dbPath, dbPath + '.broken-' + Date.now());
+    if (probe.state === 'not-sqlite') fail('MIGRATE_TARGET_INVALID', '目标文件不是 SQLite 数据库：' + dbPath);
+    if (probe.state === 'corrupt') {
+      // 损坏 / 缺表 / 版本不符 / 判断不了 —— 一律拒绝自动改名重建，交给人。
+      fail('MIGRATE_TARGET_CORRUPT', '目标库无法确认为空库，拒绝自动重建；请人工检查后处理：' + dbPath, { reason: probe.reason });
+    }
+    if (probe.state === 'empty-schema') {
+      const moved = quarantineCrashedDatabase(dbPath);
+      warnings.push({ code: 'EMPTY_TARGET_QUARANTINED', message: '目标库已确认为空 schema（上次强杀留下的），已连同 WAL/SHM 改名归档', moved });
       exists = false;
     }
   }
   const store = openStore({ file: dbPath, fp: src.fp, archiveRoot: archivesDir });
   const db = store.db;
   const stats = { events: 0, archiveEvents: 0, archives: 0, memories: 0, mirrors: 0, pool: 0, ups: 0, interestTopics: 0, interestEvents: 0, diary: 0, tasks: 0, style: 0 };
-  const warnings = [];
 
   try {
     // 源清单摘要：把「这次迁移读到的所有源文件」钉成一个不可变身份。
@@ -600,6 +695,9 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, sr
     });
 
     // 镜像账本已在上面与事件同一事务写入（见「热区事件 + 镜像账本」）。
+    // 仅供「真实强杀」测试：让子进程在这里落一个阶段标记，父进程据此确定
+    // 「事件事务已提交、迁移未完成」这个时刻再杀，而不是靠 sleep 猜。
+    hooks.afterEventsCommit?.();
 
     // ---- 三池子 / UP / 兴趣 ----
     tx(db, () => {
@@ -723,6 +821,27 @@ export function verify({ home, dshHome, dbPath, archivesDir, src: lockedSrc = nu
     const dbLegacyDigest = sha256(Buffer.from(canonicalJson(dbLegacyRows)));
     const srcLegacyDigest = legacyEventsDigest(src.state.events);
     if (dbLegacyDigest !== srcLegacyDigest) problems.push({ code: 'CONTENT_DIGEST_MISMATCH', message: '事件内容摘要与源不一致', src: srcLegacyDigest, db: dbLegacyDigest });
+
+    // 内容级对照（P1）：不能用 legacyHash 摘要糊弄过去 —— 旧事件的 legacyHash 可能全是 null，
+    // 正文/负载被改也看不出来。这里按 Adapter 的 eventHash 契约逐条重算并比对。
+    const hotHashes = new Map(db.prepare('SELECT id, hash FROM events').all().map((r) => [String(r.id), r.hash]));
+    for (const ev of src.state.events) {
+      const id = String(ev.id);
+      const expectHash = eventHash(normalizeLegacyEvent(ev, src.fp));
+      if (!hotHashes.has(id)) problems.push({ code: 'EVENT_MISSING', eventId: id });
+      else if (hotHashes.get(id) !== expectHash) problems.push({ code: 'EVENT_HASH_MISMATCH', eventId: id, expect: expectHash, actual: hotHashes.get(id) });
+    }
+
+    // 状态分区的内容级校验：迁移写入的是 runtime_state / meta，必须整块对照而不是只比行数。
+    const stateSrc = stateSnapshotOf(src);
+    const stateDb = stateSnapshotFromDb(db, src.fp);
+    const stateSrcDigest = sha256(canonicalJson(stateSrc));
+    const stateDbDigest = sha256(canonicalJson(stateDb));
+    if (stateSrcDigest !== stateDbDigest) {
+      const keys = new Set([...Object.keys(stateSrc.runtime || {}), ...Object.keys(stateDb.runtime || {})]);
+      const diff = [...keys].filter((k) => canonicalJson(stateSrc.runtime?.[k] ?? null) !== canonicalJson(stateDb.runtime?.[k] ?? null));
+      problems.push({ code: 'STATE_DIGEST_MISMATCH', expect: stateSrcDigest, actual: stateDbDigest, keys: diff.slice(0, 10) });
+    }
 
     const fts = db.prepare('SELECT COUNT(*) c FROM events_fts').get().c;
     if (fts !== actual.events) problems.push({ code: 'FTS_MISMATCH', expect: actual.events, actual: fts });
