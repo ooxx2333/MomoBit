@@ -122,6 +122,9 @@ assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
   }), /BUDGET_AFTER_LOCK/)
   assert.equal(checks, 4, 'S1-6 POST_LOCK_CHECK')
   assert.notEqual(readAuthoritative().settings.locked, true, 'S1-6 MUTATOR_RAN')
+  // 预算检查失败后锁必须已释放：紧接着一次正常事务应当成功
+  await kernel.tx(s => { s.settings.after = 1 })
+  assert.equal(readAuthoritative().settings.after, 1, 'S1-6 LOCK_LEAK')
 }
 
 // S1-7 归档 hook 位置：afterMutate 在 checkpoint 写之前执行（归档失败 → 不提交）
