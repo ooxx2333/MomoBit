@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 's1-acc-'))
 process.env.USERPROFILE = home
@@ -44,7 +45,13 @@ const seed = { version: 1, revision: 0, events: [], settings: {} }
 fs.writeFileSync(file, JSON.stringify(seed) + '\n')
 
 // S1-1 checkpoint 先于 state 写，且带身份与 digest
-await kernel.tx(s => { s.events.push({ id: 'a' }); s.settings.k = 1 })
+{
+  const order = []
+  const origRename = fs.renameSync
+  fs.renameSync = (from, to) => { order.push(to === file ? 'state' : 'checkpoint'); return origRename(from, to) }
+  try { await kernel.tx(s => { s.events.push({ id: 'a' }); s.settings.k = 1 }) } finally { fs.renameSync = origRename }
+  assert.deepEqual(order, ['checkpoint', 'state'], 'S1-1 WRITE_ORDER')
+}
 const cp1 = JSON.parse(fs.readFileSync(checkpointFile, 'utf8'))
 const st1 = JSON.parse(fs.readFileSync(file, 'utf8'))
 assert.equal(cp1.schema, 1)
@@ -87,18 +94,34 @@ assert.equal(optionalError, null, optionalError?.message)
 const cpAfter = JSON.parse(fs.readFileSync(checkpointFile, 'utf8'))
 assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
 
-// S1-6 多进程锁：外部持锁时 tx 等待并在锁释放后成功；锁后预算检查生效
+// S1-6 多进程锁：独立子进程持锁，父进程事务等待并在释放后提交
 {
-  const release = await acquireProcessLock(file)
+  const { spawn } = await import('node:child_process')
+  const child = spawn(process.execPath, ['-e', `
+    const m = await import(process.env.LOCK_MODULE)
+    const release = await m.acquireProcessLock(process.env.LOCK_FILE)
+    console.log('locked')
+    setTimeout(release, 400)
+  `, ], { env: { ...process.env, LOCK_MODULE: pathToFileURL(path.join(process.cwd(), 'tools/lib/process-lock.mjs')).href, LOCK_FILE: file }, stdio: ['ignore', 'pipe', 'inherit'] })
+  await new Promise((resolve, reject) => {
+    child.stdout.on('data', d => { if (String(d).includes('locked')) resolve() })
+    child.on('exit', () => reject(new Error('CHILD_EXITED_TOO_EARLY')))
+  })
+  const started = Date.now()
+  await kernel.tx(s => { s.settings.crossProc = 1 })
+  const waited = Date.now() - started
+  assert.ok(waited >= 250, 'S1-6 DID_NOT_WAIT_FOR_CHILD_LOCK: ' + waited)
+  assert.equal(readAuthoritative().settings.crossProc, 1, 'S1-6 CHILD_LOCK_TX_LOST')
+
+  // 锁后预算检查（同进程，仅验证检查点位置）
+  const release2 = await acquireProcessLock(file)
   let checks = 0
-  setTimeout(release, 120)
+  setTimeout(release2, 120)
   await assert.rejects(() => kernel.tx(s => { s.settings.locked = true }, {
     checkOperation: () => { checks += 1; if (checks === 4) throw new Error('BUDGET_AFTER_LOCK') },
   }), /BUDGET_AFTER_LOCK/)
   assert.equal(checks, 4, 'S1-6 POST_LOCK_CHECK')
   assert.notEqual(readAuthoritative().settings.locked, true, 'S1-6 MUTATOR_RAN')
-  await kernel.tx(s => { s.settings.after = 1 })
-  assert.equal(readAuthoritative().settings.after, 1, 'S1-6 LOCK_LEAK')
 }
 
 // S1-7 归档 hook 位置：afterMutate 在 checkpoint 写之前执行（归档失败 → 不提交）
