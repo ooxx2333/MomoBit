@@ -216,7 +216,7 @@ class Settings:
             agent_timeout=int(get("AGENT_TIMEOUT_SEC", "900") or 900),
             mode=get("BRIDGE_MODE", "headless"),
             react_emoji=get("REACT_EMOJI", "random"),
-            persona_file=get("PERSONA_FILE", str(HERE / "persona.md")),
+            persona_file=get("PERSONA_FILE", str(Path.home() / ".bili-ai" / "persona.md")),
             notify_open_id=get("NOTIFY_OPEN_ID") or get("DEFAULT_OPEN_ID"),
             image_engine=get("IMAGE_ENGINE", "auto"),
             image_count=int(get("IMAGE_COUNT", "3") or 3),
@@ -1017,20 +1017,29 @@ def detect_image_request(text: str) -> str:
     return subject
 
 def _persona_block(settings: Settings) -> str:
-    """读取 persona.md（改完不用重启桥接，按 mtime 自动重载）。"""
-    path = Path(settings.persona_file) if settings.persona_file else HERE / "persona.md"
+    """读取核心人格（~/.bili-ai/persona.md，改完按 mtime 自动重载）。
+
+    阶段 1.1：飞书与 B站共用同一份核心人格；旧版 feishu/persona.md 不再参与运行。
+    核心缺失时**明确失败**：日志报错 + 明确标记，不静默用旧人设顶上。
+    """
+    path = Path(settings.persona_file) if settings.persona_file else Path.home() / ".bili-ai" / "persona.md"
     if not path.is_file():
-        return "你是一只叫 MomoBit（桃桃比特）的兔娘助手，说话活泼但做事靠谱。"
+        log(f"persona: 核心人格文件缺失 -> {path}（不会回退 feishu/persona.md）")
+        return "（⚠️ 核心人格文件缺失：请恢复 ~/.bili-ai/persona.md；旧版 feishu/persona.md 不再自动生效）"
     try:
         mtime = path.stat().st_mtime
         cached = _PERSONA_CACHE.get(str(path))
         if cached and cached[0] == mtime:
             return cached[1]
         text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            log(f"persona: 核心人格文件为空 -> {path}")
+            return "（⚠️ 核心人格文件为空：请恢复 ~/.bili-ai/persona.md）"
         _PERSONA_CACHE[str(path)] = (mtime, text)
         return text
-    except OSError:
-        return "你是一只叫 MomoBit（桃桃比特）的兔娘助手，说话活泼但做事靠谱。"
+    except OSError as exc:
+        log(f"persona: 读取核心人格失败 -> {path}: {exc}")
+        return "（⚠️ 核心人格读取失败：请检查 ~/.bili-ai/persona.md）"
 
 
 def build_prompt(

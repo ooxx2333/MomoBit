@@ -11,13 +11,14 @@
 //   node bili.mjs memory diary [--note "…"] [--important] [--date YYYY-MM-DD] [--list]
 //   node bili.mjs memory recall <关键词> [--limit 5]
 //   node bili.mjs memory index                      # 重建记忆地图
+//   node bili.mjs memory repair [--scan] [--since 7] [--dry] [--json]   # 补写未完成的镜像
 import {
   MEMORY_DIR, OWNER, STATE_MD,
   initIdentity, boot, readState, writeState, rememberFact, correctFact, effectiveFacts,
-  appendDiary, appendTaskLog, listDiary, recall, rebuildIndex, migrateIdentity,
+  appendDiary, appendTaskLog, listDiary, recall, rebuildIndex, migrateIdentity, stateLines,
 } from '../lib/memory.mjs'
-import { remember as memoryRemember, context as memoryContext, memoryStatus } from '../lib/memory-api.mjs'
-import { loadPersona, personaStatus } from '../lib/persona.mjs'
+import { remember as memoryRemember, context as memoryContext, memoryStatus, repairMemories } from '../lib/memory-api.mjs'
+import { loadPersona, personaStatus, migrateLegacyPersona } from '../lib/persona.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (n) => argv.includes(`--${n}`)
@@ -54,21 +55,38 @@ try {
       const next = writeState(kv())
       console.log(JSON.stringify(next, null, 2))
     } else {
-      console.log(STATE_MD)
-      if (!readState().updatedAt) console.log('（还没有状态，用 memory state --set lastWake=… 记录）')
+      // 阶段 1.1：权威 = state.json；投影（state.md）只作参考
+      const state = readState()
+      const lines = stateLines(state)
+      console.log(lines.length ? lines.join('\n') : '（还没有状态，用 memory state --set lastWake=… 记录）')
+      if (flag('json')) console.log(JSON.stringify(state, null, 2))
+      if (flag('md')) console.log('\n--- state.md 投影 ---\n' + STATE_MD)
     }
+  } else if (cmd === 'repair') {
+    const r = repairMemories({
+      scan: !flag('no-scan'),
+      sinceDays: Number(flat('since') ?? 7) || 7,
+      dry: flag('dry'),
+    })
+    if (flag('json')) console.log(JSON.stringify(r, null, 2))
+    else {
+      console.log(`镜像修复：补写 ${r.repaired.length} 条，失败 ${r.failed.length} 条，扫描 ${r.scanned} 条${r.dry ? '（dry-run，未写入）' : ''}`)
+      for (const x of r.repaired) console.log(`  ✓ ${x.eventId} · ${x.kind} → ${x.target}`)
+      for (const x of r.failed) console.log(`  ✗ ${x.eventId} · ${x.error}`)
+    }
+    if (r.failed.length) process.exit(1)
   } else if (cmd === 'remember') {
     const text = flat('text') ?? flat('fact')
     if (!text || text === true) throw new Error('用法：memory remember --kind fact|inference|pending|experience|important|task|style|correction --text "…" [--source 对话|bili|feishu] [--confidence low|mid|high] [--topic …] [--task …] [--id f003 --reason …]')
     const r = await memoryRemember({
       kind: flat('kind') ?? 'fact', text, source: flat('source'),
       confidence: flat('confidence'), topic: flat('topic'), task: flat('task'),
-      id: flat('id'), reason: flat('reason'), scene: flat('scene'), dedupeKey: flat('dedupe'),
+      id: flat('id'), reason: flat('reason'), scene: flat('scene'), dedupeKey: flat('dedupe'), force: flag('force'),
     })
     if (flag('json')) console.log(JSON.stringify(r, null, 2))
     else console.log(r.skipped
-      ? `已存在，跳过重复写入（${r.dedupeKey}）`
-      : `已写入 [${r.id}] ${r.kind} · 镜像：${r.mirrors.map((m) => m.target).join(' / ') || '仅事件流'}`)
+      ? `已存在，跳过重复写入（${r.dedupeKey}；镜像 ${r.mirror?.status || 'unknown'}）`
+      : `已写入 [${r.id}] ${r.kind} · 镜像：${r.mirrors.map((m) => m.skipped ? m.target + '(已存在)' : m.target).join(' / ') || '仅事件流'}`)
   } else if (cmd === 'correct') {
     const id = flat('id'), reason = flat('reason'), value = flat('value')
     if (!id || !reason || !value) throw new Error('用法：memory correct --id f003 --reason "为什么改" --value "新的事实"')
@@ -104,6 +122,11 @@ try {
     if (sub === 'show') {
       const p = loadPersona({ scene: flat('scene') })
       console.log(p.text)
+    } else if (sub === 'migrate') {
+      const r = migrateLegacyPersona()
+      console.log(r.migrated
+        ? `已把旧版人格迁移成核心：${r.path}（来源 ${r.from}${r.backup ? '，备份 ' + r.backup : ''}）`
+        : `未迁移（${r.reason || 'unknown'}）；核心已存在时不会覆盖`)
     } else {
       console.log(JSON.stringify(personaStatus(), null, 2))
     }

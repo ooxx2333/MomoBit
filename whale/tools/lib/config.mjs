@@ -83,7 +83,7 @@ let cache = null
 export function config({fresh=false}={}) {
   if (cache&&!fresh) return cache
   let user = {}
-  try { user = JSON.parse(fs.readFileSync(configPath, 'utf8')) } catch { /* 没配置就用默认 */ }
+  try { user = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')) } catch { /* 没配置就用默认 */ }
   cache = withoutRetiredListening(merge(DEFAULTS, user))
   cache.__hasUserFile = Object.keys(user).length > 0
   return cache

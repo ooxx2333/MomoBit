@@ -26,6 +26,24 @@ function write(file, text) {
   fs.writeFileSync(file, text, 'utf8')
 }
 
+// ---------- 阶段 1.1：镜像幂等标记 ----------
+// 每条镜像行末尾带 `<!-- ev:<eventId> -->`。repair / 重试时先查这个标记，
+// 已存在就不再追加 —— 这就是「以 eventId 为幂等键」的落点。
+const MARKER_RE = /\s*<!--\s*ev:([0-9a-fA-F-]{8,64})\s*-->/g
+
+export function markerFor(eventId) {
+  return eventId ? `<!-- ev:${eventId} -->` : ''
+}
+
+export function stripMarkers(text) {
+  return String(text ?? '').replace(MARKER_RE, '')
+}
+
+export function hasMarker(text, eventId) {
+  if (!eventId) return false
+  return new RegExp('<!--\\s*ev:' + String(eventId).replace(/[^\w-]/g, '') + '\\s*-->').test(String(text ?? ''))
+}
+
 export function nowText() {
   const d = new Date()
   const p = (n) => String(n).padStart(2, '0')
@@ -111,17 +129,17 @@ function nextFactId(text) {
   return 'f' + String((ids.length ? Math.max(...ids) : 0) + 1).padStart(3, '0')
 }
 
-export function rememberFact({ fact, source = '对话', confidence = 'mid', topic = '其他' }) {
+export function rememberFact({ fact, source = '对话', confidence = 'mid', topic = '其他', marker = '' }) {
   ensure()
   let text = readOwner()
   if (!text) text = '# 主人档案（记录主人是谁、喜欢什么、怎么相处）\n\n| id | 事实 | 主题 | 来源 | 时间 | 置信度 | 状态 |\n|---|---|---|---|---|---|---|\n'
   const id = nextFactId(text)
-  const row = `| [${id}] | ${fact.replace(/\|/g, '｜')} | ${topic} | ${source.replace(/\|/g, '｜')} | ${todayKey()} | ${confidence} | 有效 |`
+  const row = `| [${id}] | ${fact.replace(/\|/g, '｜')} | ${topic} | ${source.replace(/\|/g, '｜')} | ${todayKey()} | ${confidence} | 有效 |` + (marker ? ' ' + marker : '')
   write(OWNER, text.trimEnd() + '\n' + row + '\n')
   return { id, fact }
 }
 
-export function correctFact({ id, reason, value }) {
+export function correctFact({ id, reason, value, marker = '' }) {
   ensure()
   let text = readOwner()
   if (!text) throw new Error('还没有主人档案')
@@ -129,30 +147,30 @@ export function correctFact({ id, reason, value }) {
   if (!lineRe.test(text)) throw new Error('找不到 ' + id)
   text = text.replace(lineRe, (line) => line.replace(/\|\s*有效\s*\|$/, '| 已被修正 |'))
   const newId = nextFactId(text)
-  text = text.trimEnd() + '\n' + `| [${newId}] | ${value.replace(/\|/g, '｜')}（修正 ${id}：${reason.replace(/\|/g, '｜')}） | 修正 | 后续证据 | ${todayKey()} | high | 有效 |\n`
+  text = text.trimEnd() + '\n' + `| [${newId}] | ${value.replace(/\|/g, '｜')}（修正 ${id}：${reason.replace(/\|/g, '｜')}） | 修正 | 后续证据 | ${todayKey()} | high | 有效 |` + (marker ? ' ' + marker : '') + '\n'
   write(OWNER, text)
   return { corrected: id, newId }
 }
 
 export function effectiveFacts(limit = 12) {
   const lines = readOwner().split('\n').filter((l) => /^\|\s*\[f\d+\]/.test(l) && l.includes('| 有效 |'))
-  return lines.slice(-limit)
+  return lines.slice(-limit).map((l) => stripMarkers(l))
 }
 
 // ---------- 第三层：共同经历（日记 + 任务日志）----------
-export function appendDiary({ note, important = false, date = todayKey() }) {
+export function appendDiary({ note, important = false, date = todayKey(), marker = '' }) {
   ensure()
   const file = path.join(DIARY_DIR, date + '.md')
   if (!fs.existsSync(file)) write(file, `# ${date} 的经历\n\n`)
-  fs.appendFileSync(file, `- ${nowText().slice(11)} ${important ? '⭐ ' : ''}${note.trim()}\n`, 'utf8')
+  fs.appendFileSync(file, `- ${nowText().slice(11)} ${important ? '⭐ ' : ''}${note.trim()}${marker ? ' ' + marker : ''}\n`, 'utf8')
   return file
 }
 
-export function appendTaskLog({ task = 'bili-patrol', note }) {
+export function appendTaskLog({ task = 'bili-patrol', note, marker = '' }) {
   ensure()
   const file = path.join(TASKS_DIR, task + '.md')
   if (!fs.existsSync(file)) write(file, `# 任务记忆：${task}\n\n`)
-  fs.appendFileSync(file, `- ${nowText()} ${note.trim()}\n`, 'utf8')
+  fs.appendFileSync(file, `- ${nowText()} ${note.trim()}${marker ? ' ' + marker : ''}\n`, 'utf8')
   return file
 }
 
@@ -166,7 +184,7 @@ export function recentDiaryText(days = 2, maxLines = 12) {
   const files = listDiary(days)
   const out = []
   for (const f of files) {
-    const lines = read(path.join(DIARY_DIR, f)).split('\n').filter((l) => l.startsWith('- '))
+    const lines = read(path.join(DIARY_DIR, f)).split('\n').filter((l) => l.startsWith('- ')).map((l) => stripMarkers(l))
     out.push('# ' + f, ...lines.slice(-Math.ceil(maxLines / Math.max(1, files.length))))
   }
   return out.join('\n')
@@ -181,7 +199,7 @@ export function recentTaskLines(limit = 6) {
     .slice(0, 3)
   const out = []
   for (const { f } of files) {
-    const lines = read(path.join(TASKS_DIR, f)).split('\n').filter((l) => l.startsWith('- '))
+    const lines = read(path.join(TASKS_DIR, f)).split('\n').filter((l) => l.startsWith('- ')).map((l) => stripMarkers(l))
     out.push(...lines.slice(-Math.ceil(limit / Math.max(1, files.length))))
   }
   return out
@@ -192,7 +210,7 @@ export const GROWTH_DIR = path.join(HOME, '.bili-ai', 'growth')
 export const STYLE_FILE = path.join(GROWTH_DIR, 'style.md')
 
 /** 记一条表达习惯（口头禅/幽默/网络用语）。核心人格不在这里改。 */
-export function appendStyleNote(note, { maxLines = 200 } = {}) {
+export function appendStyleNote(note, { maxLines = 200, marker = '' } = {}) {
   ensure()
   fs.mkdirSync(GROWTH_DIR, { recursive: true })
   if (!fs.existsSync(STYLE_FILE)) write(STYLE_FILE, '# 成长中的表达（可变化；不写回 identity.md）\n\n')
@@ -202,40 +220,71 @@ export function appendStyleNote(note, { maxLines = 200 } = {}) {
     fs.appendFileSync(archive, lines.slice(1).join('\n') + '\n', 'utf8')
     write(STYLE_FILE, '# 成长中的表达（可变化；不写回 identity.md）\n\n' + lines.slice(-40).join('\n') + '\n')
   }
-  fs.appendFileSync(STYLE_FILE, `- ${todayKey()} ${String(note).trim()}\n`, 'utf8')
+  fs.appendFileSync(STYLE_FILE, `- ${todayKey()} ${String(note).trim()}${marker ? ' ' + marker : ''}\n`, 'utf8')
   return STYLE_FILE
 }
 
 /** 读最近几条表达习惯。 */
 export function readStyle(limit = 20) {
-  const lines = read(STYLE_FILE).split('\n').filter((l) => l.startsWith('- '))
+  const lines = read(STYLE_FILE).split('\n').filter((l) => l.startsWith('- ')).map((l) => stripMarkers(l))
   return lines.slice(-limit)
 }
 
 // ---------- 第四层：当前状态 ----------
+// 阶段 1.1：权威 = state.json（结构化）；state.md 只是给模型读的投影。
+//   · 读：优先 json，json 空/坏才退回 md
+//   · 写：先写 json（权威必须成功），再写 md（投影失败只记录，不回滚 json）
 export function readState() {
-  try { return JSON.parse(read(STATE_JSON, '{}')) } catch { return {} }
+  let json = {}
+  try { json = JSON.parse(read(STATE_JSON, '{}').replace(/^\uFEFF/, '')) || {} } catch { json = {} }
+  if (json && typeof json === 'object' && Object.keys(json).length) return json
+  // json 缺失或为空：从 md 投影反推（只读兼容，不当作权威）
+  const md = read(STATE_MD)
+  if (!md.trim()) return {}
+  const pick = (label) => {
+    const m = md.match(new RegExp('- ' + label + '：(.+)'))
+    return m ? m[1].trim() : ''
+  }
+  const val = (v) => (v && v !== '未知' && v !== '无' ? v : '')
+  return {
+    lastWake: val(pick('上次苏醒')),
+    lastTask: val(pick('上次任务')),
+    progress: val(pick('当前进度')),
+    unfinished: val(pick('未完成')),
+    waiting: val(pick('等主人回应')),
+    lastInteraction: val(pick('最近一次重要互动')),
+    _recoveredFrom: 'state.md',
+  }
+}
+
+/** 把结构化状态渲染成几行（boot / context 共用，保证两处一致）。 */
+export function stateLines(state = readState()) {
+  return [
+    state.lastWake ? `- 上次苏醒：${state.lastWake}` : '',
+    state.lastTask ? `- 上次任务：${state.lastTask}` : '',
+    state.progress ? `- 进度：${state.progress}` : '',
+    state.unfinished ? `- 未完成：${state.unfinished}` : '',
+    state.waiting ? `- 等主人回应：${state.waiting}` : '',
+    state.lastInteraction ? `- 最近一次重要互动：${state.lastInteraction}` : '',
+  ].filter(Boolean)
 }
 
 export function writeState(patch = {}) {
   ensure()
   const cur = readState()
   const next = { ...cur, ...patch, updatedAt: nowText() }
-  write(STATE_JSON, JSON.stringify(next, null, 2))
+  delete next._recoveredFrom
+  write(STATE_JSON, JSON.stringify(next, null, 2))   // 权威：失败就抛，不能假装成功
   const md = [
     '# 当前状态',
     '',
-    `- 上次苏醒：${next.lastWake || '未知'}`,
-    `- 上次任务：${next.lastTask || '无'}`,
-    `- 当前进度：${next.progress || '无'}`,
-    `- 未完成：${next.unfinished || '无'}`,
-    `- 等主人回应：${next.waiting || '无'}`,
-    `- 最近一次重要互动：${next.lastInteraction || '无'}`,
+    ...stateLines(next),
     '',
     `（更新于 ${next.updatedAt}）`,
   ].join('\n')
-  write(STATE_MD, md)
-  return next
+  let projectionError = null
+  try { write(STATE_MD, md) } catch (e) { projectionError = e.message }  // 投影失败不影响权威
+  return projectionError ? { ...next, projectionError } : next
 }
 
 // ---------- 检索 ----------
@@ -258,7 +307,7 @@ export function recall(query, limit = 5) {
     const lines = read(f).split('\n')
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].toLowerCase().includes(q)) {
-        hits.push({ file: path.relative(MEMORY_DIR, f), line: i + 1, text: lines[i].trim().slice(0, 200) })
+        hits.push({ file: path.relative(MEMORY_DIR, f), line: i + 1, text: stripMarkers(lines[i]).trim().slice(0, 200) })
         break
       }
     }
@@ -294,12 +343,18 @@ export function boot() {
   if (!fs.existsSync(INDEX)) rebuildIndex()
   const tasks = recentTaskLines(6)
   const style = readStyle(6)
+  // 阶段 1.1：优先权威 state.json；投影缺失/陈旧也不会丢任务状态
+  const state = readState()
+  const legal = stateLines(state)
+  let stateText = legal.join('\n')
+  if (!legal.length) stateText = read(STATE_MD).trim() || '（还没有状态记录）'
+  else if (state._recoveredFrom === 'state.md') stateText += '\n（提示：state.json 缺失，以上是从 state.md 投影反推的）'
   const out = [
     '【身份摘要】',
     identityDigest(),
     '',
     '【当前状态】',
-    read(STATE_MD).trim() || '（还没有状态记录）',
+    stateText,
     '',
     '【任务进度（不需要重新跑 CLI 才能看到）】',
     tasks.length ? tasks.join('\n') : '（还没有任务日志；用 memory log 记）',

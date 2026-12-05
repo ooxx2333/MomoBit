@@ -1,24 +1,15 @@
 // 阶段 1：统一的记忆写入 / 读取入口（2026-12-05）
+// 阶段 1.1（2026-12-05）：镜像可靠性 + 运行链路收敛。
 //
-// 目标（来自主人的阶段 1 需求）：
-//   · 写入：memory.remember() —— 优先复用 life 事件存储，保留时间/来源/类型，
-//     区分事实/推测/待确认/经历/任务/表达习惯，支持去重，不丢历史，
-//     不允许普通写入覆盖核心身份，写失败必须明确报错。
-//   · 读取：memory.context({scene, query, budget}) —— 按场景检索、复用 FTS/检索、
-//     控制预算、优先当前状态与任务、区分事实/推测/历史。
-//
-// 设计取舍：
-//   1) 不新建数据库：写入落到现有 life 事件流（`record()` 只接受
-//      received/observed/reflection/diary/video-read/activity-result 六类，
-//      所以把「记忆类型」放进 data.memoryKind，事件类型做映射，历史阅读方不受影响）。
-//   2) 文件视图（owner.md / diary / tasks / growth/style.md）作为可读镜像同步写，
-//      镜像失败不回滚 life 事件，但会明确报错（MEMORY_MIRROR_FAILED）。
-//   3) 去重键默认 = memoryKind + 规范化正文的 sha256 前缀；重复写入返回 skipped。
-//   4) 核心身份（identity）永远不能通过 remember() 写，必须人工改 persona.md。
+// 写入：memory.remember() —— 事件先落 life（权威），再写可读镜像（owner/diary/tasks/style）；
+//   镜像以 eventId 为幂等键（行尾 `<!-- ev:xxx -->`），失败记 failed 并可 `memory repair` 补写。
+// 读取：memory.context() —— 统一的运行时记忆读取入口；life.captureContext() 降为内部实现，
+//   只由 runtimeContext() 调用，按 scene 真正过滤（身份/状态/任务/档案/经历/表达）。
 import crypto from 'node:crypto'
 import { lifeStore } from './life-runtime.mjs'
 import * as mem from './memory.mjs'
-import { loadPersona } from './persona.mjs'
+import { personaStatus } from './persona.mjs'
+import { beginMirror, applyMirror, completeMirror, failMirror, repair, ledgerStats, mirrorStatus } from './mirror.mjs'
 
 export const MEMORY_KINDS = ['fact', 'inference', 'pending', 'experience', 'important', 'task', 'style', 'correction']
 
@@ -34,6 +25,26 @@ const LIFE_KIND = {
 }
 
 const CONFIDENCE = new Set(['low', 'mid', 'high'])
+
+/**
+ * 场景可见性（阶段 1.1）：scene 不再只是标签，决定读哪些分区。
+ *   · wake / private-reply / feishu / local-management：全部可读
+ *   · public-recommendation：公开推荐 → 不注入主人档案与私人日记（避免把私下的事带上公屏）
+ *   · public-reply：公开回复 → 只留身份/状态/表达习惯
+ * 经历（life 事件）另行由 life.captureContext 按场景做可见性过滤。
+ */
+export const SCENE_POLICY = {
+  wake: { identity: true, state: true, tasks: true, facts: true, diary: true, style: true, experiences: true },
+  'private-reply': { identity: true, state: true, tasks: true, facts: true, diary: true, style: true, experiences: true },
+  feishu: { identity: true, state: true, tasks: true, facts: true, diary: true, style: true, experiences: true },
+  'local-management': { identity: true, state: true, tasks: true, facts: true, diary: true, style: true, experiences: true },
+  'public-recommendation': { identity: true, state: true, tasks: true, facts: false, diary: false, style: true, experiences: true },
+  'public-reply': { identity: true, state: true, tasks: false, facts: false, diary: false, style: true, experiences: false },
+}
+
+export function scenePolicy(scene) {
+  return SCENE_POLICY[String(scene || '')] || SCENE_POLICY.wake
+}
 
 export class MemoryError extends Error {
   constructor(code, message, extra = {}) {
@@ -67,6 +78,7 @@ function resolveStore(deps) {
  *   dedupeKey: 自定义去重键（可选）
  *   at: ISO 时间（默认现在）
  *   id / reason: correction 用（修正哪个事实、为什么）
+ *   force: true 时即使账本已完成也重放镜像（幂等，不会重复写）
  * @param {object} deps { store } 便于测试注入
  */
 export async function remember(entry = {}, deps = {}) {
@@ -85,6 +97,7 @@ export async function remember(entry = {}, deps = {}) {
   const dedupeKey = 'mem:' + (entry.dedupeKey ? String(entry.dedupeKey) : kind + ':' + digest(text))
   const store = resolveStore(deps)
 
+  const at = String(entry.at ?? new Date().toISOString())
   let ev
   try {
     ev = await store.record(LIFE_KIND[kind], {
@@ -98,7 +111,9 @@ export async function remember(entry = {}, deps = {}) {
         topic: String(entry.topic ?? ''),
         scene: String(entry.scene ?? ''),
         task: String(entry.task ?? ''),
-        at: String(entry.at ?? new Date().toISOString()),
+        id: String(entry.id ?? ''),
+        reason: String(entry.reason ?? ''),
+        at,
       },
     }, dedupeKey)
   } catch (e) {
@@ -108,71 +123,67 @@ export async function remember(entry = {}, deps = {}) {
     throw new MemoryError('MEMORY_WRITE_FAILED', 'life 存储没有返回事件 id，视为写入失败')
   }
 
-  const skipped = Number(ev.at) < Date.now() - 5000
-  if (skipped) return { ok: true, id: ev.id, kind, dedupeKey, skipped: true, mirrors: [] }
+  const existed = Number(ev.at) < Date.now() - 5000
+  const snapshot = {
+    eventId: ev.id,
+    kind,
+    text,
+    data: { ...ev.data, confidence, source: String(entry.source ?? '对话'), topic: String(entry.topic ?? ''), task: String(entry.task ?? ''), at, id: String(entry.id ?? ''), reason: String(entry.reason ?? '') },
+  }
 
-  const mirrors = []
+  // 账本已 completed 且不强制 → 不再镜像（重复写同一句不产生重复内容）
+  const known = mirrorStatus(ev.id)
+  if (known && known.status === 'completed' && !entry.force) {
+    return { ok: true, id: ev.id, kind, dedupeKey, existed, skipped: true, mirror: known, mirrors: known.mirrors || [] }
+  }
+
+  beginMirror(snapshot)
+  let mirrors
   try {
-    if (kind === 'fact') {
-      const r = mem.rememberFact({ fact: text, source: entry.source ?? '对话', confidence, topic: entry.topic ?? '其他' })
-      mirrors.push({ target: 'owner.md', id: r.id })
-    } else if (kind === 'correction') {
-      const r = mem.correctFact({ id: String(entry.id), reason: String(entry.reason ?? '后续证据'), value: text })
-      mirrors.push({ target: 'owner.md', id: r.newId, corrected: r.corrected })
-    } else if (kind === 'experience' || kind === 'important') {
-      const file = mem.appendDiary({ note: text, important: kind === 'important' })
-      mirrors.push({ target: 'diary', file })
-    } else if (kind === 'task') {
-      const file = mem.appendTaskLog({ task: String(entry.task ?? 'bili-patrol'), note: text })
-      mirrors.push({ target: 'tasks', file })
-    } else if (kind === 'style') {
-      const file = mem.appendStyleNote(text)
-      mirrors.push({ target: 'growth/style.md', file })
-    }
-    // inference / pending 只进事件流（它们是「还不该被当成事实」的东西）
+    mirrors = [applyMirror(snapshot)]
+    completeMirror(ev.id, mirrors)
   } catch (e) {
-    throw new MemoryError('MEMORY_MIRROR_FAILED', '事件已落盘（' + ev.id + '），但可读镜像写入失败：' + e.message, { cause: e, eventId: ev.id })
+    const failed = failMirror(ev.id, e.message)
+    throw new MemoryError('MEMORY_MIRROR_FAILED', '事件已落盘（' + ev.id + '），但可读镜像写入失败：' + e.message + '；可运行 memory repair 补写', { cause: e, eventId: ev.id, mirror: failed })
   }
 
   mem.rebuildIndex()
-  return { ok: true, id: ev.id, kind, dedupeKey, skipped: false, mirrors }
+  return { ok: true, id: ev.id, kind, dedupeKey, existed, skipped: false, mirrors, mirror: { status: 'completed' } }
 }
 
 /**
- * 统一读取。返回带预算的文本 + 结构化分区。
+ * 统一读取（同步，CLI 与测试用）。
  * @param {object} opts
- *   scene: 'wake'（默认）| 'feishu' | 'public-recommendation' …（用于事件可见性）
- *   query: 关键词（可选，走 life FTS/检索 + 文件召回）
+ *   scene: 'wake'（默认）| 'feishu' | 'public-recommendation' | 'public-reply' …
+ *   query: 关键词（可选，走 life 检索 + 文件召回）
  *   budget: 字符预算（默认 1200，最小 200）
+ *   snapshot: 已由 life.captureContext 生成的经历文本（runtimeContext 传入；CLI 不传）
+ *   snapshotWarning: 经历生成失败时的警告
  *   store: 注入用
  */
-export function context({ scene = 'wake', query = '', budget = 1200, store = null } = {}) {
+export function context({ scene = 'wake', query = '', budget = 1200, snapshot = '', snapshotWarning = '', store = null } = {}) {
+  const policy = scenePolicy(scene)
   const limit = Math.max(200, Math.min(8000, Number(budget) || 1200))
   const warnings = []
   let life = store
-  if (!life) {
+  if (!life && (policy.experiences || policy.tasks)) {
     try { life = lifeStore() } catch (e) { warnings.push('life 存储不可用：' + e.message) }
   }
 
   const state = mem.readState()
-  const stateLines = [
-    state.lastWake ? `- 上次苏醒：${state.lastWake}` : '',
-    state.lastTask ? `- 上次任务：${state.lastTask}` : '',
-    state.progress ? `- 进度：${state.progress}` : '',
-    state.unfinished ? `- 未完成：${state.unfinished}` : '',
-    state.waiting ? `- 等主人回应：${state.waiting}` : '',
-  ].filter(Boolean)
+  const stateLines = mem.stateLines(state).filter((l) => !/最近一次重要互动/.test(l))
 
-  const facts = mem.effectiveFacts(8).map((l) => l.replace(/^\|\s*\[f\d+\]\s*\|\s*/, '- ').replace(/\s*\|\s*/g, ' · ').replace(/\s·\s有效$/, ''))
+  const facts = policy.facts
+    ? mem.effectiveFacts(8).map((l) => l.replace(/^\|\s*\[f\d+\]\s*\|\s*/, '- ').replace(/\s*\|\s*/g, ' · ').replace(/\s·\s有效$/, ''))
+    : []
 
-  const tasks = mem.recentTaskLines(5)
-  const diary = mem.recentDiaryText(2, 8)
-  const style = mem.readStyle(5)
+  const tasks = policy.tasks ? mem.recentTaskLines(5) : []
+  const diary = policy.diary ? mem.recentDiaryText(2, 8) : ''
+  const style = policy.style ? mem.readStyle(5) : []
 
   let hits = []
-  if (query && life?.search) {
+  if (policy.experiences && query && life?.search) {
     try {
-      // 检索不按场景过滤：记忆是「想起」，不是「当前该不该看见」
       hits = life.search(String(query), { limit: 6 }).map((e) => ({
         kind: e.data?.memoryKind || e.kind,
         at: new Date(e.at).toISOString().slice(0, 16).replace('T', ' '),
@@ -181,16 +192,19 @@ export function context({ scene = 'wake', query = '', budget = 1200, store = nul
       }))
     } catch (e) { warnings.push('life 检索失败：' + e.message) }
   }
-  const fileHits = query ? mem.recall(query, 4) : []
+  const fileHits = policy.experiences && query ? mem.recall(query, 4) : []
+
+  if (snapshotWarning) warnings.push(snapshotWarning)
 
   const sections = []
-  sections.push({ title: '【身份】', lines: [mem.identityDigest()] })
-  if (stateLines.length) sections.push({ title: '【当前状态】', lines: stateLines })
-  if (tasks.length) sections.push({ title: '【任务进度】', lines: tasks })
-  if (facts.length) sections.push({ title: '【主人档案·事实】', lines: facts })
+  if (policy.identity) sections.push({ title: '【身份】', lines: [mem.identityDigest()] })
+  if (policy.state && stateLines.length) sections.push({ title: '【当前状态】', lines: stateLines })
+  if (policy.tasks && tasks.length) sections.push({ title: '【任务进度】', lines: tasks })
+  if (policy.facts && facts.length) sections.push({ title: '【主人档案·事实】', lines: facts })
+  if (policy.experiences && snapshot) sections.push({ title: '【经历·本轮可回忆】', lines: String(snapshot).split('\n').filter(Boolean).slice(0, 20) })
   if (hits.length) sections.push({ title: `【经历·检索「${query}」】`, lines: hits.map((h) => `- [${h.kind} · ${h.at} · ${h.source}] ${h.text}`) })
   if (fileHits.length) sections.push({ title: '【记忆文件命中】', lines: fileHits.map((h) => `- ${h.file}:${h.line} ${h.text}`) })
-  if (!hits.length && !fileHits.length && diary) sections.push({ title: '【最近经历】', lines: diary.split('\n').slice(0, 8) })
+  if (!hits.length && !fileHits.length && !snapshot && diary) sections.push({ title: '【最近经历】', lines: diary.split('\n').slice(0, 8) })
   if (style.length) sections.push({ title: '【表达习惯】', lines: style })
 
   const out = []
@@ -212,6 +226,7 @@ export function context({ scene = 'wake', query = '', budget = 1200, store = nul
   return {
     ok: true,
     scene,
+    scenePolicy: policy,
     query,
     budget: limit,
     used: text.length,
@@ -220,21 +235,52 @@ export function context({ scene = 'wake', query = '', budget = 1200, store = nul
     sections: Object.fromEntries(sections.map((s) => [s.title.replace(/[【】]/g, ''), s.lines])),
     refs: [
       { source: 'memory/state.json', kind: 'state' },
-      { source: 'memory/owner.md', kind: 'fact' },
-      { source: 'memory/tasks/*.md', kind: 'task' },
-      ...(query ? [{ source: 'life.events(search)', kind: 'experience' }, { source: 'memory/**/*.md(recall)', kind: 'file-hit' }] : []),
+      ...(policy.facts ? [{ source: 'memory/owner.md', kind: 'fact' }] : []),
+      ...(policy.tasks ? [{ source: 'memory/tasks/*.md', kind: 'task' }] : []),
+      ...(policy.experiences ? [{ source: 'life.captureContext', kind: 'experience' }] : []),
     ],
     warnings,
   }
 }
 
-/** 记忆体检：统计各层条数。 */
+/**
+ * 运行时统一读取入口（异步）：新 Conversation 启动 / 飞书与 B站投递都走这里。
+ * life.captureContext() 保留为内部实现，只在本函数里调用，外部不再直接绕过 Memory Manager。
+ */
+export async function runtimeContext({ scene = 'wake', query = '', budget = 1200, requestId = '', sessionId = '', excludeEventIds = [], sessionRole = '', migrateFailedLegacy = false, store = null } = {}) {
+  const policy = scenePolicy(scene)
+  let life = store
+  const warnings = []
+  if (!life) {
+    try { life = lifeStore() } catch (e) { warnings.push('life 存储不可用：' + e.message) }
+  }
+  let snapshot = ''
+  let snapshotWarning = ''
+  if (policy.experiences && life?.captureContext) {
+    try {
+      const cap = await life.captureContext(requestId, String(query ?? '').slice(0, 2000), scene, sessionId, {
+        excludeEventIds, sessionRole, migrateFailedLegacy,
+      })
+      snapshot = typeof cap === 'string' ? cap : String(cap?.text ?? '')
+    } catch (e) {
+      snapshotWarning = '经历读取失败：' + e.message
+    }
+  }
+  const result = context({ scene, query, budget, snapshot, snapshotWarning, store: life })
+  if (warnings.length) {
+    result.warnings = [...warnings, ...(result.warnings || [])]
+    result.text = '（提示：' + result.warnings.join('；') + '）\n' + result.text.replace(/^（提示：[^\n]*）\n/, '')
+  }
+  return result
+}
+
+/** 记忆体检：统计各层条数 + 镜像账本。 */
 export function memoryStatus(store = null) {
   const life = store ?? (() => { try { return lifeStore() } catch { return null } })()
   let events = null
   try { events = life?.search?.('', { limit: 500 })?.length ?? null } catch { events = null }
   return {
-    persona: loadPersona().source,
+    persona: personaStatus(),
     files: {
       identity: mem.identityDigest() !== '' ? 'present' : 'missing',
       ownerFacts: mem.effectiveFacts(200).length,
@@ -242,6 +288,14 @@ export function memoryStatus(store = null) {
       styleNotes: mem.readStyle(500).length,
     },
     lifeEvents: events,
+    mirror: ledgerStats(),
     kinds: MEMORY_KINDS,
   }
 }
+
+/** 补写未完成的镜像（memory repair）。 */
+export function repairMemories(opts = {}) {
+  return repair(opts)
+}
+
+export { mirrorStatus }

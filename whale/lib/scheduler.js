@@ -10,6 +10,8 @@ import {createFormationWorker} from './formation-worker.js'
 import {createScopedDelivery} from './scoped-delivery.js'
 import {stickerHint} from '../tools/lib/stickers.mjs'
 import { lifeStore, threadKey } from '../tools/lib/life-runtime.mjs'
+import { runtimeContext as memoryRuntimeContext } from '../tools/lib/memory-api.mjs'
+import { loadPersona } from '../tools/lib/persona.mjs'
 import { lifeConfig } from '../tools/lib/life-config.mjs'
 import { createSessionDelivery, isUnconfirmedDelivery } from './session-delivery.js'
 import {deliveryStatus, updateDelivery, readDeliveries} from './delivery-state.js'
@@ -448,9 +450,13 @@ function initializeScheduler(ctx, opts, health) {
     },contextGeneration:()=>{
       const cfg=readCfgNow()
       let personaText=''
-      try { personaText=fs.readFileSync(personaPath,'utf8').trim().slice(0,20000) } catch(error) { if(error.code!=='ENOENT')throw error }
+      try { personaText=loadPersona({scene:'bili'}).text.slice(0,20000) } catch(error) {
+        // 阶段 1.1：核心人格缺失是明确失败，不再静默当作「没有人设」继续跑
+        diagnose('persona',error)
+        throw error
+      }
       return sessionBoundaryFingerprint(getLife(cfg).read(),cfg,personaText)
-    },memoryContext:request=>getLife(readCfgNow()).captureContext(request.requestId,String(request.memoryQuery??'').slice(0,2000),request.memoryScene,request.sessionId,{excludeEventIds:request.sourceEventIds??[],sessionRole:request.sessionRole,migrateFailedLegacy:request.migrateFailedLegacy===true}),onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
+    },memoryContext:request=>memoryRuntimeContext({scene:request.memoryScene,query:String(request.memoryQuery??'').slice(0,2000),requestId:request.requestId,sessionId:request.sessionId,excludeEventIds:request.sourceEventIds??[],sessionRole:request.sessionRole,migrateFailedLegacy:request.migrateFailedLegacy===true,store:(()=>{try{return getLife(readCfgNow())}catch{return null}})()}),onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
 
     async function dmTick() {
     // A timeout is not proof of failed delivery. Keep single-flight ownership

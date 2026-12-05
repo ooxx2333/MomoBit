@@ -11,6 +11,9 @@
     "diary"
   ],
   "type": "module",
+  "scripts": {
+    "test:memory": "node --test tests/memory-phase1.test.mjs tests/memory-phase11.test.mjs"
+  },
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
