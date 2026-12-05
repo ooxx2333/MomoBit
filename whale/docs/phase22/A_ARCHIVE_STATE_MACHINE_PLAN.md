@@ -510,7 +510,7 @@ node whale/tests/sqlite-adapter.test.mjs
 | P0-4 | §2.4 指纹 SQL + 排序；TA-FP |
 | P0-5 | §11.2 TA-MIG-1…5（triggers/integrity/FK/PRAGMA/旧数据/半迁移/8 进程 prepare） |
 | P1-3 | 指纹加 `archive_id IS NOT NULL`（Q2） |
-| P1-4 | 3a/对账 `ORDER BY (status='failed') ASC, created_at DESC, rowid DESC` |
+| P1-4 | 3a 排序 `ORDER BY (status='failed') ASC, created_at DESC, rowid DESC`；对账 `WHERE status<>'failed'` |
 | P1-5 | §2.4/§3.2：failed 重试忽略显式 name，必须新 name（Q3） |
 | P1-6 | completed 只校验集合（Q4） |
 | P1-7 | `commitOrUnknown` 返回 `{committed, rolledBack}`；poisoned 可测 |
