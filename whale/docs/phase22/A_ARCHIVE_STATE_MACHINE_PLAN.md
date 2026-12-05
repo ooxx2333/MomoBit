@@ -8,10 +8,10 @@
 ## 0. 结论摘要
 
 1. **`archives` 表没有 `archive_id` 列**（`whale/docs/phase2/schema.sql:118-136`；全仓库 `archive_id` 只出现在文档）。A 实现必须先做一次最小 schema 变更：`archives.archive_id TEXT` + 部分唯一索引；**未获批准前不得开工**（§2、§14 Q1）。
-2. `archive_id` 是**调用方提供的逻辑归档操作标识**，跨重试不变；`name` 是单次 attempt 的内部主键（文件名/索引键），二者**不是同一概念**，不得合并（§2）。
+2. `archive_id` 由 **Kernel 在首次 `archivePrepare` 时生成**（遵循既有裁决），写入 `archives.archive_id` 并返回；同一操作的**技术性重试必须复用**首次 ID；只有「明确放弃后重新发起」才创建新 ID。`name` 是单次 attempt 的内部主键（文件名/索引键），二者**不是同一概念**，不得合并（§2）。
 3. A 的职责只有一件事：**在同一事务内**写 `archives(status='prepared')` 与完整 `archive_items` 清单，然后 COMMIT；A **不写归档文件、不删热区、不碰 `archive_events`**（§3）。
 4. A 的 path 必须是**相对名**（`archiveRelPath(name)`），根目录统一为 `dirname(dbFile)/archive`（与 `store.mjs:107`、`json-kernel.mjs:131` 对齐）；Kernel 现在用 `dir/archives` 且写绝对路径（`whale/tools/lib/storage/sqlite-kernel.mjs:97`、`:267`、`:276`），A 必须改（§9）。
-5. 幂等键是 `(fp, archive_id)`：已完成 → 直接返回既有记录；`prepared/file_written/indexed` → 返回同一记录（续做）；`failed` → **新建 attempt**（新 name、新 path），旧 failed 行与旧文件永不覆盖（§4）。
+5. 幂等键是 `(fp, archive_id)`：已完成 → 校验后返回既有记录；`prepared/file_written/indexed` → 校验后返回同一记录（续做）；`failed` → **新建 attempt**（新 name、新 path），同一事务内先把旧 failed 清单置 `active=0`，旧行与旧文件永不覆盖（§4）。
 6. 禁止 `INSERT OR REPLACE INTO archive_items`：它在 `recursive_triggers=0` 下会静默抢走别的归档的 claim（R5 实测：`a1` 认领 `e1` 后 `a2` 写 `e1` 成功，清单只剩 `a2/e1/1`，见 `KERNEL_INIT_INTEGRATION_PLAN.md:199`），也是 guard 触发器在 `recursive_triggers=ON` 时 ABORT 的来源（`init.mjs:19-35`）。A 只允许 `INSERT` 与 `UPDATE ... SET active=0`（§3）。
 7. COMMIT 结果未知时**禁止重放**：先按 `archive_id` 查询是否已提交；能判定已提交 → 返回成功（标记 `recovered`）；能判定未提交 → 抛出可安全重试的 `TXN_UNKNOWN`；无法判定 → 抛未知错误交调用方对账（§5）。
 8. 同名 digest 错配的根因是「先覆盖旧文件、后撞唯一约束」（`sqlite-kernel.mjs:268` 在 `:272`/`:274` 之前）。修复设计 = **attempt 级唯一 path + 临时文件 + fsync + rename**，且 A 保证「已完成的 path 绝不会被重新发放」；Windows 上 `fs.renameSync` 覆盖已存在文件已实测可行（附录 A），但仍需处理 EPERM/EBUSY（§8）。
@@ -92,11 +92,15 @@ trg_archive_items_no_delete: BEFORE DELETE ON archive_items
 
 | 概念 | 含义 | 谁生成 | 生命周期 | 持久化 |
 |---|---|---|---|---|
-| `archive_id` | **一次逻辑归档操作**的稳定标识，重试/崩溃重开/跨进程续做都用它找回原操作 | 调用方（逻辑层）在发起归档时生成一次；**新操作必须新 ID** | 跨 attempt、跨进程、跨重启不变 | 新增列 `archives.archive_id` |
+| `archive_id` | **一次逻辑归档操作**的稳定标识，重试/崩溃重开/跨进程续做都用它找回原操作 | **Kernel** 在首次 prepare 时生成（`arcid-<uuid>`）并返回；调用方保存并在重试时传回；新操作不传旧 ID | 跨 attempt/进程/重启不变；明确放弃后新操作才新 ID | `archives.archive_id`（新列） |
 | `name` | 单个 attempt 的内部主键，也是归档文件名与 `archive_events.archive_name` | Kernel 依 `(fp, archive_id, attempt)` 确定性生成 | 一个 attempt 一个；失败重试换新 name | `archives.name`（已是 PK） |
 | `path` | 归档文件相对名（存库） | `archiveRelPath(name)` | 跟随 name；attempt 级唯一 | `archives.path`（`UNIQUE(fp,path)`） |
 
 **不得合并**：把 `archive_id` 塞进 `name` 会让「逻辑操作」与「一次尝试」绑定，失败重试无法区分；把 `name` 当 `archive_id` 会让调用方重试时被迫复用旧文件名，从而覆盖旧文件（正是 R5 P2-2 的根因）。
+
+**生成方与复用的既有裁决（不得改动）**：首次归档由 Kernel 生成 `archive_id`；同一操作的技术性重试复用首次 ID；明确放弃后重新发起才创建新 ID。调用方不传 ID 时，Kernel 先尝试指纹恢复（§2.4），命中则复用，未命中才生成新 ID 并返回。
+
+**变更请求（若有人主张改为「调用方生成」）**：那会改变既有裁决，必须单列理由并回答「崩溃发生在首次返回 ID 之前时，调用方凭什么找回同一操作」；本方案不采纳为默认，默认严格按上述裁决执行。
 
 ### 2.2 最小 schema 变更（需批准）
 
@@ -109,55 +113,99 @@ CREATE UNIQUE INDEX ux_archives_fp_archive_id
   WHERE archive_id IS NOT NULL AND status <> 'failed';
 ```
 
+**注意**：这条索引**不要**放进 `schema.sql`——旧库没有 `archive_id` 列时，`db.exec(schema.sql)`（`init.mjs:91-94`）会在建索引处直接失败；索引由 `ensureSchema` 在 `ALTER` 补列之后创建（§2.3）。
+
 已实测（附录 A）：`ALTER TABLE ... ADD COLUMN` 在非空表可用；`prepared` 重复 `(fp,archive_id)` 被唯一索引拒绝；两个 `failed` 行可共存；旧行 `archive_id IS NULL` 不受索引约束。索引是部分索引，`status` 变化会自动维护成员资格（把行改为 `failed` 会移出索引）。
 
 **实施前提（Q1）**：`whale/docs/phase2/schema.sql` 是 `init.mjs:7` 的 `SCHEMA_PATH`，`ensureSchema`（`init.mjs:91-94`）只 `exec` 该文件；`CREATE TABLE IF NOT EXISTS` 不会给旧库补列。因此 A 实现必须同时获得：`schema.sql` 加列/索引（新库）+ 旧库 `ALTER` 迁移（`init.mjs` 的 `ensureSchema` 或独立迁移模块，带 `PRAGMA table_info` 检查，幂等）。**未批准前 A 不得开工**。备选「新开 `archive_ops` 表」同样要改 schema，且多一次 join，不采纳。
 
-### 2.3 查询与兼容
+### 2.3 旧库迁移顺序（实现前置）
+
+`ensureSchema` 目前直接 `db.exec(schema.sql)`（`init.mjs:91-94`），而 `CREATE ... IF NOT EXISTS` 不会给旧表补列；若把 `archive_id` 的部分唯一索引写进 `schema.sql`，旧库会在缺列处直接失败。因此**顺序固定**：
+
+```text
+ensureSchema(db):
+  1. hasArchives = SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'
+  2. if hasArchives:
+       cols = PRAGMA table_info(archives)
+       if !cols.some(c => c.name === 'archive_id'):
+         ALTER TABLE archives ADD COLUMN archive_id TEXT      // 旧库先补列
+  3. db.exec(schema.sql)      // 新库建表（CREATE TABLE 文本已含 archive_id）；旧库 IF NOT EXISTS 跳过
+  4. CREATE UNIQUE INDEX IF NOT EXISTS ux_archives_fp_archive_id ...   // 补列之后才建
+  5. db.exec(GUARD_TRIGGERS_SQL)
+```
+
+- 索引**不写在 `schema.sql` 里**（否则步骤 3 在旧库执行时缺列报错）；新库/旧库都走步骤 4，两条路径一致。
+- 步骤 2–4 包在 `BEGIN IMMEDIATE` 里；并发首建时第二个进程可能遇到 `duplicate column name`，按「已迁移」处理并继续（Kernel 初始化本就有 busy 重试包装，`sqlite-kernel.mjs:127`）。
+- 迁移**幂等**：重复执行只做列存在性检查与 `IF NOT EXISTS`。
+- 旧表若已有数据，`ALTER ... ADD COLUMN` 不需要重写表数据（SQLite 加可空列是 O(1) 元数据变更）；索引构建只需扫一遍 `archives`，预期行数小。
+- **若 Q1 未批准（`schema.sql`/`init.mjs` 都不许改），A 无法实现**：没有列就无法持久化 `archive_id`，指纹恢复也无从谈起。
+
+### 2.4 查询与兼容
 
 - 新代码一律以 `(fp, archive_id)` 定位；`archive_id IS NULL` 的旧行按 `name` 定位（`archiveRead(name)` 语义不变）。
 - `archives.name` 仍是全局 PK：name 生成时混入 fp 的摘要（`arc-<sha256(fp)[:8]>-<sha256(fp+archive_id)[:16]>-a<attempt>`），避免跨 fp 撞名；Adapter 的 name 不含 fp（`store.mjs:407`），这是已存在的理论风险，A 不改 Adapter。
 - 旧行回填：**不做**（保持 NULL，按 name 兼容）；回填会把 name 当 archive_id，等于合并概念。
+- **ID 由 Kernel 生成**：`archiveId = 'arcid-' + crypto.randomUUID()`，只在 prepare 返回时交给调用方；调用方必须持久化（随逻辑任务一起存），重试时原样传回。
+- **崩溃在「首次返回 ID」之前**：调用方无 ID 可用 → 不带 `archiveId` 重新 prepare，Kernel 按指纹恢复：`SELECT ... WHERE fp=? AND ids_digest=? AND expected_count=? AND status <> 'failed'`；恰好 1 行 → 复用该行与 ID（`recovered:true`）；0 行 → 生成新 ID；>1 行 → `ARCHIVE_ID_AMBIGUOUS`（正常不可能：同一事件集同时只能有一个非 failed claim）。
+  - 指纹用「排序后的 id 集合摘要 + 条数」，与清单顺序、重试时机无关。
+  - **不**用 `created_at` 最近邻猜测（两个操作时间接近时会认错）。
+- **明确放弃**：`archiveAbandon(archiveId)` 语义 = 同一事务 `UPDATE archives SET status='failed', error='abandoned'` + `UPDATE archive_items SET active=0`（guard 允许）；之后重新发起的新操作才生成新 ID。该原语是否随 A 实现见 §14 Q11。
+- **旧行（archive_id IS NULL）**：只能按 `name` 找到；不参与指纹恢复（无 ID），也不回填。
 
 ## 3. A 事务：prepared + 完整清单（同一事务）
 
 ### 3.1 接口（A 轮唯一新增写原语）
 
 ```text
-archivePrepare({ archiveId, ids, name? }) →
+archivePrepare({ archiveId?, ids, name? }) →
   { archiveId, name, path, status, count, idsDigest, items: [{id, hash, at}],
-    committed: true, recovered?: boolean, attempt: number }
+    committed: true, recovered?: boolean, attempt: number, legacy?: boolean }
 ```
 
-- `archiveId`：必填，调用方稳定 ID；`/^[A-Za-z0-9._:-]{1,128}$/`（进 name 前做 sha256，不直接拼）。
-- `ids`：必填、非空、不得重复（重复报 `ARCHIVE_IDS_DUPLICATE`）；A 只认已存在热区事件。
-- `name`：可选，仅兼容/测试；缺省由 Kernel 生成。显式 name 与既有行冲突 → `ARCHIVE_NAME_TAKEN`，绝不 REPLACE。
-- 返回 `path` 是**相对名**（如 `arc-....json`），不是绝对路径。
+- `archiveId`：**可选**。传入 = 同一操作的重试/续做，必须复用首次返回的 ID；不传 = Kernel 先指纹恢复（§2.4），未命中才生成 `arcid-<uuid>` 并返回。调用方原样回传，不解析格式。
+- `ids`：必填、非空、不得重复（重复报 `ARCHIVE_IDS_DUPLICATE`）；A 只认已存在热区事件；顺序无关。
+- `name`：可选，仅兼容/测试；缺省 `arc-<fp8>-<aid16>-a<attempt>`。显式 name 已存在 → 按名命中/续做（legacy 兼容）或 `ARCHIVE_NAME_TAKEN`（不同 archive_id），绝不 REPLACE。
+- 返回 `path` 是**相对名**（`archiveRelPath`），不是绝对路径；绝对路径由 `archiveAbsPath(root, path)` 得到。
 
 ### 3.2 事务步骤（A 的完整写集）
 
 ```text
 1. gate.acquire(deadline, 'archive-prepare')
 2. BEGIN IMMEDIATE（begin(deadline, 'archive-prepare')）
-3. SELECT * FROM archives WHERE fp=? AND archive_id=?
-   ├─ 命中 completed      → 校验 ids_digest/expected_count 与请求一致 → COMMIT/回滚释放 → 返回既有（recovered 视路径）
-   ├─ 命中 prepared/file_written/indexed → 返回既有（状态即续做点；不新增行）
-   └─ 命中 failed → 走「新 attempt」：attempt = 该 archive_id 行数+1，新 name/path
-4. 逐条 SELECT * FROM events WHERE id=? AND fp=?   （缺任何一条 → ARCHIVE_EVENT_MISSING）
-5. resolveEventHash(row)：stored hash 不符 → HASH_MISMATCH（不覆盖）
-6. idsDigest = idsDigest(ids)；from_at = min(at)，to_at = max(at)
-7. INSERT INTO archives(name, fp, status='prepared', expected_count=N, indexed_count=0,
+3. 定位既有操作：
+   a. 有 archiveId → SELECT * FROM archives WHERE fp=? AND archive_id=?
+   b. 无 archiveId、有 name → SELECT * FROM archives WHERE fp=? AND name=?
+   c. 无 archiveId、无 name → 指纹恢复：
+        SELECT * FROM archives WHERE fp=? AND ids_digest=? AND expected_count=? AND status <> 'failed'
+        0 行 → 无既有；1 行 → 即本次操作；>1 行 → ARCHIVE_ID_AMBIGUOUS
+4. 命中任意状态（completed/prepared/file_written/indexed）都必须校验：
+   expected_count=?、ids_digest=?、清单集合（event_id 与 event_hash）逐条相等
+     ├─ 全部一致且 completed → 提交/释放 → 返回既有（recovered:true）
+     ├─ 全部一致且非 completed → 返回既有（状态即续做点，recovered:true，attempt 不变）
+     └─ 任一不一致 → ARCHIVE_ID_CONFLICT（回滚；不得「续做」别的请求）
+5. 未命中或命中 failed → 新 attempt：attempt = 同 archive_id 行数+1；
+   name = 显式 name 或 arc-<fpHash8>-<aidHash16>-a<attempt>；path = archiveRelPath(name)
+6. 释放旧 failed 清单（同事务、先于插入）：
+   UPDATE archive_items SET active=0
+    WHERE archive_name IN (SELECT name FROM archives WHERE fp=? AND archive_id=? AND status='failed')
+   （guard 只保护 4 列，改 active 合法；旧行保留）
+7. 逐条 SELECT * FROM events WHERE id=? AND fp=? → resolveEventHash
+   缺任何一条 → ARCHIVE_EVENT_MISSING；hash 不符 → HASH_MISMATCH（不覆盖）
+8. idsDigest = idsDigest(ids)；from_at = min(at)，to_at = max(at)
+9. INSERT INTO archives(name, fp, status='prepared', expected_count=N, indexed_count=0,
      from_at, to_at, ids_digest, path, archive_id, created_at, updated_at)
-8. INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active=1) × N
-9. commitOrUnknown('archive-prepare')   // 失败 → TXN_UNKNOWN（§5）
+10. INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active=1) × N   // 纯 INSERT
+11. commitOrUnknown('archive-prepare')   // 失败 → TXN_UNKNOWN（§5）
 ```
 
 要点：
 
-- **同一事务**：7 与 8 之间没有其它事务；任一条失败 → ROLLBACK，两表零残留（§6）。
+- **同一事务**：9 与 10 之间没有其它事务；任一条失败 → ROLLBACK，两表零残留（§6）。
 - **顺序**：先 archives 后 items，满足 `archive_items.archive_name` 外键（`schema.sql:142`）。
 - **计数**：`expected_count = ids.length = 实际 item 行数`；`ids_digest` 从**排序后的 id 列表**计算（`hash.mjs:117-119`），与插入顺序无关。
-- **`active=1` 与 claim**：插入即认领；若事件已被别的未完成归档认领，`ux_archive_items_claim`（`schema.sql:149`）拒绝 → 捕获 UNIQUE（`archive_items.event_id`）翻译成 `ARCHIVE_EVENT_CLAIMED`（带 eventId/archiveId），整笔回滚。
+- **校验范围**：步骤 4 对**所有**命中状态比对（`expected_count` + `ids_digest` + 清单集合逐条 hash），不只 completed；否则同 ID 不同 ids 会绕过 `ARCHIVE_ID_CONFLICT`。
+- **`active=1` 与 claim**：插入即认领；旧 failed 清单已在步骤 6 释放，故新 attempt 可重新认领；若事件已被**别的**未完成归档认领，`ux_archive_items_claim`（`schema.sql:149`）拒绝 → 捕获 UNIQUE（`archive_items.event_id`）翻译成 `ARCHIVE_EVENT_CLAIMED`（带 eventId/archiveId），整笔回滚。
 - **不做**：不写文件、不改 `events`、不写 `archive_events`、不把 `active` 置 0——这些属于 B/C/D（§10）。
 
 ### 3.3 失败语义
@@ -179,11 +227,14 @@ archivePrepare({ archiveId, ids, name? }) →
 | 同 `archive_id` 并发（两进程/两连接） | `BEGIN IMMEDIATE` 串行化；后到者拿到写锁后 SELECT 命中已有行 → 返回同一记录，不重复插入 | 写锁 + 先查后插；不得用 `INSERT OR IGNORE` 掩盖（会丢失 content 校验） |
 | 同 `archive_id` 同进程并发 | Kernel `Gate`（`sqlite-kernel.mjs:53-87`）串行化 | 所有原语都走 gate |
 | 同 `archive_id` 重试且内容相同 | 返回既有 `prepared`（续做）或 `completed`（完成），`attempt` 不变 | 按状态机续做 |
-| 同 `archive_id` 但 ids 集合不同 | `ARCHIVE_ID_CONFLICT`（宁失败不污染） | 比对 `ids_digest` + `expected_count` |
-| 同 `name`（调用方显式给 name） | 已存在 → `ARCHIVE_NAME_TAKEN`；不存在才插入 | `archives.name` PK（`schema.sql:119`） |
+| 同 `archive_id` 但 ids 集合不同 | `ARCHIVE_ID_CONFLICT`；**completed/prepared/file_written/indexed 全部比对**（`expected_count` + `ids_digest` + 清单逐条 hash） | 宁失败不污染；见 §3.2 步骤 4 |
+| 同 `archive_id` 并发、ID 来自首次返回 | 后到者 SELECT 命中 → 校验 → 返回同一记录；`attempt` 不变 | 写锁 + 事务内先查后插 |
+| ID 丢失（崩溃在首次返回前） | 不带 ID 重新 prepare → 指纹恢复唯一命中 → 续做并返回原 ID（`recovered:true`）；0 命中 → 新 ID；>1 → `ARCHIVE_ID_AMBIGUOUS` | §2.4；指纹 = `ids_digest` + `expected_count` |
+| 明确放弃后重新发起 | `archiveAbandon` 置 failed 并释放清单；新操作新 ID、新 name/path | 既有裁决（§2.1） |
+| 同 `name`（调用方显式给 name） | 按 `(fp,name)` 命中 → 校验后续做（legacy 兼容）；同 name 不同 archive_id → `ARCHIVE_NAME_TAKEN` | `archives.name` PK（`schema.sql:119`） |
 | 同事件被两个活跃归档要求 | 第二个 `ARCHIVE_EVENT_CLAIMED` | `ux_archive_items_claim`（`schema.sql:149`） |
-| 已完成归档被重试 | 命中 `completed` → 校验 `ids_digest` 一致 → 直接返回；**不新建 attempt、不重新发 path** | 幂等 + 保护旧文件 |
-| `failed` 后重试 | 新 attempt：新 name、新 path；旧 failed 行与旧文件保留 | `schema.sql:8,111-117`；部分唯一索引允许 failed 共存 |
+| 已完成归档被重试 | 命中 `completed` → 校验一致 → 直接返回；**不新建 attempt、不重新发 path** | 幂等 + 保护旧文件 |
+| `failed` 后重试 | 同一事务先 `UPDATE archive_items SET active=0`（旧 failed 清单），再插新 attempt；旧行/旧文件保留 | `schema.sql:8,111-117`；guard 允许改 active；否则撞 claim |
 
 ### 4.2 单 fp 前提与全局主键
 
@@ -206,7 +257,7 @@ archivePrepare({ archiveId, ids, name? }) →
 ```text
 prepare 捕获 TXN_UNKNOWN
   ↓
-对账查询（只读，不再 BEGIN，避免二次不确定）：
+对账查询（**新连接**，只读，不再 BEGIN，避免二次不确定）：
   SELECT * FROM archives WHERE fp=? AND archive_id=?
   ├─ 有行：校验 expected_count / ids_digest / 清单行数
   │    ├─ 一致 → 视为已提交：返回 { committed:true, recovered:true, ... }
@@ -222,6 +273,8 @@ prepare 捕获 TXN_UNKNOWN
 3. `reconciled:'unknown'` 时必须保留 `archiveId` 与请求摘要，交逻辑层/人工对账；不得返回「成功」。
 4. 查询必须用**新语句**，不复用失败事务中的 prepared statement；查询失败不掩盖原始错误（`cause` 保留 COMMIT 错误）。
 5. 对账查询读到 `prepared` 但清单行数不符 → 视为 `corrupt`（不得静默补行）。
+6. **对账必须用新连接**（`new DatabaseSync(dbPath)`，读后关闭）：`commitOrUnknown` 失败时 `rollbackQuiet()` 若也失败，同一连接上可能仍挂着未结束事务，SELECT 会看到**未提交**行并误判「已提交」。新连接看不到未提交事务，是唯一可靠视角；新连接打开失败 → `reconciled:'unknown'`。
+7. 一旦 `rollbackQuiet()` 失败，原连接视为 **poisoned**：不再用于任何写入或对账，直接抛 `TXN_UNKNOWN{reconciled:'unknown'}`/要求重开；不得在 poisoned 连接上继续 prepare。
 
 错误形状（沿用 KernelError）：
 
@@ -354,10 +407,16 @@ archiveWrite(name, payload) ≡ archivePrepare({ archiveId: 'legacy:' + name, id
 ```
 
 - 同名第二次：`archive_id` 相同 → A 命中 `completed` → 校验请求 digest 与 `row.digest`：相同 → 幂等返回；不同 → `ARCHIVE_PAYLOAD_CONFLICT`（**不再**先覆盖文件）。
-- 现有 `S2-5`（`whale/tests/kernel-sqlite.test.mjs:65-73`）与 `KI-5` 的断言需同步修改：KI-5 现在断言第二次「以 `UNIQUE(archives.fp,path)` 失败」，改造后应是 `ARCHIVE_PAYLOAD_CONFLICT`/幂等返回。**修改既有测试必须单独授权**（§14 Q4）。
+- 现有 `S2-5`（`whale/tests/kernel-sqlite.test.mjs:65-73`）与 `KI-5` 的断言需同步修改：KI-5 现在断言第二次「以 `UNIQUE(archives.fp,path)` 失败」，改造后应是 `ARCHIVE_PAYLOAD_CONFLICT`/幂等返回。这属于 **B 轮**改动，需 B 轮单独授权；**A 轮不改这两处测试**（§9.2）。
 - `payload.events` 里没有 `id` 的事件：A 拒绝（`ARCHIVE_EVENT_ID_MISSING`），不再用 hash 前缀伪造 id（现状 `:281`）。
+- **查找顺序（legacy 兼容）**：先 `(fp, archive_id='legacy:'+name)`；无命中再 `(fp, name)`（覆盖 `archive_id IS NULL` 旧行）。旧行命中不写 `archive_id`（不回填），返回 `legacy:true`，按状态续做/幂等返回，**不会误报 `ARCHIVE_NAME_TAKEN`**。
+- **name/path 校验**：`archiveRelPath(name)`（`init.mjs:115-121`）只接受 `^[A-Za-z0-9._-]+$` 且不含 `..`，否则 `ARCHIVE_NAME_INVALID`。含 `/`、空格、非 ASCII 的 legacy name 会从「可用」变为「报错」；**不静默改写**（改写会破坏 name=path 身份与旧文件定位）。放宽容忍度需改 `init.mjs`，并入 Q1 授权范围（§14 Q12）。
+- **`.json` 后缀**：`archiveRelPath` 避免重复后缀（`x.json` → `x.json`）；现状 `sqlite-kernel.mjs:267` 对 `x.json` 会生成 `x.json.json`，属行为变化，记录在 §9.2。
+- **A 的 REPLACE 边界**：A 新增 `archivePrepare` 路径禁止 REPLACE；旧 `archiveWrite`（`:282`）的 REPLACE 保留，由 B 移除。A 验收只检查「**新增行**无 REPLACE」（§11.2 按 diff 新增行判定）。
 
 ## 9. 旧绝对路径 `archives.path` 的兼容
+
+### 9.1 现状与处理
 
 | 情况 | 现状 | A 的处理 |
 |---|---|---|
@@ -370,6 +429,22 @@ archiveWrite(name, payload) ≡ archivePrepare({ archiveId: 'legacy:' + name, id
 
 - 方案 P（推荐）：Kernel 只读旧绝对行、只写新相对行；Adapter 的 `repairArchives` 改为 `archiveAbsPath`（**需改 `store.mjs`，单独授权**），否则旧 Kernel 库中「prepared + 绝对 path」的任务会被 repair 误判文件缺失并删除（`:537-544`）。
 - 方案 M：一次性迁移旧绝对行 → 相对名并移动文件；风险高、要停写、不在 A 授权内，否决。
+
+### 9.2 根目录与既有测试影响（必须执行的改动清单）
+
+根从 `dir/archives`（`sqlite-kernel.mjs:97`）统一为 `archiveRootFor(dbPath)` = `dir/archive`（`init.mjs:104-106`），同时 `archives.path` 新行写相对名、`archiveRead` 走 `archiveAbsPath`。已知受影响点（grep 全仓库 `archives`/`archiveDir` 核对）：
+
+| 位置 | 当前断言/用法 | 需要怎么改 | 归属 |
+|---|---|---|---|
+| `whale/tests/kernel-init-contract.test.mjs:312` | `fs.existsSync(path.join(dir,'archives','a-lock.json')) === true` | 路径改 `dir/archive`；B 之后改为「不存在最终文件、无 tmp」 | A（改测试需 Q4 授权） |
+| `whale/tests/kernel-sqlite.test.mjs:67,69` | 用 `archiveWrite` 返回的 `file` 绝对路径篡改 | 保留返回 `{file,digest,count}` 则无需改；若改返回形状需同步 | A（仅当改形状） |
+| `whale/tests/kernel-init-contract.test.mjs:76,194-203` | KI-2/KI-5 调 `archiveWrite`，不查路径 | A 不改 file-first/REPLACE → 不改；B 轮 KI-5 第二次同名断言必须改 | B |
+| `whale/tests/kernel-init-contract.test.mjs:292-318` | KI-9 断言孤儿文件、stage、busy_timeout | 仅路径改 `dir/archive`；其余不变（A 保留 file-first，仍有孤儿文件） | A |
+| `whale/tools/commands/migrate.mjs:28` | 默认 `archivesDir = dirname(dbPath)/archives` | 与 Kernel 新根不一致；非测试，记录 P3，A 不改 | 后续 |
+| `whale/tests/sqlite-migrate.test.mjs:112` | 自建 `out/archives`，直接传参 | 不受 Kernel 影响 | 无 |
+| `whale/tests/memory-phase11*.test.mjs` | JSON kernel 的 `dir/archive` | 不受 SQLite Kernel 影响 | 无 |
+
+> 结论：改动面只有 `kernel-init-contract.test.mjs:312` 的路径字符串（以及若改返回形状时的 `kernel-sqlite.test.mjs:67-70`），其余 15 项 Kernel 测试不动。`sqlite-kernel.mjs:97` 的目录常量、`:267` 的文件名拼接、`:276` 的绝对 path、`:304` 的裸读，是 A 轮一并改的四点（不涉及 file-first/REPLACE）。
 
 ## 10. A/B/C/D 职责与边界
 
@@ -412,6 +487,9 @@ archiveComplete({ archiveId })           → { archiveId, status:'completed', re
 | TA-6 | A-KILL-1（§7.1）连跑 3 轮 | COMMIT 后崩溃持久性 | **是** |
 | TA-7 | A-KILL-2（§7.2） | COMMIT 前零残留 | **是** |
 | TA-8 | 旧库（已存在绝对 path 的 completed 行）用新代码 `archiveRead` 仍成功；新 prepare 写相对 path；`UNIQUE(fp,path)` 无冲突 | 旧路径兼容 | 否 |
+| TA-9 | 旧 `archiveWrite` 建的 completed 行（`archive_id IS NULL`）：再次 `archiveWrite` 同名 → 幂等返回、文件字节与 digest 不变；`archivePrepare({name})` 按名命中，不报 `ARCHIVE_NAME_TAKEN` | 旧行按 name 回退 | 否 |
+| TA-10 | failed 后重试：旧 attempt 清单 `active=1` → 新 prepare 同 archive_id：旧清单全部 `active=0`、旧行仍 failed、新行 prepared、新清单 N 行、无 claim 冲突 | failed 释放 claim | 否 |
+| TA-11 | 旧库（无 `archive_id` 列、含数据）打开：列被补、部分唯一索引存在、旧行 `archive_id` 为 NULL、再打开幂等；8 子进程并发首建不因 `duplicate column` 失败 | 迁移顺序 | **是** |
 
 digest 修复（B 轮）测试：TB-1 已完成归档 D1 → 同 archive_id 不同 payload → `ARCHIVE_PAYLOAD_CONFLICT`，旧文件字节与 `archiveRead` digest 不变；TB-2 rename 失败（把 final 指向目录或注入 EACCES）→ `ARCHIVE_RENAME_BUSY`/EPERM，DB 仍 prepared、旧归档可读；TB-3 W2 窗口（写 tmp、rename、不 COMMIT 后退出）→ 重开 repair 补 digest 成功、清单一致。
 
@@ -421,8 +499,8 @@ digest 修复（B 轮）测试：TB-1 已完成归档 D1 → 同 archive_id 不�
 # cwd = whale/
 node --check tools/lib/storage/sqlite-kernel.mjs
 node tests/archive-a.test.mjs
-node tests/kernel-sqlite.test.mjs            # 15 项回归（KI-5 断言按 §8.4 更新需授权）
-node tests/kernel-init-contract.test.mjs     # 11 项回归
+node tests/kernel-sqlite.test.mjs            # 15 项回归（A 轮不改其断言）
+node tests/kernel-init-contract.test.mjs     # 11 项回归（仅 :312 路径字符串按 §9.2 改）
 node tests/storage-contract.test.mjs
 node tests/kernel-atomic-parity.test.mjs
 node tests/kernel-s1-acceptance.test.mjs
@@ -434,7 +512,22 @@ node tests/sqlite-migrate.test.mjs
 node whale/tests/sqlite-adapter.test.mjs
 ```
 
-判定：上表 TA 全过且连跑 3 轮一致；既有 15 项不回归（除经批准的 KI-5 断言变更）；`grep -n "INSERT OR REPLACE INTO archive_items" sqlite-kernel.mjs` 无命中；`archives.path` 新行无绝对路径；`init.mjs/store.mjs/schema.sql` 的改动必须有单独授权与 diff 审查。
+REPLACE 验收（按**新增行**，不是全文）：
+
+```bash
+git diff --unified=0 44393a5..HEAD -- whale/tools/lib/storage/sqlite-kernel.mjs \
+  | grep '^+' | grep -c 'INSERT OR REPLACE INTO archive_items'   # 期望 0
+grep -n 'INSERT OR REPLACE INTO archive_items' whale/tools/lib/storage/sqlite-kernel.mjs
+# 期望只剩旧 archiveWrite 内 1 处（:282），报告注明留待 B
+```
+
+判定：
+
+1. 上表 TA 全过；TA-4/TA-5/TA-6/TA-7/TA-11 连跑 3 轮一致。
+2. 既有 15 项 Kernel 测试不回归；只允许 `kernel-init-contract.test.mjs:312` 的路径字符串按 §9.2 改（需 Q4 授权），KI-2/KI-5 在 A 轮不改。
+3. REPLACE 按**新增行**验收（命令见上）：新增 diff 中 0 处；全文允许只剩旧 `archiveWrite` 内 `:282` 一处，报告注明留待 B。
+4. `archives.path` 新行一律相对名（`path.isAbsolute === false`）；旧行绝对路径仍可读（TA-8）。
+5. `init.mjs`/`store.mjs`/`schema.sql` 若在 A 轮有改动，必须有 Q1/Q5 的单独授权与 diff 审查；未授权则 A 不得开工。
 
 ## 12. 风险清单
 
@@ -444,8 +537,11 @@ node whale/tests/sqlite-adapter.test.mjs
 | **P0** | 继续用 `INSERT OR REPLACE` 写清单 → 抢 claim / guard ABORT | R5 实测（`KERNEL_INIT_INTEGRATION_PLAN.md:199`） | A 只 INSERT + `UPDATE active=0`；TA-5 |
 | **P0** | 先写最终文件再开事务 → digest 错配 | `sqlite-kernel.mjs:268-276` | tmp+rename+attempt 级 path（§8）；TB-1/TB-2 |
 | **P1** | COMMIT 未知被当作失败重放 → 重复归档 | 事务语义 | §5 对账 + 禁止自动重放 |
-| **P1** | 旧 Kernel 绝对 path 被 Adapter repair 误删任务 | `store.mjs:537` + 实测 join 行为 | 方案 P（修 Adapter）需单独授权；否则文档冻结该风险 |
 | **P1** | `archives.name` 全局 PK 与 fp 的碰撞 | `schema.sql:119` | name 混入 fp 摘要；不改 PK |
+| **P1** | 旧 Kernel 绝对 path 被 Adapter repair 误删任务 | `store.mjs:537` + 实测 join 行为 | 方案 P（修 Adapter）需单独授权；否则冻结该风险 |
+| **P1** | 旧库 `db.exec(schema.sql)` 在 `ALTER` 之前建 `archive_id` 索引 → 缺列失败 | `init.mjs:91-94`；§2.3 | 固定顺序：table_info/ALTER → schema → index；TA-11 |
+| **P2** | A 轮 `:282` 的 `INSERT OR REPLACE` 仍在，抢 claim/guard 风险延续到 B | §8.4；验收范围 | A 验收只查新增路径；B 移除 |
+| **P2** | `archiveRelPath` 拒绝含 `/`、空格、非 ASCII 的 legacy name（行为变化） | `init.mjs:115-121` | 显式 `ARCHIVE_NAME_INVALID`；放宽容忍度 → Q12 |
 | **P2** | Windows rename 被占用（杀软/索引）→ 文件已换、事务失败 | 实测覆盖成功路径，失败路径未复现 | `ARCHIVE_RENAME_BUSY` 可重试；TB-2 |
 | **P2** | 掉电时 rename/fsync 目录语义 | Node 无目录 fsync API | 记录为待验证；WAL+FULL 只保证 DB |
 | **P3** | `ux_archive_items_claim` 不带 fp | `schema.sql:149` | 依赖 `events.id` 全局唯一；文档化 |
@@ -455,7 +551,7 @@ node whale/tests/sqlite-adapter.test.mjs
 
 - 不实现 A（本文件只是设计）；更不实现 B/C/D。
 - 不改 `init.mjs`、`store.mjs`、`schema.sql`、Adapter、`repairArchives`（§14 Q1/Q7 批准前）。
-- 不改 `archiveWrite` 现有行为（B 轮统一改，见 §8.4）。
+- 不改 `archiveWrite` 的 file-first/REPLACE 语义（B 轮重写）；A 只把它接到新根目录与相对 path（§9.2）。
 - 不迁移旧绝对路径、不移动文件、不回填 `archive_id`。
 - 不修句柄泄漏（R5 Q2 独立工单）、不修非 ASCII 路径测试缺陷、不修 `project()` deadline。
 - 不 push、不合并 `main`、不碰生产目录 / `plugins-src` / 桃桃。
@@ -465,15 +561,17 @@ node whale/tests/sqlite-adapter.test.mjs
 | # | 问题 | 默认方案 | 需谁裁决 |
 |---|---|---|---|
 | Q1 | 是否批准 A 实现的 schema 变更：`schema.sql` 加 `archive_id` + 部分唯一索引，并在 `init.mjs`/迁移模块加旧库 `ALTER`？ | 批准后才开工；未批准则 A 无法实现 | 用户 + ChatGPT |
-| Q2 | `archive_id` 的生成方与格式：调用方必填 UUID？是否允许逻辑层用业务键（如 `archive:2026-12-06`）？ | 调用方生成、`[A-Za-z0-9._:-]{1,128}`；Kernel 不代生成 | 架构审查 |
+| Q2 | ID 由 Kernel 生成（既有裁决）后，若崩溃发生在「首次返回 ID」之前，调用方如何找回同一操作？本方案用 `(ids_digest, expected_count)` 指纹恢复（唯一命中即续做）。是否接受？ | 接受指纹恢复；**不改成「调用方生成」** | 用户 + ChatGPT |
 | Q3 | failed 重试是「新 attempt 新 name/path」（本方案）还是「同 name 复用」？ | 新 attempt（符合 `schema.sql:8,117`） | ChatGPT |
-| Q4 | 是否授权修改既有测试 `KI-5`（第二次同名从 UNIQUE 错误改为 `ARCHIVE_PAYLOAD_CONFLICT`）与 `S2-5` 断言？ | 实现轮单独授权 | 用户 |
+| Q4 | A 轮是否授权改 `archiveWrite` 的根目录/存库 path（会改 `kernel-init-contract.test.mjs:312`，以及若改返回形状时的 `kernel-sqlite.test.mjs:67-70`）？file-first 与 REPLACE 仍留 B。 | 允许 A 改「根 + 相对 path + 读路径」，并授权同步 :312；REPLACE/file-first 留 B | 用户 |
 | Q5 | 旧绝对 path 兼容走方案 P（改 `store.mjs` 的 `repairArchives`）还是只冻结风险？ | 冻结风险 + 单独工单；A 不改 Adapter | 用户 |
 | Q6 | `meta().archiveDir` 从 `dir/archives` 改为 `dir/archive` 是否允许（无调用方，但属接口可见字段）？ | 允许并写进 A 报告 | 架构审查 |
 | Q7 | A 轮是否包含 `archiveRead` 的 `archiveAbsPath` 改造（读路径，严格说不属于 A 写集，但不改则相对 path 读不了）？ | 包含：读路径最小修复 | ChatGPT |
 | Q8 | 是否为崩溃恢复加测试专用 hook（`onBeforeCommit`）以便精确杀在事务内？ | 不加，用 A-KILL-2 的 `_raw` 复刻 + 文件说明 | 测试审查 |
 | Q9 | `archives.path` 的根：`dirname(dbFile)/archive`（Adapter/JSON 一致）还是保留 `dir/archives`？ | 统一 `archive` | 架构审查 |
 | Q10 | 旧行 `archive_id IS NULL` 是否需要在 A 报告里统计数量/给出回填脚本（不执行）？ | 只统计/记录，不写库 | 用户 |
+| Q11 | 显式放弃原语 `archiveAbandon(archiveId)` 是否随 A 实现（置 failed + 释放清单）？ | 纳入 A（否则「明确放弃后重新发起才新 ID」无法落地） | 用户 |
+| Q12 | 是否放宽容忍 legacy name 的非 ASCII/空格（需改 `init.mjs:117` 正则）？ | 不放宽，报 `ARCHIVE_NAME_INVALID`；如旧调用方确有此名再单独立项 | 用户 |
 
 ## 附录 A：本轮实测记录（Node v24.21.0，Windows）
 
@@ -481,3 +579,17 @@ node whale/tests/sqlite-adapter.test.mjs
 2. **`path.join` 不重置绝对路径**：`path.join('C:\\dir\\archive','C:\\dir\\archives\\a.json')` → `C:\dir\archive\C:\dir\archives\a.json`。→ 证实 `store.mjs:537` 对旧绝对 path 的缺陷；`readArchivePayload:132` 因先 `path.isAbsolute` 判断而无此问题。
 3. **schema 变更可行性**：非空 `archives` 表 `ALTER TABLE ... ADD COLUMN archive_id TEXT` 成功；部分唯一索引 `(fp, archive_id) WHERE archive_id IS NOT NULL AND status <> 'failed'`：prepared 重复被拒（`UNIQUE constraint failed: archives.fp, archives.archive_id`），两个 failed 行可共存，旧行 NULL 不受限。
 4. 未实测：WAL 掉电持久性、rename 在杀软/网络盘下的失败码、`ALTER TABLE` 在大表上的耗时（`archives` 预期行数小，可忽略）。
+
+## 附录 B：相对 `44393a5` 的修订点（逐条回应 lead 预检）
+
+| # | 预检问题 | 修订位置 |
+|---|---|---|
+| 1 | `archive_id` 生成方与既有裁决冲突 | §0-2、§2.1（Kernel 生成）、§2.4（指纹恢复/放弃）、§14 Q2；不再默认「调用方生成」 |
+| 2 | A 验收 REPLACE 条件自相矛盾 | §8.4 边界、§11.2 改为「按 diff 新增行」、§13 明确 file-first/REPLACE 留 B、§12 P2 |
+| 3 | 根目录变更的测试影响 | §9.2 逐文件清单（`kernel-init-contract.test.mjs:312`、`kernel-sqlite.test.mjs:67-70` 等） |
+| 4 | 旧库迁移顺序 | §2.3 固定顺序（table_info/ALTER → schema → 索引），索引不进 `schema.sql` |
+| 5 | failed 重试的 claim 释放 | §3.2 步骤 6、§4.1 矩阵、TA-10 |
+| 6 | prepared/file_written/indexed 命中未校验 | §3.2 步骤 4（所有状态比对）、§4.1「ids 集合不同」行、TA-3 |
+| 7 | COMMIT 未知对账的可见性 | §5 规则 6（新连接）、规则 7（poisoned 连接） |
+| 8 | 旧行 `archive_id IS NULL` 兼容 | §8.4 查找顺序（先 ID 后 name）、TA-9 |
+| 9 | name/path 校验（`/`、空格、非 ASCII） | §8.4 name 校验、§9.2 `.json` 后缀变化、§14 Q12 |
