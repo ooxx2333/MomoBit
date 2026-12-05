@@ -256,15 +256,13 @@ Mermaid 版见 `docs/architecture-momobit.mmd`。
 - 工作区状态：另有 16 个已修改文件与 3 个未跟踪文档（此前功能工作，未纳入本审查提交），`main` 未被改动
 - 远端：`https://github.com/Alterssss/dsh-bili-whale.git`（本分支未推送）
 
-### 关于「合并到飞书机器人仓库并改名 MomoBit」
+### 仓库合并结果（2026-12-05 已完成）
 
-现状：`momobit-feishu-bot-main` 只是解压目录，**不是 git 仓库**；插件仓库是独立 git 仓库。
-建议路径（P5，本阶段不动）：
-
-1. 以插件仓库为基座新建 `MomoBit` 仓库（或在 GitHub 改名为 `MomoBit`，旧地址自动重定向）。
-2. `feishu-bot` 整体挪到 `feishu/` 子目录，`.env`、`.cache` 进 `.gitignore`。
-3. 插件源码放 `whale/`，`docs/` 放架构与审查。
-4. 两个进程共用 `~/.bili-ai/events.jsonl` 做事件总线；飞书只作为「一个通道 + 一个入口」，不再自成体系。
+- 仓库：`ooxx2333/MomoBit`（私有），由 `momobit-feishu-bot` 改名而来，旧链接自动重定向
+- 分支：`restructure/momobit-v1`（未合 main，等审查）
+- 结构：`feishu/`（Python 机器人原样）、`whale/`（B 站插件完整并入）、`docs/`（架构与审查）、根 `README.md`
+- 本地检出：`C:\Users\123\Documents\deepseek-harness\default-workspace\momobit-repo`
+- 后续 P5：两个进程共用 `~/.bili-ai/events.jsonl` 做事件总线；飞书只作为「一个通道 + 一个入口」，不再自成体系。
 
 ## 13. 本阶段未做（遵守约束）
 
