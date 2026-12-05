@@ -7,6 +7,8 @@
 > **修订 v2（2026-12-05，针对审查意见）**：修复 outbox 崩溃窗口（改为「outbox 与事件同处 state.json 同一事务」）；
 > 补全 StoragePort 接口清单（按命名空间分组，覆盖 life-store 全部公开方法）；影子比对升级为「最终 context 文本
 > SHA-256 必须一致」的 P1 门槛；新增 DualWrite 逐操作契约与 outbox 故障矩阵；确定 staging HOME 验收与采样率策略。
+>
+> **修订 v3（2026-12-05，针对审查意见）**：补全 DualWrite 操作映射（每个写方法归入「必须双写 / 暂缓 JSON-only / 非持久化」三类之一）；新增跨进程消费者认领（复用 life-store 进程锁 + claim 租约 + 崩溃回收 + 同账号串行）；差异分级与 §6.2 对齐；清理采样率旧口径；新增持久性验证要求（tmp/rename/fsync/强杀/系统中断）。
 
 ---
 
@@ -227,9 +229,17 @@ tools/lib/storage/index.mjs       openStorage(cfg)：按配置返回实现；单
 
 ### 6.3 差异分级
 
-- `P1`：集合差 / 内容 hash 不一致 → 记录并**阻断切读**；
-- `P2`：排序/预算差异 → 记录，不阻断；
-- `P3`：文本措辞差异（如日期格式）→ 记录，抽样人工看。
+分级只看「是否改变最终 context 文本」，不看底层差异的大小：
+
+| 级别 | 判定 | 处理 |
+|---|---|---|
+| **P1** | 最终 context 文本 SHA-256 不一致；或事件集合/内容 hash/scene 过滤/分区顺序/预算截断/warnings/used 任一不一致 | 记录并**阻断切读** |
+| **P2** | 底层检索顺序不同，但**最终文本 hash 完全一致** | 记录用于定位，不阻断 |
+| **P3** | 仅日志级别差异（如副读耗时、SQLite 查询计划） | 仅记录 |
+
+因此「排序位置差 ≤ 2」不再是一条独立容忍规则：只要它没有改变最终文本，就落 P2；只要改变了，就升 P1。不存在「措辞差异可容忍」这一档。
+
+`shadow.errors` 不计入分级，但单独统计：连续 3 天有 error 视为未通过。
 
 ### 6.4 产出
 
@@ -306,6 +316,47 @@ JSON tx 提交（tmp + rename）
 - `done` 行保留 7 天 / 最多 5000 条，超出在 tx 里裁剪；
 - `failed` 行不自动删，等人工 `storage repair --outbox`；
 - 指标：`outbox.pending`、`outbox.oldestPendingSeconds`、`outbox.failed`。
+
+### 7.5 操作映射：每个写方法都必须归类
+
+三类：**必须双写**（进 outbox）、**暂缓 JSON-only**（说明何时、如何进入）、**非持久化**（读或纯运行时状态）。不允许出现「没归类」的写方法。
+
+| Port 方法 | 归类 | outbox op | SQLite 表 | 一致性指标 |
+|---|---|---|---|---|
+| `events.record` | 必须双写 | `event` | `events`（FTS 由触发器维护） | M1 / M2 / M3 |
+| `memory.remember` | 必须双写 | `memory` | `memories` + `mirrors`(pending) | M1 / M3 / M4 |
+| `delivery.reserve` | 必须双写 | `reserve` | `deliveries` | M4 |
+| `delivery.settle` | 必须双写 | `settle` | `deliveries` + `mirrors` | M4 |
+| `events.archive` | 必须双写 | `prune` | `archives` / `archive_events` / `archive_items` | M8 / M3 |
+| `memory.propose` / `review` / `revoke` / `suppress` / `consolidate` | 暂缓 JSON-only | — | 未建模 | 进入条件：M3 之后若需要跨会话检索治理轨迹，新增 `proposals` 表并对 propose/review/revoke 双写；在此之前它们只改 JSON 记忆状态，由 `memory.remember` 的派生事件体现 |
+| `memory.preferences` | 暂缓 JSON-only | — | `runtime_state`（未来） | 进入条件：切读后若 SQLite 需要独立算偏好，再镜像到 `runtime_state` |
+| `delivery.recordDelivery` / `recordScheduler` / `recordVisibility` | 暂缓 JSON-only | — | `deliveries`（部分） | 进入条件：需要交付统计/回执审计时；`recordScheduler` 属运行日志，永不双写 |
+| `threads.closeThread` / `reviewWake` / `reopenThread` | 暂缓 JSON-only | — | — | 理由：线程是调度局部状态，跨会话无意义；若未来跨设备调度，进 `runtime_state` |
+| `activity.*`（租约/预算） | 暂缓 JSON-only | — | — | 理由：运行时预算，重启后重建，不做历史 |
+| `agenda.*` | 暂缓 JSON-only | — | `runtime_state`（未来） | 进入条件：议程需要跨会话检索时 |
+| `legacy.bindLegacy` | 暂缓 JSON-only | — | `meta`（未来） | 进入条件：切权威时随 settings 迁 |
+| `ops.pause` | 暂缓 JSON-only | — | `meta`（未来） | 进入条件：切权威时随 settings 迁 |
+| `ops.status` / `checkpointStatus` / `replayCheck` / `export` / `repair` | 非持久化 | — | — | 只读或维护动作 |
+| `memory` 的 md 镜像（owner/diary/tasks/style） | 非 outbox | — | — | 由 JSON 侧原子写；SQLite 只记 `mirrors` 账本，不重写 md |
+
+指标编号：M1 事件数、M2 事件 id 集合、M3 逐条内容 hash、M4 镜像账本、M5 池子/兴趣/UP、M6 迁移恢复、M7 outbox 积压、M8 归档集合（M6–M8 为本轮新增）。
+
+### 7.6 跨进程消费者认领
+
+同时跑着插件宿主、若干 CLI、飞书桥的子进程，必须保证**同一账号同一时刻只有一个消费者**。
+
+| 机制 | 设计 |
+|---|---|
+| 跨进程互斥 | 复用 `life-store` 现有进程锁（Windows 命名管道 `acquireProcessLock()`），锁名绑定账号指纹：`momo-storage-consumer-<fp>`。拿不到锁 → 本轮不消费（不阻塞主路径），记 `consumer.skipped` |
+| 认领 | 持锁后，在**同一个 JSON tx** 里把 pending 置 `claimed`，写 `claim = { owner: pid+startedAt, expiresAt: now+60s }`；一次最多 50 条 |
+| 心跳 | 每处理 10 条或每 20s 续期（JSON tx 更新 `expiresAt`）；停止消费时释放锁 |
+| 异常退出 | 进程死掉 → 命名管道句柄释放 → 锁释放；`claimed` 条目过了 `expiresAt` 视为 abandoned，下一个消费者回收（`attempts++`） |
+| 永久卡死保护 | 同一条被回收 3 次仍失败 → 置 `failed` + 写 `storage-outbox-failed` 告警事件，不再自动重试，等 `storage repair --outbox` |
+| 顺序 | 同账号内按 outbox 自增 `seq` 串行执行；不同账号可并行（不同锁、不同库目录） |
+| 幂等 | SQLite 侧全部 upsert / `INSERT OR IGNORE` + 内容比对；重放不改变结果 |
+| 观测 | `consumer.owner`、`claimed` 数、`reclaimed` 次数、`skipped` 次数进日报 |
+
+为什么不用文件锁/数据库锁：命名管道锁是现有已验收机制（阶段 1.1 的 6 进程并发测试验证过）；再引入一把锁会形成两套互斥语义。SQLite 的 `busy_timeout` 只保护「写事务」，不保护「谁会消费」。
 
 ## 8. 一致性指标与切换门槛
 
@@ -411,6 +462,26 @@ json → shadow（只读比对，7 天）
 
 ---
 
+### 12.1 持久性验证（不只是 rename 原子性）
+
+JSON 的提交是「写 tmp → flush → rename」。**rename 的原子性不等于持久性**：在 Windows/NTFS 上，rename 只是目录项更新，数据页与目录项的落盘时机由文件系统决定；进程被杀通常不丢，但系统掉电可能丢。
+
+| # | 验证项 | 方法 | 通过标准 |
+|---|---|---|---|
+| D1 | tmp 写入完整性 | 写入前后比对字节数 + SHA-256 | 一致 |
+| D2 | rename 原子性 | 并发读：要么旧内容、要么新内容，不得半份 | 1000 次无半份 |
+| D3 | 文件 flush | `fs.writeSync` 后 `fs.fsyncSync(fd)`；打点确认每次都执行 | 每次提交都 flush |
+| D4 | 目录项持久化 | Windows 无目录 fsync API：验证 `renameSync` 后立即强杀，重启读文件 | 内容完整 |
+| D5 | 进程强杀 | 提交后 0–50ms 内 SIGKILL，重启校验 | 0 丢事件 |
+| D6 | 系统级中断 | 虚拟机快照回滚 / 断电模拟（需环境支持，做不到就**标注未覆盖**） | 记录结论，不假装覆盖 |
+| D7 | 存储满 | 临时盘写满后再提交 | 明确失败，不得部分写入 |
+
+实现阶段必须：
+
+1. 提供 `STORAGE_FSYNC=0|1` 开关，默认 1；报告里给出两种模式的实测差异。
+2. 写清「本机实际验证到哪一层」：D1–D5 可做，D6 通常不可做。
+3. 不允许用「rename 是原子的」替代 D3–D6 的结论。
+
 ## 13. 风险与未决问题
 
 1. **`captureContext` 的语义在 SQLite 侧难以 1:1 复刻**（它读 events + memories + 派生的 scene 过滤）。影子阶段必须先证明「同一 scene 下文本 hash 一致」，否则切读会改变她的表达。
@@ -418,7 +489,7 @@ json → shadow（只读比对，7 天）
 3. **进程数**：CLI 子进程与插件宿主进程同时写 SQLite，需要 `busy_timeout` + 单写事务；阶段 2.1 的 Adapter 已支持，但未做多进程压测。
 4. **飞书侧**：Python 进程不直连数据库；如果未来要求「飞书里回忆 B站 记忆」，需要新增 CLI 子命令而非 DB 共享。
 5. **回导工具**未实现，切权威前必须完成。
-6. **性能**：影子读会翻倍 IO；`sampleRate` 需要可调（默认 1，上线前降到 0.2 观察）。
+6. **性能**：影子读会翻倍 IO。`sampleRate` 口径统一为：**1.0 = 开发与最终验收（必须全量）**；0.2 只用于性能观察，**不得作为切读验收依据**。
 
 ---
 
