@@ -61,12 +61,13 @@ test('S rebuild-ledger：完整/待修复/不可恢复三类事件都被明确�
   // e4：窗口外的记忆事件
   const e4 = { id: 'final-old-1', at: Date.now() - 30 * 86400000, text: '很久以前的记忆', data: { memoryKind: 'experience' } }
   const wrapping = {
+    allEvents: () => [...(store.allEvents({ archives: true }) || []), e4],
     search: () => [...(store.search('', { limit: 2000, archives: true }) || []), e4],
   }
 
   // 破坏账本，触发重建路径
   fs.writeFileSync(mirror.LEDGER_FILE, '{ broken')
-  const before = (wrapping.search() || []).length
+  const before = (wrapping.allEvents() || []).length
   const r = api.repairMemories({ store: wrapping, scan: true, sinceDays: 7, rebuildLedger: true })
 
   assert.ok(r.rebuild, '重建必须返回 report.rebuild')

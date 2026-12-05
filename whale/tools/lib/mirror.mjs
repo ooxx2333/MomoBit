@@ -85,7 +85,13 @@ function ledgerCorrupt(file, detail) {
  *   · 解析失败 → 把坏文件改名隔离（.corrupt-<ts>）并留 .rebuild-needed 标记；
  *     之后任何写操作都抛 MEMORY_LEDGER_CORRUPT，必须显式 rebuildLedger 才能继续。
  */
-export function loadLedger() {
+/**
+ * 读账本。
+ * readOnly=true（repair --dry 用）时：损坏账本只返回 corrupt 状态，
+ * 不做隔离、不改名、不写 marker、不碰任何文件。
+ * readOnly=false 时保持原有隔离行为（quarantineCorrupt）。
+ */
+export function loadLedger({ readOnly = false } = {}) {
   if (fs.existsSync(REBUILD_MARKER)) {
     let info = {}
     try { info = JSON.parse(fs.readFileSync(REBUILD_MARKER, 'utf8')) } catch { info = {} }
@@ -105,6 +111,9 @@ export function loadLedger() {
     }
     return { schema: 1, entries: json.entries, corrupt: null }
   } catch (e) {
+    if (readOnly) {
+      return { ...EMPTY_LEDGER(), corrupt: { file: LEDGER_FILE, error: String(e.message || e), quarantinedTo: '' } }
+    }
     return { ...EMPTY_LEDGER(), corrupt: quarantineCorrupt(LEDGER_FILE, String(e.message || e)) }
   }
 }
@@ -200,8 +209,8 @@ export function mirrorStatus(eventId) {
   return loadLedger().entries[eventId] || null
 }
 
-export function pendingEntries() {
-  return Object.values(loadLedger().entries).filter((e) => e.status === 'pending' || e.status === 'failed')
+export function pendingEntries({ readOnly = false } = {}) {
+  return Object.values(loadLedger({ readOnly }).entries).filter((e) => e.status === 'pending' || e.status === 'failed')
 }
 
 export function ledgerStats() {
@@ -278,11 +287,18 @@ function rebuildFromEvents(store, sinceDays, dry) {
   const days = Math.max(1, Number(sinceDays) || 7)
   const since = Date.now() - days * 86400000
   let events = []
-  try {
-    events = store.search('', { limit: 5000, archives: true }) || []
-  } catch (e) {
-    const err = new Error('重建账本失败：读不到事件库（' + e.message + '）——拒绝把账本重建为空')
+  if (!store || typeof store.allEvents !== 'function') {
+    const err = new Error('重建账本失败：事件库不支持完整读取（allEvents）——拒绝只按前 100 条重建')
     err.code = 'MEMORY_REBUILD_NO_STORE'
+    throw err
+  }
+  try {
+    events = store.allEvents({ archives: true }) || []
+  } catch (e) {
+    const err = new Error('重建账本失败：事件或归档不可读（' + e.message + '）——拒绝把账本重建为空')
+    err.code = 'MEMORY_REBUILD_READ_FAILED'
+    err.cause = e.code || 'UNKNOWN'
+    err.archive = e.archive || null
     throw err
   }
   const out = {
@@ -328,17 +344,19 @@ function rebuildFromEvents(store, sinceDays, dry) {
  */
 export function repair({ store = null, scan = true, sinceDays = 7, dry = false, rebuildLedger = false } = {}) {
   const report = { repaired: [], alreadyComplete: [], failed: [], scanned: 0, dry, corrupt: null, pruned: [], rebuild: null }
-  const initial = loadLedger()
+  const initial = loadLedger({ readOnly: dry })
   if (initial.corrupt) {
     report.corrupt = initial.corrupt
+    // dry：只报告，不隔离、不重建、不写任何文件
+    if (dry) return report
     if (!rebuildLedger) {
       const err = ledgerCorrupt(initial.corrupt.file, initial.corrupt.error)
       err.corrupt = initial.corrupt
       err.hint = '确认坏文件已隔离后，运行 memory repair --rebuild-ledger 依据事件重建账本'
       throw err
     }
-    if (!store?.search) {
-      const err = new Error('账本已损坏，但重建需要事件库（store 不可用）——拒绝静默重建为空账本')
+    if (!store || typeof store.allEvents !== 'function') {
+      const err = new Error('账本已损坏，但重建需要事件库（store 不支持 allEvents）——拒绝静默重建为空账本')
       err.code = 'MEMORY_REBUILD_NO_STORE'
       throw err
     }
@@ -348,7 +366,7 @@ export function repair({ store = null, scan = true, sinceDays = 7, dry = false, 
   }
 
   if (!dry) report.pruned = prune({})
-  const todo = pendingEntries()
+  const todo = pendingEntries({ readOnly: dry })
   for (const entry of todo) {
     // 没有快照的条目不能凭空补写（手滑补一条空行比不补更糟）：明确报告，等人工或重建
     if (!entry.snapshot && !entry.text) {
@@ -372,7 +390,7 @@ export function repair({ store = null, scan = true, sinceDays = 7, dry = false, 
     const since = Date.now() - Math.max(1, Number(sinceDays) || 7) * 86400000
     let events = []
     try { events = store.search('', { limit: 2000, archives: true }) || [] } catch { events = [] }
-    const ledger = loadLedger()
+    const ledger = loadLedger({ readOnly: dry })
     for (const ev of events) {
       const kind = ev?.data?.memoryKind
       if (!kind || !ev.id || Number(ev.at) < since) continue

@@ -80,7 +80,7 @@ test('K 账本损坏：隔离坏文件、写操作明确失败、可显式重建
     () => api.repairMemories({ scan: false, rebuildLedger: true }),
     (e) => e.code === 'MEMORY_REBUILD_NO_STORE',
   )
-  const r = api.repairMemories({ scan: false, rebuildLedger: true, store: { search: () => [] } })
+  const r = api.repairMemories({ scan: false, rebuildLedger: true, store: { allEvents: () => [] } })
   assert.ok(r)
   assert.equal(fs.existsSync(path.join(MEM, 'mirror-state.json.rebuild-needed')), false, '重建后标记应清除')
   const b = mirror.beginMirror({ eventId: 'k2', kind: 'style', text: '重建后可写' })

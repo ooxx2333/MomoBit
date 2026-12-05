@@ -76,7 +76,7 @@ try {
     })
     if (flag('json')) console.log(JSON.stringify(r, null, 2))
     else {
-      if (r.corrupt) console.log(`⚠️ 账本损坏：${r.corrupt.error}；已隔离到 ${r.corrupt.quarantinedTo || '(未隔离)'}`)
+      if (r.corrupt) console.log(`⚠️ 账本损坏：${r.corrupt.error}；${flag('dry') ? 'dry-run 只报告，文件保持原样（未隔离）' : `已隔离到 ${r.corrupt.quarantinedTo || '(未隔离)'}`}`)
       if (r.rebuild) {
         const b = r.rebuild
         console.log(`账本重建（窗口 ${b.windowDays} 天，事件 ${b.events} 条）：可恢复 ${b.memory} 条 → 补写 ${b.completed.length} · 已存在镜像 ${b.alreadyMirrored.length} · 失败 ${b.failed.length}${b.dry ? '（dry-run，未写入）' : ''}`)

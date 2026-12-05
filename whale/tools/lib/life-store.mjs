@@ -371,6 +371,34 @@ export function createLifeStore({dshHome=DSH_HOME,account='',owner='',ownerName=
       }
       return result
     },
+    /**
+     * 重建账本专用：完整读取当前事件 + 全部归档事件（逐个校验归档 digest）。
+     * 普通 search() 的 100 条上限保持不变；这里不做任何截断，也没有分页参数。
+     * 归档损坏一律抛错（ARCHIVE_READ_FAILED / ARCHIVE_DIGEST_MISMATCH /
+     * ARCHIVE_PARSE_FAILED / ARCHIVE_SCHEMA_INVALID），绝不静默跳过。
+     */
+    allEvents({ archives = true } = {}) {
+      const s = read(), out = [...s.events]
+      if (archives) for (const a of s.archives) {
+        const file = path.join(dir, 'archive', path.basename(a.name))
+        let raw
+        try { raw = fs.readFileSync(file, 'utf8') } catch (e) {
+          throw Object.assign(Error('历史归档读取失败：' + a.name + '（' + e.message + '）'), { code: 'ARCHIVE_READ_FAILED', archive: a.name })
+        }
+        if (archiveDigest(raw) !== a.digest) {
+          throw Object.assign(Error('历史归档校验失败：' + a.name), { code: 'ARCHIVE_DIGEST_MISMATCH', archive: a.name })
+        }
+        let payload
+        try { payload = JSON.parse(raw) } catch (e) {
+          throw Object.assign(Error('历史归档解析失败：' + a.name), { code: 'ARCHIVE_PARSE_FAILED', archive: a.name })
+        }
+        if (!Array.isArray(payload?.events)) {
+          throw Object.assign(Error('历史归档结构无效：' + a.name), { code: 'ARCHIVE_SCHEMA_INVALID', archive: a.name })
+        }
+        out.push(...payload.events)
+      }
+      return out.sort((x, y) => (Number(x.at) || 0) - (Number(y.at) || 0))
+    },
     archive(){return tx(s=>{archive(s,true);return {archives:s.archives.length,events:s.events.length,pending:Object.keys(s.pending).length}})},
     pause(value){return tx(s=>{if(s.settings.paused!==!!value)changeRevision(s,{permission:true,policy:true});s.settings.paused=!!value;if(!value&&s.affect){s.affect.initiativeBlocked=false;s.affect.resumeAfter=now()+1800000;s.affect.policyVersion++}return {paused:!!value}})},
     agendaAdd(text){return tx(s=>{if(s.agenda.filter(a=>a.status==='open').length>=100)throw Error('议程已满');const item={id:id(),text:str(text,1000),at:now(),status:'open'};if(!item.text.trim())throw Error('议程为空');s.agenda.push(item);return item})},
