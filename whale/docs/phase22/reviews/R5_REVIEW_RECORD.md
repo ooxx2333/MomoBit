@@ -16,7 +16,7 @@
 | `09d6e8f` | R7：报告机理修正、已知风险记录、KI-2/KI-6/KI-9 断言补强 |
 | `b9851da` | R8：GC 时机与证据边界措辞修正（docs-only） |
 
-`sqlite-kernel.mjs` 在 `69a7a8f` 之后逐字节未变；R6–R8 只改测试与报告。`main` / `origin/main` 仍为 `d8ed781`，未 push、未合并。
+`sqlite-kernel.mjs` 在 `69a7a8f` 之后逐字节未变；R6–R8 只改测试与报告。`main` / `origin/main` 仍为 `d8ed781`；分支已 push 到 `origin/impl/archive-state-machine-a`，未合并。
 
 ## 2. 审查方式
 
@@ -88,4 +88,4 @@
 
 - R5/R6/R7/R8 代码与证据已固定到 `b9851da`。
 - 双审建议提交用户最终验收；本记录不代替最终裁决。
-- 未 push、未合并 `main`、未触碰生产目录 / `plugins-src` / 桃桃。
+- 分支已 push 到 `origin/impl/archive-state-machine-a`；未合并 `main`、未触碰生产目录 / `plugins-src` / 桃桃。
