@@ -6,5 +6,5 @@ if (mode === 'inc') {
   await k.tx(s => { s.count = (s.count || 0) + 1 })
   await k.close?.()
 } else if (mode === 'kill') {
-  await k.tx(async s => { s.count = 999 }, { afterMutate: async () => { process.kill(process.pid, 'SIGKILL') } })
+  await k.tx(s => { s.count = 999 }, { afterMutate: async () => { process.kill(process.pid, 'SIGKILL') } })
 }
