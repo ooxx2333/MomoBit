@@ -21,7 +21,7 @@ S2 交付 `createSqliteKernel()`，与 `createJsonKernel()` **同一套接口、
 
 | S1 原语 | JSON 实现 | SQLite 实现 | 说明 |
 |---|---|---|---|
-| `read()` | `readState()` 读 state.json | 同一事务内读 `runtime_state`+`meta` 拼装 | 需与 JSON 的字段集合完全一致 |
+| `read()` | `readState()` 读 state.json | gate 内读 `meta['kernel.checkpoint']` 并校验 digest，投影只读不修复 | 字段集合与 JSON 完全一致；见 §4.4 |
 | `tx(fn)` | 进程锁 + 读改写 + 原子写 | `BEGIN IMMEDIATE` … `COMMIT` / `ROLLBACK` | 见 §3 |
 | `now()` | `Date.now()` | 同 | 注入时钟，测试可固定 |
 | `id()` | `randomUUID()` | 同 | — |
@@ -29,7 +29,7 @@ S2 交付 `createSqliteKernel()`，与 `createJsonKernel()` **同一套接口、
 | `archiveWrite(name, payload)` | 写文件 + digest | 写 `archives`+`archive_items`+`archive_events` + 文件 | 文件仍是权威副本，DB 是索引 |
 | `archiveRead(name)` | 读文件 + 校验 | 读行 + 读文件 + 校验 digest | — |
 | `checkpoint(state)` | `atomicWriteJson(checkpoint.json)` | `meta('checkpoint')` 行 + `runtime_state` 快照 | digest 算法不变 |
-| `lock()` | 命名管道锁 | `BEGIN IMMEDIATE` 自带的库级写锁 | 见 §4 |
+| `lock()` | 命名管道租约 | gate 内 `BEGIN IMMEDIATE` 并返回同形状租约 `{ acquired, release }` | 与 JSON 同形状；见 §4.2 |
 | `project(state)` | 写 state.json | 写 `runtime_state` 各分区 | 仅投影，权威仍是 checkpoint |
 | `meta()` | 路径对象 | `{db, dir}` | 保持字段名兼容 |
 
