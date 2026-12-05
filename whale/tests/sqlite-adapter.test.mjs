@@ -480,9 +480,26 @@ test('AD store.fileDigest 与 hash.mjs 同算法（字节级，含非法 UTF-8�
   // Uint8Array 行为明确：按底层字节计算
   assert.equal(store.fileDigest(new Uint8Array(bad)), badExpected);
 });
+test('AE beginArchive 返回 committed=true，且 prepared 行确实已提交', () => {
+  const a = store.record('observed', { n: 42 }, { text: '事务提交探针' });
+  const arc = store.beginArchive({ ids: [a.id] });
+  assert.equal(arc.committed, true, 'beginArchive 必须在事务 COMMIT 之后才返回 committed=true');
+  assert.equal(arc.count, 1);
+  // 换一个连接（只读）读回来：能读到就说明不是「没提交的内存态」。
+  const ro = openStore({ file: dbFile, fp: FP, readOnly: true });
+  try {
+    const row = ro.db.prepare('SELECT status, expected_count FROM archives WHERE name = ?').get(arc.name);
+    assert.ok(row, '归档任务行必须已落库');
+    assert.equal(row.status, 'prepared');
+    assert.equal(Number(row.expected_count), 1);
+  } finally {
+    ro.close();
+  }
+  const items = store.manifest ? store.manifest(arc.name) : null;
+  if (items) assert.equal(items.length, 1);
+});
 store.close();
 const failed = results.filter((r) => !r.ok);
-console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 fs.rmSync(dir, { recursive: true, force: true });
 if (failed.length) {
   console.error('失败：' + failed.map((f) => f.name).join('、'));

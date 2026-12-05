@@ -493,7 +493,9 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
       ).run(name, fp, rows.length, Math.min(...rows.map((r) => r.at)), Math.max(...rows.map((r) => r.at)), digestIds, file, now, now);
       const ins = db.prepare('INSERT INTO archive_items (archive_name, fp, event_id, event_hash, active) VALUES (?, ?, ?, ?, 1)');
       for (const r of rows) ins.run(name, fp, r.id, r.hash);
-      return { name, path: file, count: rows.length, idsDigest: digestIds, items: rows.map((r) => ({ id: r.id, hash: r.hash, at: r.at })) };
+      // committed 只在事务真正 COMMIT 之后才可能是 true：tx() 返回即代表已提交，
+      // 因此调用方可以据此区分「拿到了 prepared 行」与「事务尚未提交」。
+      return { name, path: file, count: rows.length, idsDigest: digestIds, committed: true, items: rows.map((r) => ({ id: r.id, hash: r.hash, at: r.at })) };
     });
   }
 

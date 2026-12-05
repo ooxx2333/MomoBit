@@ -73,3 +73,18 @@ node tools/bili.mjs migrate verify --db <file.sqlite>
 
 - 不创建生产 `momo.sqlite`，不改生产 JSON，不接线运行时，不部署，不恢复桃桃，不改 `main`。
 - 限制：`interest-profile.json` 生产为空（0 主题）；`mirror-state.json` 未部署（0 条）；归档目录生产为空（0 个），归档路径由测试覆盖。
+
+---
+
+## v2 修订（第二轮源码审查，A/B/C 三项）
+
+1. **未提交事务（A）**：`store.beginArchive()` 的返回值新增 `committed: true`，只在 `tx()` 返回（即已 COMMIT）后出现；新增 AE 用例用第二个只读连接回读，证明不是内存态。
+2. **镜像记账不原子（B）**：迁移把「热区事件」与「镜像账本」放进**同一个事务**；mirrors 一律以 `status='pending'` 落库（不再抄源里的 completed），`data`/`snapshot`/`targets` 统一 `canonicalJson` —— 否则迁移后的 hash 与 Adapter 自己写入的不一致。新增 I 用例验证「全部 pending + hash 等于 Adapter 契约 + data 走 canonicalJson」。
+3. **verify 只查单向（C）**：新增
+   - `MIGRATION_INCOMPLETE`：缺失 `meta.migration.completed_at`（--resume 中途退出/手工中断）直接判失败；
+   - `ORPHAN_ROWS`：对 events/archive_events/archives/mirrors/memories/pool_items/ups/interest_topics/diary/task_logs 做**源→库 + 库→源**双向集合比对，库里多出来的行会被点名（table + count + sample）；
+   - `MIGRATION_VERSION` 升到 2，并写 `meta.schema_version`。
+4. 顺带修正：`normalizeLegacyEvent()` 不再把旧事件负载包成 `data.data`，`data` 原样作为负载、其余未知字段平铺且不覆盖已有键 —— 这是迁移后 hash 与 Adapter 不一致的根因。
+5. 测试：Adapter 43/43（含 AE），迁移 10/10（新增 I/J），连续三轮通过；`node --check` 三个文件全 0。
+
+边界不变：未部署、未建生产库、未改 main、桃桃仍暂停。

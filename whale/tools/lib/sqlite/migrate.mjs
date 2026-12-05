@@ -17,7 +17,7 @@ import { openStore, tx } from './store.mjs';
 import { canonicalJson, eventHash, fileDigest, idsDigest } from './hash.mjs';
 import { fingerprint } from '../life-store.mjs';
 
-export const MIGRATION_VERSION = 1;
+export const MIGRATION_VERSION = 2;
 
 export class MigrationError extends Error {
   constructor(code, message, detail = {}) {
@@ -264,8 +264,13 @@ function legacyEventsDigest(events) {
 }
 
 function normalizeLegacyEvent(ev, fp) {
-  const { id, at, kind, text, seq, dedupeKey, hash: legacyHash, ...rest } = ev;
-  const data = { ...rest };
+  const { id, at, kind, text, seq, dedupeKey, hash: legacyHash, data: legacyData, ...rest } = ev;
+  // 旧事件里的 data 是真正的负载（Adapter 的 contract 也是 data 原样）
+  let data = legacyData && typeof legacyData === 'object' && !Array.isArray(legacyData)
+    ? { ...legacyData }
+    : (legacyData === undefined || legacyData === null ? {} : { value: legacyData });
+  // 其余未识别字段平铺进 data，但不覆盖 data 里已有的键（避免旧负载被覆盖）。
+  for (const [k, v] of Object.entries(rest)) if (!(k in data)) data[k] = v;
   if (legacyHash) data.legacyHash = legacyHash;
   return {
     id: String(id),
@@ -352,17 +357,27 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
     tx(db, () => {
       insertMeta(db, src.fp, 'fp', src.fp);
       insertMeta(db, src.fp, 'migration.version', String(MIGRATION_VERSION));
+      insertMeta(db, src.fp, 'schema_version', String(MIGRATION_VERSION));
       insertMeta(db, src.fp, 'migration.source', src.sourceLabel || '');
       insertMeta(db, src.fp, 'migration.legacy_events_digest', legacyEventsDigest(src.state.events));
     });
 
-    // ---- 热区事件 ----
+    // ---- 热区事件 + 镜像账本（同一事务：要么事件与 mirror 记账都落库，要么整体回滚） ----
+    // 迁移是「一次性快照搬运」：所有 mirror 一律以 pending 落库，committed 由后续对账推进；
+    // 不把源里的 completed 直接抄进来，否则对账会把「迁移前就标完成」误当成「迁移后已完成」。
     const evStmt = db.prepare(`INSERT OR IGNORE INTO events (id, fp, seq, at, kind, text, title, dedupe_key, data, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const mirrorStmt = db.prepare(`INSERT OR IGNORE INTO mirrors (event_id, fp, status, attempts, snapshot, targets, created_at, updated_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)`);
     tx(db, () => {
       for (const ev of src.state.events) {
         const norm = normalizeLegacyEvent(ev, src.fp);
-        evStmt.run(norm.id, src.fp, norm.seq, norm.at, norm.kind, norm.text, norm.title, norm.dedupeKey, norm.data == null ? null : JSON.stringify(norm.data), eventHash(norm));
+        // data 统一走 canonicalJson：与 Adapter 的 insertEvent() 保持同一序列化，迁移后的 hash 才能一致。
+        evStmt.run(norm.id, src.fp, norm.seq, norm.at, norm.kind, norm.text, norm.title, norm.dedupeKey, norm.data == null ? null : canonicalJson(norm.data), eventHash(norm));
         stats.events += 1;
+      }
+      const entries = src.mirror?.entries || {};
+      for (const [eventId, e] of Object.entries(entries)) {
+        mirrorStmt.run(eventId, src.fp, Number(e.attempts || 0), e.snapshot == null ? null : canonicalJson(e.snapshot), e.mirrors == null ? null : canonicalJson(e.mirrors), Number(e.createdAt) || Date.now(), Number(e.updatedAt) || Date.now());
+        stats.mirrors += 1;
       }
     });
 
@@ -420,17 +435,7 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
       for (const d of src.docs.lifeDiaries || []) putState('life-diary:' + d.name, { body: d.body });
     });
 
-    // ---- 镜像账本 ----
-    tx(db, () => {
-      const entries = src.mirror?.entries || {};
-      for (const [eventId, e] of Object.entries(entries)) {
-        const status = ['pending', 'completed', 'failed'].includes(e.status) ? e.status : 'completed';
-        db.prepare(`INSERT OR IGNORE INTO mirrors (event_id, fp, status, attempts, snapshot, targets, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-          eventId, src.fp, status, Number(e.attempts || 0), e.snapshot == null ? null : JSON.stringify(e.snapshot), e.mirrors == null ? null : JSON.stringify(e.mirrors), e.error ?? null, Number(e.createdAt) || Date.now(), Number(e.updatedAt) || Date.now(),
-        );
-        stats.mirrors += 1;
-      }
-    });
+    // 镜像账本已在上面与事件同一事务写入（见「热区事件 + 镜像账本」）。
 
     // ---- 三池子 / UP / 兴趣 ----
     tx(db, () => {
@@ -544,7 +549,34 @@ export function verify({ home, dshHome, dbPath, archivesDir }) {
     const fts = db.prepare('SELECT COUNT(*) c FROM events_fts').get().c;
     if (fts !== actual.events) problems.push({ code: 'FTS_MISMATCH', expect: actual.events, actual: fts });
 
-    return { ok: problems.length === 0, problems, expect, actual, eventDigest: dbEventDigest };
+    // 迁移完整性：migrate() 成功时写 migration.completed_at；缺失说明库是中途产物，
+    // 不能把「只迁了一半、数量刚好相等」当成验收通过。
+    const completedAt = db.prepare("SELECT value FROM meta WHERE fp = ? AND key = 'migration.completed_at'").get(src.fp);
+    if (!completedAt) {
+      problems.push({ code: 'MIGRATION_INCOMPLETE', message: '库缺少 migration.completed_at：迁移未完成（--resume 中途退出或手工中断），不能据此验收' });
+    }
+
+    // 反向对照：只查「源→库」发现不了库里多出来的行，必须逐表比对集合。
+    const extraRows = [];
+    const cmpSet = (table, dbIds, srcIds) => {
+      const norm = (v) => String(v ?? '').toLowerCase();
+      const known = new Set(srcIds.map(norm));
+      const extra = dbIds.map(norm).filter((id) => !known.has(id));
+      if (extra.length) extraRows.push({ table, count: extra.length, sample: extra.slice(0, 5) });
+    };
+    cmpSet('events', db.prepare('SELECT id FROM events').all().map((r) => r.id), src.state.events.map((e) => e.id));
+    cmpSet('archive_events', db.prepare('SELECT id FROM archive_events').all().map((r) => r.id), src.archives.flatMap((a) => a.events.map((e) => e.id)));
+    cmpSet('archives', db.prepare('SELECT name FROM archives').all().map((r) => r.name), src.archives.map((a) => a.name));
+    cmpSet('mirrors', db.prepare('SELECT event_id FROM mirrors').all().map((r) => r.event_id), Object.keys(src.mirror?.entries || {}));
+    cmpSet('memories', db.prepare('SELECT id FROM memories').all().map((r) => r.id), (src.state.memories || []).map((m) => m.id || sha256(JSON.stringify(m)).slice(0, 24)));
+    cmpSet('pool_items', db.prepare('SELECT bvid FROM pool_items').all().map((r) => r.bvid), Object.keys(src.pool?.items || {}));
+    cmpSet('ups', db.prepare('SELECT mid FROM ups').all().map((r) => r.mid), Object.keys(src.ups?.ups || {}));
+    cmpSet('interest_topics', db.prepare('SELECT topic FROM interest_topics').all().map((r) => r.topic), Object.keys(src.interest?.topics || {}));
+    cmpSet('diary', db.prepare('SELECT date FROM diary').all().map((r) => r.date), src.docs.diary.filter((d) => d.date).map((d) => d.date));
+    cmpSet('task_logs', db.prepare('SELECT id FROM task_logs').all().map((r) => r.id), src.docs.tasks.map((t) => t.id));
+    if (extraRows.length) problems.push({ code: 'ORPHAN_ROWS', message: '库里有源中不存在的行', tables: extraRows });
+
+    return { ok: problems.length === 0, problems, expect, actual, extraRows, eventDigest: dbEventDigest };
   } finally {
     store.close();
   }

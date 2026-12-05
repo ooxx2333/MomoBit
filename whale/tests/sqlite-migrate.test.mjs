@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadSources, preflight, backup, migrate, verify, runMigration } from '../tools/lib/sqlite/migrate.mjs';
+import { canonicalJson, eventHash } from '../tools/lib/sqlite/hash.mjs';
 import { fingerprint } from '../tools/lib/life-store.mjs';
 
 const results = [];
@@ -218,6 +219,52 @@ test('H 端到端：runMigration 生成 JSON + Markdown 报告', () => {
   const parsed = JSON.parse(fs.readFileSync(out.jsonFile, 'utf8'));
   assert.equal(parsed.steps.length, 3);
   assert.equal(parsed.steps[0].step, 'backup');
+});
+
+test('I 镜像账本：迁移后全部 pending，事件 hash 等于 Adapter 契约', () => {
+  const h = makeHome({ eventCount: 6, archiveCount: 0 });
+  const tdb = path.join(h.root, 'i.sqlite');
+  const adir = path.join(h.root, 'ia');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  const rows = s.prepare('SELECT event_id, status FROM mirrors').all();
+  assert.equal(rows.length, 2, '合成源里有 2 条镜像账本');
+  for (const r of rows) assert.equal(r.status, 'pending', '迁移后镜像必须是 pending，不能抄源里的 completed：' + r.event_id);
+
+  const row = s.prepare('SELECT * FROM events WHERE id = ?').get('e0');
+  assert.ok(row, '事件 e0 必须存在');
+  const expect = eventHash({ id: 'e0', fp: h.fp, seq: 0, at: 1_790_000_000_000, kind: 'observed', text: '事件 0', title: null, dedupeKey: null, data: { n: 0 } });
+  assert.equal(row.hash, expect, '迁移写入的 hash 必须与 Adapter 的 eventHash 契约一致');
+  assert.equal(row.data, canonicalJson({ n: 0 }), 'data 必须走 canonicalJson，否则 hash 与 Adapter 不一致');
+  s.close();
+});
+
+test('J verify 拒绝不完整库，并能发现库里多出来的孤儿行', () => {
+  // ① 缺 migration.completed_at（模拟 --resume 中途退出）
+  const incomplete = makeHome({ eventCount: 4, archiveCount: 0 });
+  const idb = path.join(incomplete.root, 'inc.sqlite');
+  const iadir = path.join(incomplete.root, 'inca');
+  migrate({ home: incomplete.home, dshHome: incomplete.dshHome, dbPath: idb, archivesDir: iadir });
+  const s1 = awaitDb(idb);
+  s1.prepare("DELETE FROM meta WHERE key = 'migration.completed_at'").run();
+  s1.close();
+  const v1 = verify({ home: incomplete.home, dshHome: incomplete.dshHome, dbPath: idb, archivesDir: iadir });
+  assert.equal(v1.ok, false);
+  assert.ok(v1.problems.some((p) => p.code === 'MIGRATION_INCOMPLETE'), JSON.stringify(v1.problems));
+
+  // ② 库里多出源中不存在的行
+  const orphan = makeHome({ eventCount: 3, archiveCount: 0 });
+  const odb = path.join(orphan.root, 'orphan.sqlite');
+  const oadir = path.join(orphan.root, 'orpha');
+  migrate({ home: orphan.home, dshHome: orphan.dshHome, dbPath: odb, archivesDir: oadir });
+  const s2 = awaitDb(odb);
+  s2.prepare('INSERT INTO events (id, fp, seq, at, kind, text, title, dedupe_key, data, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('ghost', orphan.fp, 99, 1_790_000_000_999, 'observed', '幽灵事件', null, null, null, 'x');
+  s2.close();
+  const v2 = verify({ home: orphan.home, dshHome: orphan.dshHome, dbPath: odb, archivesDir: oadir });
+  assert.equal(v2.ok, false);
+  const orphanProblem = v2.problems.find((p) => p.code === 'ORPHAN_ROWS');
+  assert.ok(orphanProblem, JSON.stringify(v2.problems));
+  assert.ok(orphanProblem.tables.some((t) => t.table === 'events' && t.sample.includes('ghost')));
 });
 
 const failed = results.filter((r) => !r.ok);
