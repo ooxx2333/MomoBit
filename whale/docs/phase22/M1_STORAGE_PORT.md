@@ -136,7 +136,7 @@ M2：`SqliteStorage` + 契约测试（同一组 A–F 用在 SQLite 实现上）
 
 ### 10.3 G 接口覆盖测试
 
-新增 G 用例：遍历 `PORT_METHODS` 断言 9 个命名空间、40 个方法全部存在且 `constructor.name === 'AsyncFunction'`；再真调用 `ops.status()` 断言返回 Promise 且能 resolve；`memory.repair` / `ops.repair` 用 D 用例断言 rejection 码。A–F 回归全部保留，7/7 通过。
+新增 G 用例：遍历 `PORT_METHODS` 断言 9 个命名空间、48 个方法全部存在且 `constructor.name === 'AsyncFunction'`；再真调用 `ops.status()` 断言返回 Promise 且能 resolve；`memory.repair` / `ops.repair` 用 D 用例断言 rejection 码。A–F 回归全部保留，7/7 通过。
 
 ### 10.4 旁路审计复核
 
