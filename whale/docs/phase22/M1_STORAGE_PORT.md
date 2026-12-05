@@ -20,16 +20,19 @@
 
 | 命名空间 | 方法 |
 |---|---|
-| `events` | `record(kind, data, dedupKey)` · `archive()` · `allEvents({archives})` · `search(q, {limit, archives, scene})` · `rebuildIndex()` |
+| `events` | `record(kind, data, dedupKey)` · `search(q, opts)` · `allEvents(opts)` · `sources(ids)` · `archive()` · `rebuildIndex()` |
+| `context` | `captureContext(taskId, query, scene, sessionId, opts)` · `compileSnapshot(state, query, scene, options)` · `contextSnapshot(query, scene, options)` · `context(query, scene)` · `reader(scene)` |
 | `memory` | `remember(entry)` · `runtimeContext(opts)` · `context(opts)` · `propose(input)` · `review(id, action, opts)` · `revoke(id)` · `suppress(id, value)` · `consolidate(input)` · `preferences(candidate, scene, snapshot)` · `status()` · `repair()`（显式未实现） |
-| `delivery` | `reserve(request)` · `settle(token, opts)` · `recordDelivery(record)` · `recordScheduler(kind, data)` · `recordVisibility(receipt, result)` |
+| `delivery` | `recordDelivery(record)` · `recordScheduler(kind, data)` · `recordVisibility(receipt, result)` · `check(request)` · `reserve(request)` · `settle(token, opts)` |
 | `threads` | `closeThread(key, reason)` · `reviewWake(key)` · `reopenThread(key, eventId, opts)` |
-| `activity` | `beginActivity()` · `scheduleActivity(trigger, dueAt)` · `consumeActivity(leaseId)` · `endActivity(leaseId)` |
+| `activity` | `beginActivity()` · `consumeActivity(leaseId)` · `endActivity(leaseId)` · `scheduleActivity(trigger, dueAt)` · `beginScheduledActivity()` · `finishScheduledActivity(activityId, delivered)` |
 | `agenda` | `add(text)` · `done(id, result)` |
-| `legacy` | `bind(name, visibility)` |
-| `ops` | `pause(value)` · `status()` · `export()` · `checkpointStatus()` · `replayCheck()` · `repair()`（显式未实现） |
+| `legacy` | `bind(name, visibility)` · `legacyRecall(scene, query)` · `legacySource(scene, ref)` |
+| `ops` | `checkpointStatus()` · `replayCheck()` · `export()` · `status()` · `pause(value)` · `repair()`（显式未实现） |
 
-同步/异步：除 `memory.remember` / `memory.runtimeContext` 保持 Promise（与 `memory-api` 一致），其余全部同步。
+设计 §4.5 明确「不进 Port」的装配方法：`attachAffect` / `attachDiary` / `attachDynamicMemory` / `attachCognition`（由 `openStorage()` 内部完成，不是持久化原语），在 `port.mjs` 里以 `NOT_IN_PORT` 常量列出。
+
+**统一 Promise 契约（M1 修订 2）**：所有公开方法都返回 Promise。原本同步的 life-store 方法由 `JsonStorage` 用 `async` 包装；原本异步的（`memory.remember` / `memory.runtimeContext` / `context.captureContext`）保持异步。返回值内容不变，底层错误原样透传（不吞错）。未实现方法以 **Promise rejection** 形式抛 `STORAGE_NOT_IMPLEMENTED`。
 
 ## 3. 错误契约
 
@@ -58,6 +61,7 @@
 | D 未实现 | `memory.repair` / `ops.repair` 显式抛错，不静默 | ✅ |
 | E 零语义变化 | 同一脚本、**各自独立 HOME 的子进程**，`port` 与 `legacy` 输出逐字节相同（事件、记忆、context、status 计数、归档） | ✅ |
 | F 记忆一致性 | `port.memory.context` 的 `text` 与 `sections` 与 `memory-api.context` 完全一致 | ✅ |
+| G 接口覆盖 | 遍历 `PORT_METHODS`：命名空间/方法齐全、每个方法 `constructor.name === 'AsyncFunction'`、`ops.status()` 真调用返回 Promise；未实现的 `memory.repair` / `ops.repair` 以 rejection 带 `STORAGE_NOT_IMPLEMENTED` | ✅ |
 
 运行：
 
@@ -101,3 +105,39 @@ E 必须用子进程的原因：`memory` / `life` 模块在 import 时就把 HOM
 ## 9. 下一步（需单独批准）
 
 M2：`SqliteStorage` + 契约测试（同一组 A–F 用在 SQLite 实现上），仍不接线业务、不建生产库。
+
+
+## 10. 修订 2（评审 m05743 后）：接口对齐 + 统一 Promise 契约
+
+评审指出三处偏离批准的契约，已在同一个 M1 补丁内修掉，**没有迁移任何业务调用点，也没有接入 SQLite**。
+
+### 10.1 接口对齐设计 §4.5（P1）
+
+以 `design/sqlite-runtime @ c14b330` 的 §4.5 为准，补齐并恢复独立命名空间：
+
+| 变化 | 说明 |
+|---|---|
+| 新增 `context` 命名空间 | `captureContext` / `compileSnapshot` / `contextSnapshot` / `context` / `reader`。原先 `context` 只有一个方法且挂在 `memory` 下，与设计不符。 |
+| `events.sources` | 补上（`store.sources(ids)`）。 |
+| `delivery.check` | 补上（`store.check(request)`）。 |
+| `activity.beginScheduledActivity` / `finishScheduledActivity` | 补上（定时活动租约，参数 `(activityId, delivered)`）。 |
+| `legacy.legacyRecall` / `legacy.legacySource` | 补上（`(scene, query)` / `(scene, ref)`）。 |
+
+参数与返回值逐一按 `life-store.mjs` 的真实签名对齐，不是空函数；`captureContext` 的实际定义在 `lib/cognition.mjs:351`
+（`async captureContext(taskId, query, scene, sessionId, {excludeEventIds, sessionRole, migrateFailedLegacy})`），`memory-context` 的读取链路保持原样。
+
+### 10.2 统一 Promise 契约（P1）
+
+- **所有公开方法都返回 Promise**：原本同步的 life-store 方法由 `JsonStorage` 用 `async` 包装；原本异步的（`memory.remember` / `memory.runtimeContext` / `context.captureContext`）保持异步。
+- 返回值内容不变（同步方法的 `undefined` 仍是 `undefined`，对象仍是同一个对象引用），底层异常原样透传，不做包装或吞错。
+- 未实现方法（`memory.repair` / `ops.repair`）改为 **async 函数内 throw**，因此以 Promise rejection 形式出现，错误码仍是 `STORAGE_NOT_IMPLEMENTED`（`detail.method` 标出方法名）。
+
+代价与补偿：`compileSnapshot` / `context` 这类原本同步的读方法在 Port 层多一次微任务；M1 不迁移业务调用点，所以尚无调用方受影响。M3 接线时会评估这些读路径（每轮 context 编译）的开销，必要时在 Port 内部保留同步的 `*Sync` 供内部使用（不进公开契约）。
+
+### 10.3 G 接口覆盖测试
+
+新增 G 用例：遍历 `PORT_METHODS` 断言 9 个命名空间、40 个方法全部存在且 `constructor.name === 'AsyncFunction'`；再真调用 `ops.status()` 断言返回 Promise 且能 resolve；`memory.repair` / `ops.repair` 用 D 用例断言 rejection 码。A–F 回归全部保留，7/7 通过。
+
+### 10.4 旁路审计复核
+
+新增的 `sources` / `check` / `beginScheduledActivity` / `finishScheduledActivity` / `legacyRecall` / `legacySource` 都只是转发 life-store 已有的公开方法，**没有新增任何直接文件访问**；`json.mjs` 仍然只 `import` `../life-store.mjs` 与 `../memory-api.mjs`。业务代码仍不在本补丁内，因此「业务侧 34 处 `lifeStore()` 调用点」清单不变。

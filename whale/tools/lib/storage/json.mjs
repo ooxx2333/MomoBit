@@ -1,8 +1,10 @@
-// 阶段 2.2 / M1：JsonStorage —— 把现有 life-store 与 memory-api 包成 StoragePort。
+// 阶段 2.2 / M1（修订 2）：JsonStorage —— 把现有 life-store 与 memory-api 包成 StoragePort。
 //
-// 语义承诺（M1 的验收核心）：**零语义变化**。
-// 每个方法都只是转发到现有实现，返回值/异常/副作用与直接调用完全一致；
-// 不做参数归一化、不做默认值填充、不做错误转换（除了未实现方法必须显式抛错）。
+// 语义承诺：
+//   1. **零语义变化**：返回值/异常/副作用与直接调用一致；不做参数归一化与默认值填充。
+//   2. **统一 Promise 契约**：所有公开方法都是 async，同步的 life-store 方法在 Port 层包成 Promise。
+//   3. 未实现方法以 Promise rejection 形式抛 STORAGE_NOT_IMPLEMENTED。
+//   4. `_life` 仅供 Port 内部与审计（跨进程锁、目录指纹），业务代码读取即判旁路。
 
 import { createLifeStore } from '../life-store.mjs'
 import { StorageError } from './errors.mjs'
@@ -11,11 +13,10 @@ import {
   context as contextApi,
   runtimeContext as runtimeContextApi,
   memoryStatus as memoryStatusApi,
-  repairMemories as repairMemoriesApi,
 } from '../memory-api.mjs'
 
-const notImplemented = (name, note) => () => {
-  throw new StorageError('STORAGE_NOT_IMPLEMENTED', `M1 未实现：${name}（${note}）`, { method: name })
+const notImplemented = name => async () => {
+  throw new StorageError('STORAGE_NOT_IMPLEMENTED', `M1 未实现：${name}`, { method: name })
 }
 
 /**
@@ -35,69 +36,83 @@ export function createJsonStorage(opts = {}) {
 
   return {
     engine: 'json',
-    // 仅供审计与 Port 内部使用（例如跨进程锁、目录指纹）；业务代码不得读取。
+    // 仅供审计与 Port 内部使用；业务代码不得读取（审计规则见 docs/phase22/M1_STORAGE_PORT.md）。
     _life: store,
 
     events: {
-      record: (kind, data, dedupKey) => store.record(kind, data, dedupKey),
-      archive: () => store.archive(),
-      allEvents: o => store.allEvents(o),
-      search: (q, o) => store.search(q, o),
-      rebuildIndex: () => store.rebuildIndex(),
+      record: async (kind, data, dedupKey) => store.record(kind, data, dedupKey),
+      search: async (q, o) => store.search(q, o),
+      allEvents: async o => store.allEvents(o),
+      sources: async ids => store.sources(ids),
+      archive: async () => store.archive(),
+      rebuildIndex: async () => store.rebuildIndex(),
+    },
+
+    // 运行时记忆读取的唯一入口（设计 §4.5 独立命名空间）。
+    context: {
+      captureContext: async (taskId, query, scene, sessionId, o) => store.captureContext(taskId, query, scene, sessionId, o),
+      compileSnapshot: async (s, query, scene, options) => store.compileSnapshot(s, query, scene, options),
+      contextSnapshot: async (query, scene, options) => store.contextSnapshot(query, scene, options),
+      context: async (query, scene) => store.context(query, scene),
+      reader: async scene => store.reader(scene),
     },
 
     memory: {
-      remember: entry => rememberApi(entry, bound),
-      runtimeContext: o => runtimeContextApi({ ...(o ?? {}), store }),
-      context: o => contextApi({ ...(o ?? {}), store }),
-      propose: input => store.propose(input),
-      review: (id, action, o) => store.review(id, action, o),
-      revoke: id => store.revoke(id),
-      suppress: (id, value) => store.suppress(id, value),
-      consolidate: input => store.consolidate(input),
-      preferences: (candidate, scene, snapshot) => store.preferences(candidate, scene, snapshot),
-      status: () => memoryStatusApi(store),
-      // M1 显式未实现：修复动作属于运维通道，见设计 §7.5（非持久化），M4 再接。
-      repair: notImplemented('memory.repair', '运维通道，M4 与 outbox 修复一起接'),
+      remember: async entry => rememberApi(entry, bound),
+      runtimeContext: async o => runtimeContextApi({ ...(o ?? {}), store }),
+      context: async o => contextApi({ ...(o ?? {}), store }),
+      propose: async input => store.propose(input),
+      review: async (id, action, o) => store.review(id, action, o),
+      revoke: async id => store.revoke(id),
+      suppress: async (id, value) => store.suppress(id, value),
+      consolidate: async input => store.consolidate(input),
+      preferences: async (candidate, scene, snapshot) => store.preferences(candidate, scene, snapshot),
+      status: async () => memoryStatusApi(store),
+      repair: notImplemented('memory.repair'),
     },
 
     delivery: {
-      reserve: request => store.reserve(request),
-      settle: (token, o) => store.settle(token, o),
-      recordDelivery: record => store.recordDelivery(record),
-      recordScheduler: (kind, data) => store.recordScheduler(kind, data),
-      recordVisibility: (receipt, result) => store.recordVisibility(receipt, result),
+      recordDelivery: async record => store.recordDelivery(record),
+      recordScheduler: async (kind, data) => store.recordScheduler(kind, data),
+      recordVisibility: async (receipt, result) => store.recordVisibility(receipt, result),
+      check: async request => store.check(request),
+      reserve: async request => store.reserve(request),
+      settle: async (token, o) => store.settle(token, o),
     },
 
     threads: {
-      closeThread: (key, reason) => store.closeThread(key, reason),
-      reviewWake: key => store.reviewWake(key),
-      reopenThread: (key, eventId, o) => store.reopenThread(key, eventId, o),
+      closeThread: async (key, reason) => store.closeThread(key, reason),
+      reviewWake: async key => store.reviewWake(key),
+      reopenThread: async (key, eventId, o) => store.reopenThread(key, eventId, o),
     },
 
     activity: {
-      beginActivity: () => store.beginActivity(),
-      scheduleActivity: (trigger, dueAt) => store.scheduleActivity(trigger, dueAt),
-      consumeActivity: leaseId => store.consumeActivity(leaseId),
-      endActivity: leaseId => store.endActivity(leaseId),
+      beginActivity: async () => store.beginActivity(),
+      consumeActivity: async leaseId => store.consumeActivity(leaseId),
+      endActivity: async leaseId => store.endActivity(leaseId),
+      scheduleActivity: async (trigger, dueAt) => store.scheduleActivity(trigger, dueAt),
+      beginScheduledActivity: async () => store.beginScheduledActivity(),
+      finishScheduledActivity: async (activityId, delivered) => store.finishScheduledActivity(activityId, delivered),
     },
 
     agenda: {
-      add: text => store.agendaAdd(text),
-      done: (id, result) => store.agendaDone(id, result),
+      add: async text => store.agendaAdd(text),
+      done: async (id, result) => store.agendaDone(id, result),
     },
 
     legacy: {
-      bind: (name, visibility) => store.bindLegacy(name, visibility),
+      bind: async (name, visibility) => store.bindLegacy(name, visibility),
+      legacyRecall: async (scene, query) => store.legacyRecall(scene, query),
+      legacySource: async (scene, ref) => store.legacySource(scene, ref),
     },
 
     ops: {
-      pause: value => store.pause(value),
-      status: () => store.status(),
-      export: () => store.export(),
-      checkpointStatus: () => store.checkpointStatus(),
-      replayCheck: () => store.replayCheck(),
-      repair: notImplemented('ops.repair', '存储修复通道，M4 随 outbox/镜像修复一起接'),
+      pause: async value => store.pause(value),
+      status: async () => store.status(),
+      export: async () => store.export(),
+      checkpointStatus: async () => store.checkpointStatus(),
+      replayCheck: async () => store.replayCheck(),
+      repair: notImplemented('ops.repair'),
     },
   }
 }

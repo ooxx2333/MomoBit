@@ -25,12 +25,12 @@ const out = {}
 out.ev1 = await api.record('observed', { text: '契约：第一次观察', source: 'test' }, 'contract-1')
 out.ev2 = await api.record('observed', { text: '契约：第二次观察', source: 'test' }, 'contract-1') // 同 dedupKey → 命中原事件
 out.remember = await api.remember({ kind: 'fact', text: '主人喜欢猫', source: 'test', confidence: 'high' })
-out.ctx = api.context({ scene: 'wake', query: '猫' })
-const st = api.status()
+out.ctx = await api.context({ scene: 'wake', query: '猫' })
+const st = await api.status()
 out.counts = { events: st.events, archives: st.archives, memories: (st.memories || []).length }
-out.allEvents = api.allEvents({ archives: true }).length
-out.search = api.search('契约', { limit: 5 }).length
-out.archived = api.archive()
+out.allEvents = (await api.allEvents({ archives: true })).length
+out.search = (await api.search('契约', { limit: 5 })).length
+out.archived = await api.archive()
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const text = JSON.stringify(out)
