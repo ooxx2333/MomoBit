@@ -2,7 +2,7 @@
 
 > 状态：设计稿 v2（按审查意见修订）。基线 `1fa5428`（S1 关闭）。本文件只描述方案，不含实现代码。
 >
-> 修订记录：v1 `abf09bf` → v2 连接级调度/租约/预算/边界 → v3 外部租约持有 gate 到 release、重入规则、绝对 deadline 预算、明确两引擎等待策略差异、投影失败允许提交、新增 S2-12/S2-13。
+> 修订记录：v1 `abf09bf` → v2 gate/租约/预算 → v3 外部租约持有 gate、重入、deadline、投影失败提交 → v4 deadline 覆盖 gate 排队与排队取消、AsyncLocalStorage 重入隔离、单调时钟（并新增 S2-14）。
 > 授权边界：只在本分支开发；不改 StoragePort 契约、不改 main、不碰生产/`plugins-src`、不建生产库、不恢复桃桃。
 
 ## 1. 目标与不变量
@@ -89,30 +89,36 @@ B: 恢复执行，读到已提交状态
 1. 租约对象持有 gate 的释放权；`release()` 幂等，第二次调用直接返回。
 2. 获取失败（`BEGIN IMMEDIATE` 超出预算）：先释放 gate 再抛 `MEMORY_DB_BUSY`，不得把 gate 泄漏给调用方。
 3. 调用方崩溃：gate 随进程消失，未提交事务由 SQLite 在 WAL 下自动回滚，无需手工清理。
-4. **重入**：`tx()` 内调用 `lock()` 时，若检测到「已持有 gate 且处于事务上下文」，直接返回「事务已持有」的租约，`release` 为幂等 no-op，**不再 `gate.acquire()`**（否则自锁死）。用 AsyncLocalStorage 或 Kernel 内部 `currentTx` 判定。
-5. 外部租约与 `tx()` 互斥：外部租约未释放时 `tx()` 在预算内等待，超时 `MEMORY_DB_BUSY`。
+4. **重入必须用 AsyncLocalStorage**：事务开始时 `als.run({ txId, fp }, ...)` 贯穿 mutator / afterMutate / checkpoint / 投影的整个异步调用链；`lock()` 只在 `als.getStore()?.txId` 命中**当前**事务时返回 no-op 租约。**禁止用全局布尔 `currentTx`** —— A 在 `afterMutate` 里 `await` 期间，另一条独立调用链的 B 调 `lock()`，全局标志会让 B 误判重入、跳过应有的加锁。
+5. 外部租约未释放时，`tx()` 的等待计入同一个操作 deadline（见 §4.3），超时抛 `MEMORY_DB_BUSY`；不得绕过 gate 直接尝试 `BEGIN IMMEDIATE`。
 
-### 4.3 绝对 deadline 等待预算（修正 v2 的算错）
+### 4.3 绝对 deadline 覆盖「排队 + 加锁」全过程
 
-v2 的「40×100ms + 39×50ms ≈ 5.95s」不是 4 秒。改为绝对截止时间：
+v2/v3 只约束了 `BEGIN IMMEDIATE` 的 busy 重试，没算 gate 排队时间；`tx()` 在 gate 上排队时还没开始加锁，仍可能无限等。v4 把**整个操作**纳入同一个 deadline。
+
+时钟：用**单调时钟** `performance.now()`（不受系统校时影响），测试可注入 `clock`。
 
 ```text
-deadline = now() + 4096
-attempts = 0
-loop:
-  remaining = deadline - now()
-  if remaining <= 0: throw MEMORY_DB_BUSY({ attempts, elapsedMs })
-  busy_timeout = min(100, remaining)      // 单次阻塞上限
+start = clock()
+deadline = start + 4096
+
+gate.acquire(deadline):
+  若排队超过 deadline → 抛 MEMORY_DB_BUSY({ stage:'gate', attempts:0, elapsedMs })
+  超时任务必须从等待队列移除（取消），不得在租约释放后“补执行”
+
+BEGIN IMMEDIATE 循环（同一 deadline）：
+  remaining = deadline - clock()
+  if remaining <= 0 → MEMORY_DB_BUSY({ stage:'begin', attempts, elapsedMs })
+  busy_timeout = min(100, remaining)
   try BEGIN IMMEDIATE → break
-  catch SQLITE_BUSY:
-     attempts++
-     await sleep(50)                      // 异步退避，不阻塞事件循环
+  catch SQLITE_BUSY → attempts++; await sleep(min(50, remaining))
 ```
 
-- 总预算是**硬上限 4096ms**（含退避），与尝试次数无关；`attempts`、`elapsedMs` 写入错误详情。
-- `read()` 不重试，直接 `MEMORY_DB_BUSY`；`COMMIT` 失败 → `TXN_UNKNOWN`，不重放。
-- 与 JSON 的差异显式记录：JSON = 80 次固定 50ms（S1 已验收，保持不动）；SQLite = deadline 硬上限。契约测试允许次数不同，只断言 `MEMORY_DB_BUSY` 语义与 `attempts>0`。
-
+规则：
+1. `MEMORY_DB_BUSY` 详情报 `stage`（`gate` | `begin` | `commit`）、`attempts`、`elapsedMs`。
+2. gate 等待超时的任务被取消后，**不得**在锁释放后执行（避免“超时的写操作晚到”）。
+3. `read()` 仍不重试；`COMMIT` 失败仍 `TXN_UNKNOWN`，不重放。
+4. 与 JSON 的差异保持显式：JSON = 80×50ms（S1 已验收，不改）；SQLite = deadline 硬上限；契约测试按引擎分别断言，只共享语义。
 ### 4.4 checkpoint 成功、投影失败时允许提交
 
 | 步骤 | 失败处理 |
@@ -153,6 +159,9 @@ loop:
 - S2-11 租约形状：两个 Kernel 的 `lock()` 都返回 `{ acquired: true, release() }`，且 `release()` 幂等。
 - S2-12 外部租约隔离：A `lock()` 后 300ms 不释放，B 并发 `read()` 必须等到 A `release()` 后才返回，且读到已提交状态。
 - S2-13 重入不死锁：`tx()` 内调用 `lock()` 立即返回 no-op 租约，事务正常提交（2s 超时判失败，防挂死）。
+- S2-14 重入误判防护：A 在 `tx()` 的异步 `afterMutate` 中阻塞 300ms；B 在**另一条独立异步调用链**调 `lock()` → B 必须等待（不能拿 no-op 租约）；A 提交后 B 才获得租约。
+- S2-15 gate 排队超时：A 持外部租约 5s，B 的 `tx()` 在 4096ms 内以 `MEMORY_DB_BUSY{stage:'gate'}` 失败；A 释放后 B 的超时任务不得“补执行”（断言 B 的 mutator 从未被调用）。
+
 
 ## 6. 故障恢复矩阵
 
