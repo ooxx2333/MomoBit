@@ -122,7 +122,7 @@ loop:
 | 之后 | 下一次 `tx()` 或显式 repair 重建投影；`read()` 始终取 checkpoint，不受影响 |
 
 原则：权威状态不因派生数据故障而丢失；`projectionOptional` 与 JSON Kernel 一致。
-### 4.4 checkpoint 与 runtime_state 的存储边界
+### 4.5 checkpoint 与 runtime_state 的存储边界
 
 | 位置 | 职责 |
 |---|---|
@@ -135,9 +135,6 @@ loop:
 
 因此删除 `runtime_state` 全部行后，`read()` 仍必须返回正确状态。
 
-
-- S2-12 外部租约隔离：A `lock()` 后 300ms 不释放，B 并发 `read()` 必须等到 A `release()` 后才返回，且读到已提交状态。
-- S2-13 重入不死锁：`tx()` 内调用 `lock()` 立即返回 no-op 租约，事务正常提交（2s 超时判失败，防挂死）。
 
 ## 5. 共用契约测试
 
@@ -154,6 +151,8 @@ loop:
 - S2-9 连接隔离：A 在 `tx` 内进入异步 `afterMutate`（延时 300ms），并发调用 `read()` → 必须排队，读到的是提交前状态（A 未提交值不可见）。
 - S2-10 长时间持锁：外部 `lock()` 后不释放，另一进程 `tx` 在 4 秒内以 `MEMORY_DB_BUSY` 失败，而不是无限等待；释放后下一次写入成功。
 - S2-11 租约形状：两个 Kernel 的 `lock()` 都返回 `{ acquired: true, release() }`，且 `release()` 幂等。
+- S2-12 外部租约隔离：A `lock()` 后 300ms 不释放，B 并发 `read()` 必须等到 A `release()` 后才返回，且读到已提交状态。
+- S2-13 重入不死锁：`tx()` 内调用 `lock()` 立即返回 no-op 租约，事务正常提交（2s 超时判失败，防挂死）。
 
 ## 6. 故障恢复矩阵
 
