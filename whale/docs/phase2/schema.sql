@@ -1,12 +1,13 @@
--- MomoBit 记忆数据库设计草案 v3（阶段 2 · 仅设计，不执行）
+-- MomoBit 记忆数据库设计 v6（阶段 2 · 设计已通过，实现见 whale/tools/lib/sqlite/）
 -- 驱动：node:sqlite（Node 24 内置，零原生依赖）
--- 修订记录：docs/phase2/REVIEW-ROUND1.md、REVIEW-ROUND2.md
---   v2 → v3：
---   · events 增加 title；FTS 索引 (text, title)
---   · 新增 archive_events + archive_fts：历史归档可检索，原始 JSON 仍是权威载荷
---   · 明确 settings 只落 meta（不再写 runtime_state）
---   · PRAGMA 属连接级：adapter 每次打开都必须设置并验证（见契约 §4.6）
---   · 投影分两类：事件型幂等追加 / 汇总型整文件原子重建
+-- 修订记录：docs/phase2/REVIEW-ROUND1.md … REVIEW-ROUND5.md
+--   v5 → v6（当前）：
+--   · archives.path 改 NOT NULL + UNIQUE(fp, path)；新增 ids_digest
+--   · 新增 archive_items：prepared 事务内固定事件清单（event_id + event_hash）
+--   · 部分唯一索引 ux_archive_items_claim(event_id) WHERE active=1，防止重复认领
+--   · 恢复一律以清单为参照；failed 重试新建任务、不覆盖旧文件
+--   v4 → v5：prepared 支持「文件已存在」分支；file_written 终点固定 indexed；四项校验
+--   v3 → v4：归档状态机；投影单一定义；检索风险纠正；短查询扫描边界
 
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;          -- 连接级设置，adapter 每次 open 都要执行并校验

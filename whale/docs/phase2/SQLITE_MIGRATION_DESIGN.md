@@ -1,9 +1,9 @@
-# MomoBit 阶段 2：SQLite 迁移设计 v3（只设计，不实现）
+# MomoBit 阶段 2：SQLite 迁移设计 v6（设计已通过，实现见 `whale/tools/lib/sqlite/`）
 
-- 基线：`feature/memory-reliability-integration` @ `7191467`
-- 状态：**仅设计文档 + DDL，未写实现代码、未建库、未部署、未触碰生产**
-- 修订记录：[`REVIEW-ROUND1.md`](./REVIEW-ROUND1.md)（v1→v2）、[`REVIEW-ROUND2.md`](./REVIEW-ROUND2.md)（v2→v3）
-- v3 变更：归档事件可检索（`archive_events` + `archive_fts`）、投影分两类协议、`settings` 单一权威、连接级 PRAGMA 契约、标题字段入 FTS
+- 基线：`feature/memory-reliability-integration` @ `8b33487`（v6 提交前的设计基线为 `f023af7`）
+- 状态：**设计通过（第六轮审查）；实现阶段只做 Storage Adapter，尚未部署、未触碰生产**
+- 修订记录：[`REVIEW-ROUND1.md`](./REVIEW-ROUND1.md)（v1→v2）、[`REVIEW-ROUND2.md`](./REVIEW-ROUND2.md)（v2→v3）、[`REVIEW-ROUND3.md`](./REVIEW-ROUND3.md)（v3→v4）、[`REVIEW-ROUND4.md`](./REVIEW-ROUND4.md)（v4→v5）、[`REVIEW-ROUND5.md`](./REVIEW-ROUND5.md)（v5→v6）
+- v6 变更：`prepared` 固定 `archive_items` 清单、并发认领唯一索引、`path` 非空唯一、`failed` 重试规则
 - 配套 DDL：[`schema.sql`](./schema.sql)（已在临时目录用 `node:sqlite` 执行验证）
 
 ---
