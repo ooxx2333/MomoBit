@@ -111,7 +111,9 @@ END;
 -- 不变式：
 --   1) 只有 completed 才允许「热区事件已删除」；
 --   2) 删除热区事件与置 completed 必须在同一个事务里；
---   3) failed 绝不删除任何热区事件。
+--   3) failed 绝不删除任何热区事件；
+--   4) prepared 创建时必须在同一事务里固定 archive_items 清单，之后不可修改；
+--   5) path 在 prepared 时生成，NOT NULL 且 (fp, path) 唯一，重试不得覆盖旧文件。
 CREATE TABLE IF NOT EXISTS archives (
   name           TEXT PRIMARY KEY,
   fp             TEXT NOT NULL,
@@ -122,14 +124,29 @@ CREATE TABLE IF NOT EXISTS archives (
   from_at        INTEGER,
   to_at          INTEGER,
   digest         TEXT,
-  ids_digest     TEXT,             -- sha256(排序后的事件 id 列表)：用于校验「ID 集合」而不是只看条数
-  path           TEXT,
+  ids_digest     TEXT,             -- sha256(排序后的事件 id 列表)：从 manifest 计算，不全靠事后摘要
+  path           TEXT NOT NULL,
   error          TEXT,
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
   completed_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_archives_fp_status ON archives(fp, status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_archives_fp_path ON archives(fp, path);
+
+-- ── 归档清单：prepared 阶段就固定「这个任务认领了哪些事件」 ──────────
+-- 用途：证明磁盘上的归档文件就是当初认领的那批事件，而不是数量相同的一批。
+-- active=1 表示「仍被某个未完成归档任务占用」；唯一索引保证同一事件不会被两个未完成任务重复认领。
+CREATE TABLE IF NOT EXISTS archive_items (
+  archive_name TEXT NOT NULL REFERENCES archives(name) ON DELETE CASCADE,
+  fp           TEXT NOT NULL,
+  event_id     TEXT NOT NULL,
+  event_hash   TEXT NOT NULL,      -- 创建任务时的逐条事件 hash，清单不可变
+  active       INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+  PRIMARY KEY (archive_name, event_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_archive_items_claim ON archive_items(event_id) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS ix_archive_items_archive ON archive_items(archive_name);
 
 -- 明确标签/人名/BV 号（精确匹配，不依赖分词）
 CREATE TABLE IF NOT EXISTS event_keywords (

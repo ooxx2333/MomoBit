@@ -108,37 +108,53 @@
 
 ### 4.4.1 归档状态机与崩溃恢复（`repair archives`）
 
-归档是「文件 + 库」两处写，必须可判定、可恢复。每次归档是一条 `archives` 记录，**记录在 `prepared` 时就生成唯一文件名并写进 `path`**（`archive-<fp>-<yyyyMMddTHHmmss>-<6位随机>.json`），恢复时按 `path` 精确对应，不靠时间范围猜归属。
+归档是「文件 + 库」两处写，必须可判定、可恢复。每次归档是一条 `archives` 记录，**`prepared` 创建时就在同一个 `BEGIN IMMEDIATE` 事务里做三件事**：
+
+1. 插入 `archives(status='prepared', path=唯一文件名, expected_count=N, ids_digest=…)`；
+2. 写入完整清单 `archive_items(archive_name, fp, event_id, event_hash, active=1)`；
+3. 提交 —— 之后清单**不可修改**（只允许把 `active` 置 0）。
+
+唯一索引 `ux_archive_items_claim(event_id) WHERE active=1` 保证**同一事件不会被两个未完成归档任务重复认领**；插入冲突即说明该事件已被别的任务占用，本次跳过并记录。
 
 状态推进（正常路径 = 恢复路径）：
 
 ```
-prepared → file_written → indexed → [校验] → BEGIN IMMEDIATE{删热区 + completed} COMMIT
+prepared → file_written → indexed → [校验：文件 ↔ 清单 ↔ 索引] → BEGIN IMMEDIATE{删热区 + completed} COMMIT
 ```
 
 | 状态 | 含义 | 崩溃后恢复动作 |
 | --- | --- | --- |
-| `prepared` | 任务已登记，文件可能尚未写或已写但未登记 | **先看 `path` 是否存在**：<br>① 无文件 → 删除任务（热区未动，零损失）；<br>② 有文件 → 读文件、校验结构、核对事件 ID 集合与逐条 hash、重算 digest，全部通过则补登 `file_written`（`digest`/`ids_digest`/`count`）后进入下一状态；对不上 → 不删热区、不建索引，置 `failed` 并报告，等人工 |
-| `file_written` | 文件已落盘且登记，索引未写 | 校验 digest + ID 集合 + 逐条 hash → 重建 `archive_events` → **只推进到 `indexed`**（不能直接 `completed`） |
-| `indexed` | 索引已写，热区未删 | 校验索引 ↔ 文件（条数 + ID 集合 + 逐条 hash + digest）→ **同一事务内**删除热区事件 + 置 `completed` |
-| `completed` | 热区已删、索引齐全 | 复核条数/ID 集合/hash/digest；文件缺失或不符 → 报 `ARCHIVE_PAYLOAD_MISSING` / `ARCHIVE_DIGEST_MISMATCH` / `ARCHIVE_IDS_MISMATCH`，不删任何东西 |
-| `failed` | 归档失败 | 只报告；**绝不删除热区事件**；可重试（重试从 `prepared` 分支重新判定） |
+| `prepared` | 任务与清单已提交，文件可能尚未写或已写但未登记 | **先看 `path` 是否存在**：<br>① 无文件 → 删除任务与清单（热区未动，零损失）；<br>② 有文件 → 读文件、校验结构，**逐项比对 `archive_items`**（ID 集合、逐条 hash、条数）并重算 digest，全部一致则补登 `file_written`；对不上 → 不删热区、不建索引，置 `failed` 并保留文件与清单，等人工 |
+| `file_written` | 文件已落盘且登记，索引未写 | 校验文件 ↔ 清单（四项）→ 重建 `archive_events` → **只推进到 `indexed`** |
+| `indexed` | 索引已写，热区未删 | 校验索引 ↔ 文件 ↔ 清单（条数 + ID 集合 + 逐条 hash + digest）→ **同一事务内**删除热区事件 + 置 `completed` + 清单 `active=0` |
+| `completed` | 热区已删、索引齐全 | 复核四项；文件缺失或不符 → `ARCHIVE_PAYLOAD_MISSING` / `ARCHIVE_DIGEST_MISMATCH` / `ARCHIVE_IDS_MISMATCH`，不删任何东西；清单保留作为来源证明 |
+| `failed` | 归档失败 | 只报告；**绝不删除热区事件**；清单 `active=0` 供其他任务认领；重试规则见下 |
+
+**`failed` 的重试规则**（明确，不留模糊）：
+
+1. **不覆盖原文件**：每次重试都新建一条 `prepared` 记录 + 新文件名；旧文件、旧 `archives` 行、旧 `error` 原样保留，作为审计记录。
+2. 重试必须从 `prepared` 的完整流程重新走（重新认领事件、重新生成清单），**不能把 failed 直接改回 `file_written`**。
+3. 原文件存在且仍能通过清单校验时，不删也不改；由人工决定是否清理。
+4. 失败历史（原因、时间、涉及的 `archive_name`）进 `repair archives` 的 `still_pending` / `errors` 报告，不静默丢失。
 
 校验一律四项齐全，**不允许只看条数**：
 
 1. 事件**数量**（`expected_count`）；
-2. 事件 **ID 集合**（排序后 sha256 → `ids_digest`，避免“数量相同但内容被替换”）；
-3. **逐条事件 hash**（`archive_events.hash` 对文件里每条事件的 hash）；
+2. 事件 **ID 集合**（排序后 sha256 → `ids_digest`，从 `archive_items` 计算）；
+3. **逐条事件 hash**（`archive_items.event_hash` 对文件里每条事件的 hash）；
 4. **文件整体 digest**。
 
 不变式：
 
 1. **删除热区事件与置 `completed` 必须在同一个事务里**，不存在「删了但没标完成」的中间态；反之亦然。
 2. **`file_written` 的恢复终点只能是 `indexed`**；是否删热区一律由 `indexed` 状态按同一套校验决定，正常归档与异常恢复走同一条路径。
-3. `repair archives` 可在任意状态安全重跑（幂等）：`INSERT OR IGNORE archive_events`、`DELETE ... WHERE id IN (...)` 本就幂等。
-4. **任何情况下都不能因为归档失败而丢弃热区原始事件**——归档把热区事件删掉的前提是「文件已落盘、digest 与 ID 集合与逐条 hash 全部校验通过」。
-5. 孤立归档文件（有文件、无 `archives` 记录）→ 按文件名解析出 `fp` 建 `prepared` 记录（`path` 固定），立刻按上面 `prepared + 有文件` 分支处理；**不静默删除**。
-6. 索引缺失载荷（`archive_events` 有、文件无）→ 报错并保留索引，供人工/重导出处理；不假装成功。
+3. **清单不可变**：`archive_items` 在 `prepared` 事务里一次写完；之后只允许把 `active` 置 0，不允许增删改条目。
+4. **同一事件只被一个未完成任务认领**：`ux_archive_items_claim` 是部分唯一索引（`WHERE active=1`），冲突时本次跳过并记录，不覆盖别人的认领。
+5. `repair archives` 可在任意状态安全重跑（幂等）：`INSERT OR IGNORE archive_events`、`DELETE ... WHERE id IN (...)` 本就幂等。
+6. **任何情况下都不能因为归档失败而丢弃热区原始事件**——归档把热区事件删掉的前提是「文件已落盘，且与清单的四项校验全部通过」。
+7. **`path` 非空且 `(fp, path)` 唯一**：`prepared` 时生成文件名，若与已有记录冲突就重新生成，绝不覆盖已有文件。
+8. 孤立归档文件（有文件、无 `archives` 记录）→ 按文件名解析出 `fp` 建 `prepared` 记录（`path` 固定），立刻按上面 `prepared + 有文件` 分支处理；**不静默删除**。
+9. 索引缺失载荷（`archive_events` 有、文件无）→ 报错并保留索引，供人工/重导出处理；不假装成功。
 
 `repair archives` 输出四类清单：`recovered`（已恢复）、`still_pending`（未能恢复，附原因）、`orphan_files`（孤立文件）、`errors`（digest/ID 集合/hash/载荷错误）。
 
@@ -382,6 +398,9 @@ modelProvider, modelName, storage, transcribe, asrModel
 | T | `file_written` 恢复只到 `indexed`：强杀在索引写完后、删热区前，重启后恢复流程必须先落 `indexed`、再做「删热区 + completed」同事务；断言不会出现「未校验就 completed」 |
 | U | 校验不只看条数：把归档文件里两条事件互换内容（条数不变）→ 恢复必须报 `ARCHIVE_IDS_MISMATCH` 或逐条 hash 不符；伪造 ID 集合 → `ids_digest` 不符明确失败；缺一条 → 数量不符明确失败 |
 | V | 唯一文件名：同一秒内发起两个归档，文件名不同且各自 `path` 可精确对应；孤立文件按文件名解析归属，不靠时间猜 |
+| W | 清单固定：`prepared` 事务提交后，尝试修改 `archive_items` 的 `event_id`/`event_hash` 必须失败（或实现层拒绝）；清单条目数 = `expected_count` |
+| X | 并发认领：两个进程同时归档、事件集合有重叠 → `ux_archive_items_claim` 冲突，只有一个任务认领成功，另一个跳过并记录，**没有任何事件被丢** |
+| Y | 清单校验：文件里把 E1 换成另一条 hash 不同但数量相同的事件 → 恢复报 `ARCHIVE_IDS_MISMATCH`/hash 不符；`failed` 后重试产生新 `path`，旧文件与旧 `error` 仍在，`repair archives` 报告里能看到失败历史 |
 
 ---
 
@@ -412,4 +431,4 @@ modelProvider, modelName, storage, transcribe, asrModel
 
 本文件 + `schema.sql` + `REVIEW-ROUND1.md` / `REVIEW-ROUND2.md` / `REVIEW-ROUND3.md` / `REVIEW-ROUND4.md` 是唯一产出：**无实现代码、无迁移脚本、无 adapter、无数据库文件、未改生产、未恢复桃桃**。
 
-版本：v5（对应 `REVIEW-ROUND4.md`）。v5 相对 v4 只改归档恢复的三件事：①`prepared` 增加「文件已存在」分支（按 `path` 精确对应、四项校验通过才补登 `file_written`）②`file_written` 的恢复终点固定为 `indexed`，删热区统一在 `indexed` 的同事务里做 ③校验从「条数」升级为「条数 + ID 集合（`ids_digest`）+ 逐条 hash + 文件 digest」；另加 S–V 四个崩溃窗口用例。
+版本：v6（对应 `REVIEW-ROUND5.md`）。v6 相对 v5 只动归档清单与约束：①`prepared` 事务内固定 `archive_items` 清单（event_id + event_hash，之后不可变）②部分唯一索引 `ux_archive_items_claim` 防止两个未完成任务重复认领同一事件 ③恢复一律以清单为参照核对文件与索引 ④`archives.path` 改 `NOT NULL` 并加 `UNIQUE(fp, path)` ⑤明确 `failed` 重试规则（不覆盖原文件、必须重走 prepared、失败历史保留）⑥新增 W–Y 三个用例。
