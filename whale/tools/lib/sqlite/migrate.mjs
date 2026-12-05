@@ -268,6 +268,13 @@ export function loadSources({ home, dshHome, sourceLabel = '~/.bili-ai' }) {
   const personaFile = path.join(home, 'persona.md');
   if (fs.existsSync(personaFile)) pushFile(personaFile, fs.readFileSync(personaFile));
 
+  // 阶段 2 设计约定要备份的「记忆视图」文件：它们不参与 SQLite 迁移，但必须在备份里，
+  // 否则回滚时 memory/ 下只剩一半文件。
+  for (const name of ['identity.md', 'state.md', 'index.md']) {
+    const file = path.join(home, 'memory', name);
+    if (fs.existsSync(file)) pushFile(file, fs.readFileSync(file));
+  }
+
   const diaryDir = path.join(home, 'memory', 'diary');
   const diary = listFiles(diaryDir, (f) => f.endsWith('.md')).map((file) => {
     const body = readText(file);
@@ -327,6 +334,23 @@ function stateSnapshotOf(src) {
   if (src.docs.memoryState) runtime.memory_state = src.docs.memoryState;
   for (const d of src.docs.lifeDiaries || []) runtime['life-diary:' + d.name] = { body: d.body };
   return { runtime, settings: st.settings === undefined ? null : st.settings };
+}
+
+/** 把 events 表的一行重建回事件对象（verify 用它在数据库侧重算 hash）。 */
+function eventFromRow(row) {
+  let data = null;
+  if (row.data != null) data = JSON.parse(row.data);
+  return {
+    id: row.id,
+    fp: row.fp,
+    seq: row.seq == null ? null : Number(row.seq),
+    at: Number(row.at),
+    kind: row.kind,
+    text: row.text ?? '',
+    title: row.title ?? null,
+    dedupeKey: row.dedupe_key ?? null,
+    data,
+  };
 }
 
 /** 从库里读回同一份状态快照，用于摘要比对。 */
@@ -458,8 +482,8 @@ function probeCrashedDatabase(file) {
     // 只读连接没有写权限去重放 WAL，SQLite 会直接报错，于是「刚被杀掉的空库」
     // 会被误判成 corrupt。用读写连接只为让它完成 WAL 恢复，下面全是读操作。
     db = new DatabaseSync(file);
+    // 有 migration.id 也先过 schema/版本检查：否则一个「有身份但结构被改坏」的库会被当成正常库。
     const hasId = db.prepare("SELECT value FROM meta WHERE key = 'migration.id'").get();
-    if (hasId) return { state: 'has-data', reason: '已写入 migration.id' };
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
     // 缺表本身不判死：强杀可能发生在建表过程中（schema 只建了一半）。
     // 真正判死的是「有任何一行数据」或「有迁移身份但版本对不上」。
@@ -470,6 +494,7 @@ function probeCrashedDatabase(file) {
     if (ver && Number(ver.value) !== MIGRATION_VERSION) {
       return { state: 'corrupt', reason: `schema_version=${ver.value} 与迁移工具期望的 ${MIGRATION_VERSION} 不一致` };
     }
+    if (hasId) return { state: 'has-data', reason: '已写入 migration.id' };
     // 逐个已存在的业务表检查：有任何一行，就不许自动重建。
     const nonEmpty = BUSINESS_TABLES.filter((t) => tables.has(t)).map((t) => ({ t, n: Number(db.prepare('SELECT COUNT(*) c FROM ' + t).get().c) })).filter((r) => r.n > 0);
     if (nonEmpty.length) return { state: 'has-data', reason: '业务表有数据：' + nonEmpty.map((r) => r.t + '=' + r.n).join(',') };
@@ -822,14 +847,31 @@ export function verify({ home, dshHome, dbPath, archivesDir, src: lockedSrc = nu
     const srcLegacyDigest = legacyEventsDigest(src.state.events);
     if (dbLegacyDigest !== srcLegacyDigest) problems.push({ code: 'CONTENT_DIGEST_MISMATCH', message: '事件内容摘要与源不一致', src: srcLegacyDigest, db: dbLegacyDigest });
 
-    // 内容级对照（P1）：不能用 legacyHash 摘要糊弄过去 —— 旧事件的 legacyHash 可能全是 null，
-    // 正文/负载被改也看不出来。这里按 Adapter 的 eventHash 契约逐条重算并比对。
-    const hotHashes = new Map(db.prepare('SELECT id, hash FROM events').all().map((r) => [String(r.id), r.hash]));
+    // 内容级校验（P1）：数据库里存的 hash 字段本身也可能被改，或者正文被改而 hash 没动。
+    // 所以必须「从数据库的实际列重建事件对象、重新算 hash」，再三方比对：
+    //   源事件重算 hash === 数据库实际内容 hash === 数据库保存的 hash
+    const dbRows = db.prepare('SELECT id, fp, seq, at, kind, text, title, dedupe_key, data, hash FROM events WHERE fp = ?').all(src.fp);
+    const dbById = new Map(dbRows.map((r) => [String(r.id), r]));
     for (const ev of src.state.events) {
       const id = String(ev.id);
+      const row = dbById.get(id);
+      if (!row) {
+        problems.push({ code: 'EVENT_MISSING', eventId: id });
+        continue;
+      }
       const expectHash = eventHash(normalizeLegacyEvent(ev, src.fp));
-      if (!hotHashes.has(id)) problems.push({ code: 'EVENT_MISSING', eventId: id });
-      else if (hotHashes.get(id) !== expectHash) problems.push({ code: 'EVENT_HASH_MISMATCH', eventId: id, expect: expectHash, actual: hotHashes.get(id) });
+      let actualHash = null;
+      try {
+        actualHash = eventHash(eventFromRow(row));
+      } catch (e) {
+        problems.push({ code: 'EVENT_ROW_INVALID', eventId: id, error: e.message });
+        continue;
+      }
+      if (row.hash && actualHash !== row.hash) {
+        problems.push({ code: 'EVENT_STORED_HASH_MISMATCH', eventId: id, stored: row.hash, actual: actualHash });
+      } else if (actualHash !== expectHash) {
+        problems.push({ code: 'EVENT_HASH_MISMATCH', eventId: id, expect: expectHash, actual: actualHash });
+      }
     }
 
     // 状态分区的内容级校验：迁移写入的是 runtime_state / meta，必须整块对照而不是只比行数。
@@ -898,12 +940,25 @@ export function verify({ home, dshHome, dbPath, archivesDir, src: lockedSrc = nu
         problems.push({ code: 'ARCHIVE_COUNT_MISMATCH', archive: a.name, expect: Number(a.expected_count), actual: fileIds.length });
       }
       if (idsDigest(fileIds) !== a.ids_digest) problems.push({ code: 'ARCHIVE_EVENT_SET_MISMATCH', archive: a.name });
-      const dbHash = new Map(db.prepare('SELECT id, hash FROM archive_events WHERE archive_name = ?').all(a.name).map((r) => [String(r.id), r.hash]));
+      const dbArcRows = db.prepare('SELECT id, at, seq, kind, text, title, hash FROM archive_events WHERE archive_name = ?').all(a.name);
+      const dbArcById = new Map(dbArcRows.map((r) => [String(r.id), r]));
+      const dbHash = new Map(dbArcRows.map((r) => [String(r.id), r.hash]));
       for (const ev of payload.events || []) {
         const id = String(ev.id);
-        const expectHash = eventHash(normalizeLegacyEvent(ev, src.fp));
-        if (!dbHash.has(id)) problems.push({ code: 'ARCHIVE_EVENT_MISSING', archive: a.name, eventId: id });
-        else if (dbHash.get(id) !== expectHash) problems.push({ code: 'ARCHIVE_HASH_MISMATCH', archive: a.name, eventId: id });
+        const norm = normalizeLegacyEvent(ev, src.fp);
+        const expectHash = eventHash(norm);
+        const row = dbArcById.get(id);
+        if (!row) {
+          problems.push({ code: 'ARCHIVE_EVENT_MISSING', archive: a.name, eventId: id });
+          continue;
+        }
+        // 数据库行（不含 data，归档里才存完整事件）必须和文件逐字段一致；
+        // 只比 hash 字段的话，改了 text 而没改 hash 是发现不了的。
+        const fields = { at: Number(row.at), seq: row.seq == null ? null : Number(row.seq), kind: row.kind, text: row.text, title: row.title };
+        const expectFields = { at: Number(norm.at), seq: norm.seq == null ? null : Number(norm.seq), kind: norm.kind, text: norm.text, title: norm.title };
+        const diff = Object.keys(fields).filter((k) => fields[k] !== expectFields[k]);
+        if (diff.length) problems.push({ code: 'ARCHIVE_EVENT_FIELD_MISMATCH', archive: a.name, eventId: id, fields: diff });
+        if (row.hash !== expectHash) problems.push({ code: 'ARCHIVE_HASH_MISMATCH', archive: a.name, eventId: id, expect: expectHash, stored: row.hash });
       }
       // archive_items 是「这份归档由哪些事件组成」的固定清单，恢复要靠它，
       // 所以它也必须逐项校验：归属、成员、hash、active 状态。

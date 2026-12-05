@@ -137,3 +137,18 @@ node tools/bili.mjs migrate verify --db <file.sqlite>
 新增测试：`W`（改 `runtime_state` 后 verify 报 `STATE_DIGEST_MISMATCH`）、`X`（损坏库拒绝重建且原文件字节不变、无 `.broken-*`）、`Y`（空 schema 库连同 WAL/SHM 隔离后重建、verify 通过）。
 
 测试：`tests/sqlite-migrate.test.mjs` **25 个用例，连续三轮 25/25**；Adapter 回归 43 项全过；`node --check` 三个文件全 0。
+
+## 10. 第五轮修复（v5：hash 校验闭环）
+
+1. **热区事件三方比对（P1）**：`verify()` 不再拿「数据库保存的 hash 字段」当事实。现在从 `events` 表的实际列（`id/fp/seq/at/kind/text/title/dedupe_key/data`）重建事件对象 → `eventHash()` 重算实际内容 hash，然后三方比对：
+   - 源事件重算 hash（`expectHash`）
+   - 数据库实际内容 hash（`actualHash`）
+   - 数据库保存的 `hash` 字段
+   不一致分别报 `EVENT_STORED_HASH_MISMATCH`（正文被改而 hash 没动，或 hash 被改）与 `EVENT_HASH_MISMATCH`（内容与源不一致）；`data` 解析失败报 `EVENT_ROW_INVALID`。
+2. **归档事件字段级比对（P1 附带）**：`archive_events` 不含 `data`，所以不能只比 hash 字段。现在把数据库行的 `at/seq/kind/text/title` 与归档文件里的对应事件逐字段比对，不一致报 `ARCHIVE_EVENT_FIELD_MISMATCH`；同时仍保留「文件 → 存储 hash」的 `ARCHIVE_HASH_MISMATCH`。
+3. **空库探针顺序（P2，防御性）**：先校验 schema 与 `schema_version`，再看 `migration.id`。有身份但版本不符的库现在归 `corrupt`（原来会先返回 `has-data`）。
+4. **备份范围补齐（P2）**：`loadSources()` 的文件清单补上 `memory/identity.md`、`memory/state.md`、`memory/index.md`（只进备份清单，不参与 SQLite 迁移），与阶段 2 设计约定的备份对象一致。
+
+新增测试：`Z1`（只改 `events.text` 不改 hash → `EVENT_STORED_HASH_MISMATCH`）、`Z2`（只改 `archive_events.text` → `ARCHIVE_EVENT_FIELD_MISMATCH`）、`Z3`（只改 `events.hash` → `EVENT_STORED_HASH_MISMATCH`）。
+
+测试：`tests/sqlite-migrate.test.mjs` **28 个用例，连续三轮 28/28**；Adapter 回归 43 项全过；`node --check` 全 0。

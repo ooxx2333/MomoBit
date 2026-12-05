@@ -542,6 +542,53 @@ test('Y 空 schema 库：连同 WAL/SHM 一起隔离，再新建', () => {
   assert.equal(verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir }).ok, true);
 });
 
+test('Z1 热区篡改正文：只改 text 不改 hash，verify 必须失败', () => {
+  const h = makeHome({ eventCount: 4 });
+  const tdb = path.join(h.root, 'z1.sqlite');
+  const adir = path.join(h.root, 'z1a');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir }).ok, true);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(tdb);
+  const first = db.prepare('SELECT id FROM events LIMIT 1').get();
+  db.prepare("UPDATE events SET text = '被篡改的正文（hash 没动）' WHERE id = ?").run(first.id);
+  db.close();
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(ver.problems.some((p) => p.code === 'EVENT_STORED_HASH_MISMATCH' && p.eventId === first.id), JSON.stringify(ver.problems));
+});
+
+test('Z2 归档篡改正文：只改 archive_events.text，verify 必须失败', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 1, perArchive: 2 });
+  const tdb = path.join(h.root, 'z2.sqlite');
+  const adir = path.join(h.root, 'z2a');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir }).ok, true);
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(tdb);
+  const first = db.prepare('SELECT id FROM archive_events LIMIT 1').get();
+  db.prepare("UPDATE archive_events SET text = '归档行被改了（hash 没动）' WHERE id = ?").run(first.id);
+  db.close();
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(ver.problems.some((p) => p.code === 'ARCHIVE_EVENT_FIELD_MISMATCH' && p.eventId === first.id), JSON.stringify(ver.problems));
+});
+
+test('Z3 热区篡改 hash 字段：verify 必须失败', () => {
+  const h = makeHome({ eventCount: 3 });
+  const tdb = path.join(h.root, 'z3.sqlite');
+  const adir = path.join(h.root, 'z3a');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const db = new DatabaseSync(tdb);
+  const first = db.prepare('SELECT id FROM events LIMIT 1').get();
+  db.prepare("UPDATE events SET hash = 'deadbeef' WHERE id = ?").run(first.id);
+  db.close();
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(ver.problems.some((p) => p.code === 'EVENT_STORED_HASH_MISMATCH' && p.eventId === first.id), JSON.stringify(ver.problems));
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 fs.rmSync(H.root, { recursive: true, force: true });
