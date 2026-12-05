@@ -1,15 +1,22 @@
 ﻿// S2：SQLite Kernel —— 与 JSON Kernel 同一套原语契约（docs/phase22/S2_SQLITE_KERNEL_PLAN.md v4）
 // 第二轮修复：复用 docs/phase2/schema.sql 的正式结构（meta/runtime_state/archives 带 fp）、
 // COMMIT 失败统一 TXN_UNKNOWN、BEGIN 退避用 Atomics.wait 有界等待。
+// R5：初始化改为复用 tools/lib/sqlite/init.mjs 的共享契约（四项 PRAGMA + 正式 schema + guard 触发器），
+// 保留 40×100ms 并发首建重试、新增 10s 初始化总预算；BEGIN 结束后恢复契约 busy_timeout=5000。
 
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
+import { applyWritableContract } from '../sqlite/init.mjs'
 
 export const OP_DEADLINE_MS = 4096
+// 初始化（打开 + 契约 + schema + guard + namespace）的总预算：所有重试共享，绝不在每次重试时重置。
+export const INIT_BUDGET_MS = 10000
+// 并发首建语义（沿用 S2）：最多 40 次尝试、每次间隔 100ms，整体再受 INIT_BUDGET_MS 约束。
+const INIT_ATTEMPTS = 40
+const INIT_RETRY_MS = 100
 const BUSY_ATTEMPT_MS = 100
 const BACKOFF_MS = 50
 const sleeper = new Int32Array(new SharedArrayBuffer(4))
@@ -20,6 +27,26 @@ export class KernelError extends Error {
     super(message); this.name = 'KernelError'; this.code = code; this.info = info
   }
 }
+
+// 初始化期可重试的错误：SQLite 忙族；或 journal_mode 契约失败（库级持久设置，并发切换可能未生效却没抛忙）。
+const isRetryableInitError = e => {
+  if (!e) return false
+  if (/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(String(e.message ?? e))) return true
+  return e.code === 'PRAGMA_CONTRACT_FAILED' && e.pragma === 'journal_mode'
+}
+
+const initFailure = (stage, cause, { attempts = 0, elapsedMs = 0, causeCode } = {}) => new KernelError(
+  'KERNEL_INIT_FAILED',
+  `初始化失败（${stage}）：${String(cause?.message ?? cause ?? '')}`,
+  {
+    stage,
+    attempts,
+    elapsedMs: Math.round(elapsedMs),
+    causeCode: causeCode ?? cause?.code ?? null,
+    cause: String(cause?.message ?? cause ?? ''),
+  },
+)
+
 
 export const digestOf = state => crypto.createHash('sha256').update(JSON.stringify(state)).digest('hex')
 
@@ -59,8 +86,6 @@ class Gate {
   }
 }
 
-const SCHEMA_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../docs/phase2/schema.sql')
-
 export function createSqliteKernel(opts = {}) {
   const dir = opts.dir
   const clock = opts.clock || (() => performance.now())
@@ -72,20 +97,47 @@ export function createSqliteKernel(opts = {}) {
   const archiveDir = path.join(dir, 'archives')
   fs.mkdirSync(archiveDir, { recursive: true })
 
-  const db = new DatabaseSync(dbPath)
-  db.exec('PRAGMA busy_timeout = 5000')
-  // 正式 schema（docs/phase2/schema.sql）——不复制 DDL；并发首建时重试
-  {
-    const ddl = fs.readFileSync(SCHEMA_FILE, 'utf8')
+  // 初始化预算从「打开数据库」开始计时；打开、契约重试、namespace 共享同一份预算。
+  const initStartedAt = clock()
+  const initElapsedMs = () => Math.max(0, Math.round(clock() - initStartedAt))
+  let db
+  try { db = new DatabaseSync(dbPath) }
+  catch (e) { throw initFailure('open', e, { elapsedMs: initElapsedMs() }) }
+
+  // 唯一初始化权威：共享契约负责四项 PRAGMA + 读回断言 + 正式 schema + guard 触发器。
+  // 只对忙族重试（并发首建时 journal_mode=WAL 会立即 SQLITE_BUSY，busy_timeout 对它无效），
+  // 确定性错误立即失败，不做无意义等待。namespace 是初始化期的另一次写，也纳入同一预算。
+  const initWithRetry = () => {
+    let attempts = 0
     let lastErr = null
-    for (let i = 0; i < 40; i++) {
-      try { db.exec(ddl); lastErr = null; break }
-      catch (e) { lastErr = e; sleepSync(100) }
+    let stage = 'contract'
+    for (;;) {
+      const remaining = INIT_BUDGET_MS - initElapsedMs()
+      if (attempts > 0 && (remaining <= 0 || attempts >= INIT_ATTEMPTS)) {
+        const budgetExceeded = remaining <= 0
+        throw initFailure(stage, lastErr, {
+          attempts,
+          elapsedMs: initElapsedMs(),
+          causeCode: budgetExceeded ? 'INIT_BUDGET_EXCEEDED' : 'INIT_RETRY_EXHAUSTED',
+        })
+      }
+      attempts++
+      stage = 'contract'
+      try {
+        applyWritableContract(db)
+        stage = 'namespace'
+        db.prepare('INSERT OR IGNORE INTO namespace(fp, account, owner, created_at) VALUES(?, ?, ?, ?)')
+          .run(fp, String(opts.account ?? ''), String(opts.owner ?? ''), Date.now())
+        return attempts
+      } catch (e) {
+        lastErr = e
+        if (!isRetryableInitError(e)) throw initFailure(stage, e, { attempts, elapsedMs: initElapsedMs() })
+        const rem = INIT_BUDGET_MS - initElapsedMs()
+        if (rem > 0 && attempts < INIT_ATTEMPTS) sleepSync(Math.max(1, Math.min(INIT_RETRY_MS, Math.floor(rem))))
+      }
     }
-    if (lastErr) throw lastErr
   }
-  db.prepare('INSERT OR IGNORE INTO namespace(fp, account, owner, created_at) VALUES(?, ?, ?, ?)')
-    .run(fp, String(opts.account ?? ''), String(opts.owner ?? ''), Date.now())
+  initWithRetry()
 
   const gate = new Gate(clock)
   const initial = () => JSON.parse(JSON.stringify(opts.initialState ?? { events: [], memories: [], settings: {} }))
@@ -121,18 +173,24 @@ export function createSqliteKernel(opts = {}) {
   }
   const begin = (deadline, stage) => {
     let attempts = 0
-    for (;;) {
-      const remaining = deadline - clock()
-      if (remaining <= 0) throw new KernelError('MEMORY_DB_BUSY', '获取写锁超时', { stage, attempts, elapsedMs: OP_DEADLINE_MS })
-      try { db.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.min(BUSY_ATTEMPT_MS, Math.floor(remaining)))}`) } catch { /* 只读场景忽略 */ }
-      try { db.exec('BEGIN IMMEDIATE'); return attempts }
-      catch (e) {
-        if (!/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(String(e?.message))) throw e
-        attempts++
-        const wait = Math.max(0, Math.min(BACKOFF_MS, deadline - clock()))
-        if (wait <= 0) throw new KernelError('MEMORY_DB_BUSY', '获取写锁超时', { stage, attempts, elapsedMs: OP_DEADLINE_MS })
-        sleepSync(wait) // 有界退避：不忙循环，且不越过 deadline
+    try {
+      for (;;) {
+        const remaining = deadline - clock()
+        if (remaining <= 0) throw new KernelError('MEMORY_DB_BUSY', '获取写锁超时', { stage, attempts, elapsedMs: OP_DEADLINE_MS })
+        try { db.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.min(BUSY_ATTEMPT_MS, Math.floor(remaining)))}`) } catch { /* 只读场景忽略 */ }
+        try { db.exec('BEGIN IMMEDIATE'); return attempts }
+        catch (e) {
+          if (!/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(String(e?.message))) throw e
+          attempts++
+          const wait = Math.max(0, Math.min(BACKOFF_MS, deadline - clock()))
+          if (wait <= 0) throw new KernelError('MEMORY_DB_BUSY', '获取写锁超时', { stage, attempts, elapsedMs: OP_DEADLINE_MS })
+          sleepSync(wait) // 有界退避：不忙循环，且不越过 deadline
+        }
       }
+    } finally {
+      // 契约要求运行期 busy_timeout 恒为 5000：降级只发生在等锁期间，离开 begin 立即恢复。
+      // finally 覆盖成功 / deadline 耗尽 / 抛错三条路径，避免首次事务后连接永久停在 ≤100ms。
+      try { db.exec('PRAGMA busy_timeout = 5000') } catch { /* 连接已关闭等场景忽略 */ }
     }
   }
 
@@ -184,9 +242,10 @@ export function createSqliteKernel(opts = {}) {
       }
     },
     checkpoint: async state => {
-      const release = await gate.acquire(clock() + OP_DEADLINE_MS)
+      const deadline = clock() + OP_DEADLINE_MS
+      const release = await gate.acquire(deadline)
       try {
-        db.exec('BEGIN IMMEDIATE')
+        begin(deadline, 'checkpoint')
         writeCheckpoint(state)
         commitOrUnknown('commit')
         return state
@@ -200,7 +259,8 @@ export function createSqliteKernel(opts = {}) {
       try { writeProjection(state) } finally { release() }
     },
     archiveWrite: async (name, payload) => {
-      const release = await gate.acquire(clock() + OP_DEADLINE_MS)
+      const deadline = clock() + OP_DEADLINE_MS
+      const release = await gate.acquire(deadline)
       try {
         const events = Array.isArray(payload?.events) ? payload.events : []
         const at = Date.now()
@@ -208,7 +268,8 @@ export function createSqliteKernel(opts = {}) {
         fs.writeFileSync(file, JSON.stringify(payload) + '\n', { mode: 0o600 })
         const digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
         // 与 store.mjs 的正式归档协议对齐（同一组表、同一套状态），并保证崩溃后可 repair
-        db.exec('BEGIN IMMEDIATE')
+        // 注意：文件写入仍在事务之前（R5 不改该语义）
+        begin(deadline, 'archive')
         try {
           db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, created_at, updated_at)
             VALUES(?, ?, 'prepared', ?, 0, ?, ?, ?)`)
