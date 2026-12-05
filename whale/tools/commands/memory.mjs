@@ -14,8 +14,10 @@
 import {
   MEMORY_DIR, OWNER, STATE_MD,
   initIdentity, boot, readState, writeState, rememberFact, correctFact, effectiveFacts,
-  appendDiary, appendTaskLog, listDiary, recall, rebuildIndex,
+  appendDiary, appendTaskLog, listDiary, recall, rebuildIndex, migrateIdentity,
 } from '../lib/memory.mjs'
+import { remember as memoryRemember, context as memoryContext, memoryStatus } from '../lib/memory-api.mjs'
+import { loadPersona, personaStatus } from '../lib/persona.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (n) => argv.includes(`--${n}`)
@@ -56,11 +58,17 @@ try {
       if (!readState().updatedAt) console.log('（还没有状态，用 memory state --set lastWake=… 记录）')
     }
   } else if (cmd === 'remember') {
-    const fact = flat('fact')
-    if (!fact || fact === true) throw new Error('用法：memory remember --fact "…" [--source …] [--confidence low|mid|high] [--topic …]')
-    const r = rememberFact({ fact, source: flat('source') ?? '对话', confidence: flat('confidence') ?? 'mid', topic: flat('topic') ?? '其他' })
-    rebuildIndex()
-    console.log(`已记住 [${r.id}]：${r.fact}`)
+    const text = flat('text') ?? flat('fact')
+    if (!text || text === true) throw new Error('用法：memory remember --kind fact|inference|pending|experience|important|task|style|correction --text "…" [--source 对话|bili|feishu] [--confidence low|mid|high] [--topic …] [--task …] [--id f003 --reason …]')
+    const r = await memoryRemember({
+      kind: flat('kind') ?? 'fact', text, source: flat('source'),
+      confidence: flat('confidence'), topic: flat('topic'), task: flat('task'),
+      id: flat('id'), reason: flat('reason'), scene: flat('scene'), dedupeKey: flat('dedupe'),
+    })
+    if (flag('json')) console.log(JSON.stringify(r, null, 2))
+    else console.log(r.skipped
+      ? `已存在，跳过重复写入（${r.dedupeKey}）`
+      : `已写入 [${r.id}] ${r.kind} · 镜像：${r.mirrors.map((m) => m.target).join(' / ') || '仅事件流'}`)
   } else if (cmd === 'correct') {
     const id = flat('id'), reason = flat('reason'), value = flat('value')
     if (!id || !reason || !value) throw new Error('用法：memory correct --id f003 --reason "为什么改" --value "新的事实"')
@@ -88,6 +96,22 @@ try {
     const hits = recall(q, Number(flat('limit') ?? 5) || 5)
     if (!hits.length) console.log('（没有找到相关记忆）')
     else for (const h of hits) console.log(`${h.file}:${h.line}  ${h.text}`)
+  } else if (cmd === 'context') {
+    const r = memoryContext({ scene: flat('scene') ?? 'wake', query: flat('query') ?? pos[0] ?? '', budget: Number(flat('budget') ?? 1200) })
+    console.log(flag('json') ? JSON.stringify(r, null, 2) : r.text)
+  } else if (cmd === 'persona') {
+    const sub = pos[0] ?? 'status'
+    if (sub === 'show') {
+      const p = loadPersona({ scene: flat('scene') })
+      console.log(p.text)
+    } else {
+      console.log(JSON.stringify(personaStatus(), null, 2))
+    }
+  } else if (cmd === 'migrate') {
+    const r = migrateIdentity()
+    console.log(r.migrated ? `已迁移旧身份文件，备份：${r.backup}` : '身份文件已是新版，无需迁移')
+  } else if (cmd === 'status') {
+    console.log(JSON.stringify(memoryStatus(), null, 2))
   } else if (cmd === 'index') {
     console.log(`记忆地图已重建：${rebuildIndex()}`)
   } else if (cmd === 'owner') {
@@ -99,7 +123,7 @@ try {
     console.log('  identity.md  owner.md  state.md  index.md')
     console.log('  diary/  tasks/')
   } else {
-    console.log('用法: memory boot | init | state [--set k=v] | remember --fact … | correct --id … | log --task … --note … | diary --note … | recall <词> | index | owner | files')
+    console.log('用法: memory boot | init | migrate | status | state [--set k=v] | remember --kind … --text … | context [--scene wake] [--query 词] [--budget 1200] | persona [show] | correct --id … | log --task … --note … | diary --note … | recall <词> | index | owner | files')
     process.exit(2)
   }
 } catch (e) {

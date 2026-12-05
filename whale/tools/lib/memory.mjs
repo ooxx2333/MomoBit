@@ -39,11 +39,11 @@ export function todayKey() {
 }
 
 // ---------- 第一层：核心身份 ----------
-export function initIdentity() {
-  ensure()
-  if (fs.existsSync(IDENTITY)) return { created: false, path: IDENTITY }
-  const persona = read(path.join(HOME, '.bili-ai', 'persona.md'), '').trim()
-  const text = [
+// 2026-12-05 阶段 1：identity.md 只放「稳定的核心」，**不再嵌入 persona.md 全文**。
+// 人格原文的唯一来源是 ~/.bili-ai/persona.md（见 lib/persona.mjs）；
+// 这里的核心是「删掉全部表达细节也依然成立」的那部分。
+export function renderIdentityText() {
+  return [
     '# 桃桃的核心身份（长期稳定，不因一次对话改变）',
     '',
     '## 我是谁',
@@ -61,16 +61,37 @@ export function initIdentity() {
     '- 记得住就记住，记不住就去看，不编。',
     '- 每次醒来先看状态，不重新介绍自己。',
     '',
-    '## 表达基准',
+    '## 表达基准（稳定，不随对话漂移）',
     '像发消息一样说话：一次一件事，最多四句；颜文字一次两三个就够；',
     '一段里叫一次「主人」；不用「经检索发现」「现向您推荐」这类腔调。',
     '',
-    '---',
-    '## 人设原文（风格参考，启动时不重复注入）',
-    persona || '（暂无 persona.md）',
+    '## 成长中的表达（可变化，单独存放）',
+    '日常口头禅、网络用语、幽默方式允许慢慢学，记在 `growth/style.md`，',
+    '不写回这份身份文件——核心稳定，表达可长。',
   ].join('\n')
-  write(IDENTITY, text)
+}
+
+export function initIdentity({ force = false } = {}) {
+  ensure()
+  if (fs.existsSync(IDENTITY) && !force) return { created: false, path: IDENTITY }
+  write(IDENTITY, renderIdentityText())
   return { created: true, path: IDENTITY }
+}
+
+/**
+ * 迁移旧版 identity.md：旧版末尾有「## 人设原文」整段 persona 副本。
+ * 做法：备份到 identity.md.legacy-<时间戳>，再按新的核心身份重写。
+ * 不删除任何旧文件；重复调用是幂等的。
+ */
+export function migrateIdentity() {
+  ensure()
+  const raw = read(IDENTITY)
+  if (!raw) { initIdentity(); return { migrated: false, created: true } }
+  if (!/^##\s*人设原文/m.test(raw)) return { migrated: false }
+  const backup = IDENTITY + '.legacy-' + nowText().replace(/[-: ]/g, '') + '-' + Date.now()
+  try { fs.copyFileSync(IDENTITY, backup) } catch (e) { throw new Error('迁移身份失败：备份写不进去（' + e.message + '）') }
+  write(IDENTITY, renderIdentityText())
+  return { migrated: true, backup }
 }
 
 export function identityDigest() {
@@ -138,6 +159,57 @@ export function appendTaskLog({ task = 'bili-patrol', note }) {
 export function listDiary(limit = 7) {
   if (!fs.existsSync(DIARY_DIR)) return []
   return fs.readdirSync(DIARY_DIR).filter((f) => f.endsWith('.md')).sort().slice(-limit).reverse()
+}
+
+/** 最近 N 天日记的正文（给 memory.context 用；只取尾部若干行，避免全量注入）。 */
+export function recentDiaryText(days = 2, maxLines = 12) {
+  const files = listDiary(days)
+  const out = []
+  for (const f of files) {
+    const lines = read(path.join(DIARY_DIR, f)).split('\n').filter((l) => l.startsWith('- '))
+    out.push('# ' + f, ...lines.slice(-Math.ceil(maxLines / Math.max(1, files.length))))
+  }
+  return out.join('\n')
+}
+
+/** 任务记忆的最近若干行（跨任务文件，按修改时间取最新的）。 */
+export function recentTaskLines(limit = 6) {
+  if (!fs.existsSync(TASKS_DIR)) return []
+  const files = fs.readdirSync(TASKS_DIR).filter((f) => f.endsWith('.md'))
+    .map((f) => ({ f, m: fs.statSync(path.join(TASKS_DIR, f)).mtimeMs }))
+    .sort((a, b) => b.m - a.m)
+    .slice(0, 3)
+  const out = []
+  for (const { f } of files) {
+    const lines = read(path.join(TASKS_DIR, f)).split('\n').filter((l) => l.startsWith('- '))
+    out.push(...lines.slice(-Math.ceil(limit / Math.max(1, files.length))))
+  }
+  return out
+}
+
+// ---------- 第三点五层：可生长的表达（与核心人格分离） ----------
+export const GROWTH_DIR = path.join(HOME, '.bili-ai', 'growth')
+export const STYLE_FILE = path.join(GROWTH_DIR, 'style.md')
+
+/** 记一条表达习惯（口头禅/幽默/网络用语）。核心人格不在这里改。 */
+export function appendStyleNote(note, { maxLines = 200 } = {}) {
+  ensure()
+  fs.mkdirSync(GROWTH_DIR, { recursive: true })
+  if (!fs.existsSync(STYLE_FILE)) write(STYLE_FILE, '# 成长中的表达（可变化；不写回 identity.md）\n\n')
+  const lines = read(STYLE_FILE).split('\n').filter((l) => l.trim())
+  if (lines.length > maxLines) {
+    const archive = path.join(GROWTH_DIR, 'style-archive-' + todayKey() + '.md')
+    fs.appendFileSync(archive, lines.slice(1).join('\n') + '\n', 'utf8')
+    write(STYLE_FILE, '# 成长中的表达（可变化；不写回 identity.md）\n\n' + lines.slice(-40).join('\n') + '\n')
+  }
+  fs.appendFileSync(STYLE_FILE, `- ${todayKey()} ${String(note).trim()}\n`, 'utf8')
+  return STYLE_FILE
+}
+
+/** 读最近几条表达习惯。 */
+export function readStyle(limit = 20) {
+  const lines = read(STYLE_FILE).split('\n').filter((l) => l.startsWith('- '))
+  return lines.slice(-limit)
 }
 
 // ---------- 第四层：当前状态 ----------
@@ -218,9 +290,10 @@ export function rebuildIndex() {
 // ---------- 苏醒摘要 ----------
 export function boot() {
   ensure()
-  if (!fs.existsSync(IDENTITY)) initIdentity()
+  const migration = migrateIdentity()
   if (!fs.existsSync(INDEX)) rebuildIndex()
-  const st = readState()
+  const tasks = recentTaskLines(6)
+  const style = readStyle(6)
   const out = [
     '【身份摘要】',
     identityDigest(),
@@ -228,13 +301,19 @@ export function boot() {
     '【当前状态】',
     read(STATE_MD).trim() || '（还没有状态记录）',
     '',
+    '【任务进度（不需要重新跑 CLI 才能看到）】',
+    tasks.length ? tasks.join('\n') : '（还没有任务日志；用 memory log 记）',
+    '',
     '【主人档案·有效】',
     (effectiveFacts(10).join('\n') || '（还没有记录）'),
     '',
+    ...(style.length ? ['【表达习惯·最近】', style.join('\n'), ''] : []),
     '【记忆地图】',
     read(INDEX).trim(),
     '',
     '提示：需要旧事再 `memory recall <词>`；不要为了回忆把历史全读一遍。',
-  ].join('\n')
-  return out.length > 3000 ? out.slice(0, 3000) + '\n…（已截断）' : out
+  ]
+  if (migration.migrated) out.unshift(`（旧身份文件已迁移，备份：${path.basename(migration.backup)}）`, '')
+  const text = out.join('\n')
+  return text.length > 3000 ? text.slice(0, 3000) + '\n…（已截断）' : text
 }
