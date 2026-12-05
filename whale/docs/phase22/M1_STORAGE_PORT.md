@@ -3,6 +3,7 @@
 > 基线：`design/sqlite-runtime` 的 `c14b330`（阶段 2.2 设计 v3，已通过）。
 > 分支：`impl/storage-port`。
 > 本阶段只做「唯一入口 + JSON 实现 + 契约测试 + 旁路审计」，不改任何业务语义、不部署、不建库。
+> 方法计数以 `PORT_METHODS` 源码为准：9 个命名空间、**48 个方法**（events 6 · context 5 · memory 11 · delivery 6 · threads 3 · activity 6 · agenda 2 · legacy 3 · ops 6）。
 
 ## 1. 交付物
 
@@ -11,7 +12,7 @@
 | `whale/tools/lib/storage/errors.mjs` | 错误契约：`StorageError` + 固定 `code` |
 | `whale/tools/lib/storage/port.mjs` | `PORT_METHODS` 接口清单、`openStorage()` 唯一构造入口、`assertPortShape()` |
 | `whale/tools/lib/storage/json.mjs` | `JsonStorage`：把现有 `life-store` / `memory-api` 包成 Port |
-| `whale/tests/storage-contract.test.mjs` | 契约测试 A–F |
+| `whale/tests/storage-contract.test.mjs` | 契约测试 A–G |
 | `whale/tests/storage-contract-child.mjs` | 独立 HOME 子进程，用于「Port vs 直连」对照 |
 
 ## 2. 接口（M1 版本）
@@ -104,7 +105,7 @@ E 必须用子进程的原因：`memory` / `life` 模块在 import 时就把 HOM
 
 ## 9. 下一步（需单独批准）
 
-M2：`SqliteStorage` + 契约测试（同一组 A–F 用在 SQLite 实现上），仍不接线业务、不建生产库。
+M2：`SqliteStorage` + 契约测试（同一组 A–G 用在 SQLite 实现上），仍不接线业务、不建生产库。
 
 
 ## 10. 修订 2（评审 m05743 后）：接口对齐 + 统一 Promise 契约
