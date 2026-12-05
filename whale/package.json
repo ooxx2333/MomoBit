@@ -12,6 +12,7 @@
   ],
   "type": "module",
   "scripts": {
+    "test:storage": "node tests/storage-contract.test.mjs",
     "test:memory": "node --test tests/memory-phase1.test.mjs tests/memory-phase11.test.mjs tests/memory-phase11-fixes.test.mjs tests/memory-phase11-final.test.mjs tests/memory-phase11-rebuild.test.mjs"
   },
   "main": "lib/index.js",
