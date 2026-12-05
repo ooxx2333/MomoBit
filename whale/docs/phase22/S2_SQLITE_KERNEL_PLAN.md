@@ -1,6 +1,8 @@
 ﻿# S2：SQLite Kernel 实现方案与接口映射（待审查，未实现）
 
-> 状态：设计稿。基线 `1fa5428`（S1 关闭）。本文件只描述方案，不含实现代码。
+> 状态：设计稿 v2（按审查意见修订）。基线 `1fa5428`（S1 关闭）。本文件只描述方案，不含实现代码。
+>
+> 修订记录：v1 `abf09bf` → v2 补充连接级调度、统一 lock 租约、重算等待预算、明确 checkpoint/投影边界、增加隔离与持锁测试。
 > 授权边界：只在本分支开发；不改 StoragePort 契约、不改 main、不碰生产/`plugins-src`、不建生产库、不恢复桃桃。
 
 ## 1. 目标与不变量
@@ -46,12 +48,62 @@ hooks.afterCommit ← 事务外（outbox 标记等）
 
 失败路径：任意步骤抛错 → `ROLLBACK` → 原错误上抛；`COMMIT` 失败 → 抛 `TXN_UNKNOWN`，**不重放**（与 JSON Kernel 一致）。
 
-## 4. 并发与锁
+## 4. 并发、锁与等待预算
 
-- **进程内**：`node:sqlite` 的 `DatabaseSync` 是同步 API，单连接串行，天然不并发；Kernel 内部仍保留 `tx` 串行队列（与 JSON Kernel 相同的 `withTxQueue`）。
-- **跨进程**：`PRAGMA busy_timeout=5000` + `BEGIN IMMEDIATE`；写冲突时 SQLite 返回 `SQLITE_BUSY`，Kernel 按 80×50ms 重试，最终失败抛原错误语义 `MEMORY_DB_BUSY`。
-- **保留 `lock()`**：SQLite 下它是「已持有 BEGIN IMMEDIATE」的标记对象，不再申请命名管道锁；这是与 JSON 实现的**有意差异**，需在契约测试中显式断言（`lock().acquired === true`，且事务结束即释放）。
-- **不要**在 BEGIN IMMEDIATE 之外再套命名管道锁：两把锁会让 JSON/SQLite 的失败语义分叉。
+### 4.1 连接级调度（解决异步 hook 隔离）
+
+`DatabaseSync` 是同步 API，但 `await afterMutate` 会让出事件循环；若此时另一处代码用同一连接读取，就可能读到未提交事务。因此 Kernel 内部只有一个 `ConnectionGate`（promise 链互斥），**所有**数据库访问都经过它：
+
+```
+op = gate.run(async () => { ... })   // read / tx / checkpoint / project / lock 全部走这里
+tx: gate.run(async () => { BEGIN IMMEDIATE ... COMMIT })
+```
+
+规则：
+1. `tx()` 在整个事务期间（含异步 `afterMutate`）持有 gate，期间其他调用排队，**不会**用同一连接读未提交状态。
+2. `read()`、`checkpoint()`、`project()`、`lock()` 不允许绕过 gate 直接开 statement。
+3. gate 之外不持有任何连接级状态；gate 内抛错必须保证 `ROLLBACK`。
+4. 若将来引入第二个连接（只读连接），必须用 WAL + 独立 gate，不得复用同一 gate 假设。
+
+### 4.2 `lock()` 租约语义（与 JSON 统一）
+
+JSON Kernel：`lock()` 异步返回租约，调用方负责 `release()`。SQLite 保持相同的**形状**：
+
+```js
+lock(): Promise<{ acquired: true, release: async () => void }>
+```
+
+- 在 `tx()` 内部调用：返回「事务已持有」的租约，`release()` 是幂等 no-op（事务结束自动释放）。
+- 在 `tx()` 外部调用：经 gate 执行 `BEGIN IMMEDIATE`，返回租约；`release()` 执行 `COMMIT`（无写入时语义等同结束事务）。
+- 外部必须 `release()`，否则后续所有写入会阻塞到 `MEMORY_DB_BUSY`（契约测试显式覆盖）。
+- 不返回只有 `acquired` 的裸标记对象——形状与 JSON 一致，只是底层不是命名管道。
+
+### 4.3 统一的等待预算（替代 busy_timeout 5s + 80×50ms）
+
+只保留一套预算，总上限 **4 秒**：
+
+| 项 | 值 |
+|---|---|
+| 每次 `BEGIN IMMEDIATE` 的 `busy_timeout` | 100ms |
+| 重试次数 | 最多 40 次（40×100ms = 4s） |
+| 重试间隔 | 异步退避 50ms（不阻塞事件循环） |
+| 超时错误 | `MEMORY_DB_BUSY`（含 attempts、最后错误） |
+| COMMIT 失败 | `TXN_UNKNOWN`，**绝不重放** |
+
+`read()` 不加锁重试，遇到 `SQLITE_BUSY` 直接抛 `MEMORY_DB_BUSY`（读不应长时间阻塞）。
+
+### 4.4 checkpoint 与 runtime_state 的存储边界
+
+| 位置 | 职责 |
+|---|---|
+| `meta['kernel.checkpoint']` | **权威**快照：`{ state, digest, account, owner, at }`，digest 与 JSON Kernel 的 `digestOf` 完全一致 |
+| `runtime_state` | 仅**投影**：`state.<分区>` 的当前值，可随时重建 |
+| `read()` | 只读 checkpoint 并校验 digest；投影缺失/过期时**只标记** `projectionStale`，不在读路径修复 |
+| `checkpoint()` | 先写 checkpoint（权威），再写投影；投影失败不改变权威 |
+| `project()` | 只更新投影，绝不修改 checkpoint |
+| 修复 | `tx()` 或显式 repair 调用里重建投影 |
+
+因此删除 `runtime_state` 全部行后，`read()` 仍必须返回正确状态。
 
 ## 5. 共用契约测试
 
@@ -65,6 +117,9 @@ hooks.afterCommit ← 事务外（outbox 标记等）
 - S2-6 checkpoint 权威：删掉 `runtime_state` 投影 → `read()` 仍能从 checkpoint 恢复。
 - S2-7 no-op 投影：无变化的 tx 不重写投影文件/行。
 - S2-8 契约对齐：同一序列在两个 Kernel 上产出的**逻辑状态**（规范化 JSON）逐字节一致。
+- S2-9 连接隔离：A 在 `tx` 内进入异步 `afterMutate`（延时 300ms），并发调用 `read()` → 必须排队，读到的是提交前状态（A 未提交值不可见）。
+- S2-10 长时间持锁：外部 `lock()` 后不释放，另一进程 `tx` 在 4 秒内以 `MEMORY_DB_BUSY` 失败，而不是无限等待；释放后下一次写入成功。
+- S2-11 租约形状：两个 Kernel 的 `lock()` 都返回 `{ acquired: true, release() }`，且 `release()` 幂等。
 
 ## 6. 故障恢复矩阵
 
@@ -75,6 +130,7 @@ hooks.afterCommit ← 事务外（outbox 标记等）
 | checkpoint 已写、投影未写 | read 走 checkpoint，正确 | 同 |
 | COMMIT 前 SIGKILL | 旧状态 + 临时文件 | WAL 未提交，旧状态 |
 | 归档文件写完、DB 未写 | 文件在、索引缺 | 下次 `repair archives` 补 |
+| 归档文件写完、DB 事务失败后立即崩溃 | 文件在、无索引 | 复用 Adapter 的 `prepared→file_written→indexed→completed` 状态机 + `repairArchives()` 识别并按文件重建索引 |
 
 ## 7. 预计文件清单
 
