@@ -1,9 +1,16 @@
-# SQLite Storage Adapter · 实现说明 v3（阶段 2 · 第 1 步，第三轮审查后修订）
+# SQLite Storage Adapter · 实现说明 v4（阶段 2 · 第 1 步，最终审查后修订）
 
 > 分支：`impl/sqlite-adapter`
 > 设计依据：[`SQLITE_MIGRATION_DESIGN.md`](./SQLITE_MIGRATION_DESIGN.md) v6、[`schema.sql`](./schema.sql) v6
 > 边界：**只实现存储适配器**。未写迁移工具、未接线业务命令、未建生产库、未部署、未恢复桃桃、未改 `main`。
 
+## 0. v4 修订摘要（对应最终审查）
+
+| 审查项 | 修订 |
+|---|---|
+| P1 `markFileWritten()` 信任调用方 digest/count | 改为**始终由 Adapter 自己**读归档文件、对字节算 SHA-256、解析 events、校验条数等于 `archives.expected_count`；调用方传的 digest/count 一律忽略（第二个参数仅为兼容保留）；文件缺失 / JSON 非法 / 条数不符时状态保持 `prepared` |
+
+接口变化：`markFileWritten(name, opts)` 的 `opts` 不再参与任何判定（保留签名不破坏调用方）；`repairArchives()` 内部调用同步改为不带参数。
 ## 0. v3 修订摘要（对应第三轮审查）
 
 | 审查项 | 修订 |
@@ -77,7 +84,7 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 
 ## 5. 测试结果
 
-`node tests/sqlite-adapter.test.mjs`：**28/28 通过**（连跑 3 轮一致）。
+`node tests/sqlite-adapter.test.mjs`：**34/34 通过**（连跑 3 轮一致）。
 
 | 用例 | 覆盖 |
 |---|---|
@@ -109,6 +116,12 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 | Z | 文件 digest 按原始字节（非法 UTF-8 与 `crypto` 对 Buffer 的结果一致）；字节变化后归档完整性校验失败 |
 | AA | 失败标记原子化：第二条 UPDATE 失败时 `archives.status` 与 `archive_items.active` 一起回滚，并报告 `MARK_FAILED_FAILED` |
 | AB | `indexArchive` 核对热区 hash：篡改热区事件后拒绝建索引，`archive_events` 无残留、状态停在 `file_written`、热区保留 |
+| AC1 | 不传 digest/count，Adapter 自读文件并登记（count 来自实际文件） |
+| AC2 | 传入伪造 digest 不会进入数据库（库里是文件字节的 SHA-256） |
+| AC3 | 传入伪造 count 不能绕过实际条数检查（`ARCHIVE_COUNT_MISMATCH`，状态保持 `prepared`） |
+| AC4 | 文件缺失 → `ARCHIVE_FILE_MISSING`，状态保持 `prepared` |
+| AC5 | 文件不是合法 JSON → `ARCHIVE_FILE_INVALID`，状态保持 `prepared` |
+| AC6 | 登记后 `archives.digest` 等于原始 Buffer 的 SHA-256 |
 
 ## 6. 已知限制
 

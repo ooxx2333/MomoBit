@@ -497,24 +497,26 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
     });
   }
 
-  function markFileWritten(name, { digest, count } = {}) {
+  /**
+   * prepared → file_written（最终审查 P1：调用方参数不得作为可信依据）
+   * - 始终由 Adapter 自己读文件、对 Buffer 算 SHA-256、解析 events
+   * - 实际条数必须等于 archives.expected_count
+   * - 文件缺失 / JSON 非法 / 条数不符时状态保持 prepared
+   * - 第二个参数仅为兼容保留，digest/count 一律忽略
+   */
+  function markFileWritten(name, _ignored = {}) {
     const row = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
     if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
     if (!['prepared', 'file_written'].includes(row.status)) {
       throw storeError('ARCHIVE_BAD_STATE', `归档 ${name} 当前状态 ${row.status}，不能登记文件`, { status: row.status });
     }
-    let finalDigest = digest;
-    if (!finalDigest) {
-      const payload = readArchivePayload(row.path);
-      finalDigest = payload.digest;
-      if (count == null) count = payload.events.length;
-    }
-    if (count != null && Number(count) !== Number(row.expected_count)) {
-      throw storeError('ARCHIVE_COUNT_MISMATCH', `文件条数 ${count} ≠ 清单 ${row.expected_count}`, { expected: row.expected_count, actual: count });
+    const payload = readArchivePayload(row.path);
+    if (payload.events.length !== Number(row.expected_count)) {
+      throw storeError('ARCHIVE_COUNT_MISMATCH', `文件条数 ${payload.events.length} ≠ 清单 ${row.expected_count}`, { expected: Number(row.expected_count), actual: payload.events.length, archive: name });
     }
     return tx(db, () => {
-      db.prepare("UPDATE archives SET status = 'file_written', digest = ?, count = ?, updated_at = ? WHERE name = ?").run(finalDigest, count ?? row.expected_count, Date.now(), name);
-      return { name, status: 'file_written' };
+      db.prepare("UPDATE archives SET status = 'file_written', digest = ?, count = ?, updated_at = ? WHERE name = ?").run(payload.digest, payload.events.length, Date.now(), name);
+      return { name, status: 'file_written', digest: payload.digest, count: payload.events.length };
     });
   }
 

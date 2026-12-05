@@ -405,6 +405,65 @@ test('AB indexArchive 核对热区事件 hash，篡改后拒绝建索引', () =>
   assert.ok(store.getEvent(r.id), '热区事件必须保留');
 });
 
+
+// ==== 最终审查 AC：markFileWritten 不信任调用方传入的 digest/count ====
+
+test('AC1 不传 digest/count，Adapter 自读文件并登记', () => {
+  const r = store.record('observed', { text: 'AC1 自读' }, { text: 'AC1 自读' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name);
+  const row = store.db.prepare('SELECT status, count FROM archives WHERE name = ?').get(arc.name);
+  assert.equal(row.status, 'file_written');
+  assert.equal(Number(row.count), 1);
+});
+
+test('AC2 调用方伪造 digest 不会进入数据库', () => {
+  const r = store.record('observed', { text: 'AC2 伪 digest' }, { text: 'AC2 伪 digest' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  const file = writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, { digest: 'deadbeef', count: 1 });
+  const actual = sha256Buffer(fs.readFileSync(file));
+  const row = store.db.prepare('SELECT digest FROM archives WHERE name = ?').get(arc.name);
+  assert.equal(row.digest, actual);
+  assert.notEqual(row.digest, 'deadbeef');
+});
+
+test('AC3 伪造 count 不能绕过实际条数检查', () => {
+  const ids = [0, 1, 2].map((i) => store.record('observed', { text: `AC3 ${i}` }, { text: `AC3 ${i}` }).id);
+  const arc = store.beginArchive({ ids });
+  writeArchive(arc, ids.slice(0, 2).map((id) => ({ ...store.getEvent(id), hash: null })));
+  assert.throws(() => store.markFileWritten(arc.name, { count: 3 }), (e) => e.code === 'ARCHIVE_COUNT_MISMATCH');
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'prepared');
+});
+
+test('AC4 文件缺失时状态保持 prepared', () => {
+  const r = store.record('observed', { text: 'AC4 缺文件' }, { text: 'AC4 缺文件' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  assert.throws(() => store.markFileWritten(arc.name), (e) => e.code === 'ARCHIVE_FILE_MISSING');
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'prepared');
+});
+
+test('AC5 文件不是合法 JSON 时状态保持 prepared', () => {
+  const r = store.record('observed', { text: 'AC5 坏 JSON' }, { text: 'AC5 坏 JSON' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  const full = path.join(arcDir, arc.path);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, 'not json at all');
+  assert.throws(() => store.markFileWritten(arc.name), (e) => e.code === 'ARCHIVE_FILE_INVALID');
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'prepared');
+});
+
+test('AC6 登记后数据库 digest 等于原始 Buffer 的 SHA-256', () => {
+  const r = store.record('observed', { text: 'AC6 digest' }, { text: 'AC6 digest' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  const file = writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name);
+  const expected = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const row = store.db.prepare('SELECT digest, count FROM archives WHERE name = ?').get(arc.name);
+  assert.equal(row.digest, expected);
+  assert.equal(Number(row.count), 1);
+});
 store.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
