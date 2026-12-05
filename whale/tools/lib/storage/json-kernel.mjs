@@ -26,11 +26,23 @@ export function digestOf(state) {
   return crypto.createHash('sha256').update(JSON.stringify(state)).digest('hex')
 }
 
+// 与 life-persistence.mjs 的 atomicWriteJson 逐项对齐：
+// 末尾 '\n'、0600 权限、fsync、tmp + rename、失败清理 tmp。
 function atomicJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
-  fs.writeFileSync(tmp, JSON.stringify(value), 'utf8')
-  fs.renameSync(tmp, file)
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`
+  try {
+    const fd = fs.openSync(tmp, 'w', 0o600)
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value) + '\n')
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmp, file)
+  } finally {
+    fs.rmSync(tmp, { force: true })
+  }
 }
 
 function readJson(file) {
@@ -52,14 +64,23 @@ export function createJsonKernel(opts) {
   const kernel = {
     // K1
     read: async () => readState(),
-    // K2
-    async tx(mutator, { afterCommit = null, afterMutate = null, projectionOptional = false } = {}) {
-      let release
-      try {
-        release = await acquireProcessLock(file)
-      } catch (e) {
-        throw e
+    // K2 —— 事务协调。锁重试与 life-store 一致：80 次、每次 50ms，
+    // 每次重试前调用 checkOperation（业务预算检查），失败沿用原错误。
+    async tx(mutator, { afterCommit = null, afterMutate = null, projectionOptional = false, checkOperation = null } = {}) {
+      let release = null
+      let lastError = null
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 50))
+        if (checkOperation) checkOperation()
+        try {
+          release = await acquireProcessLock(file)
+          lastError = null
+          break
+        } catch (e) {
+          lastError = e
+        }
       }
+      if (!release) throw lastError ?? new Error('LOCK_UNAVAILABLE')
       try {
         const state = readState()
         const before = JSON.stringify(state)
@@ -88,13 +109,13 @@ export function createJsonKernel(opts) {
     },
     // K3–K5
     now, id, str,
-    // K6
+    // K6 —— 与 life-store 的归档写入逐字节一致：同一 atomicJson（末尾 \n），
+    // digest 对**文件原始字节**计算（等于 life-archive.archiveDigest）。
     async archiveWrite(name, payload) {
       const target = path.join(dir, 'archive', String(name))
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      const body = JSON.stringify(payload)
-      fs.writeFileSync(target, body, 'utf8')
-      return { name: String(name), path: target, digest: crypto.createHash('sha256').update(body).digest('hex'), count: payload?.events?.length ?? 0 }
+      atomicJson(target, payload)
+      const raw = fs.readFileSync(target, 'utf8')
+      return { name: String(name), path: target, digest: crypto.createHash('sha256').update(raw).digest('hex'), count: payload?.events?.length ?? 0 }
     },
     // K7
     async archiveRead(name) {
