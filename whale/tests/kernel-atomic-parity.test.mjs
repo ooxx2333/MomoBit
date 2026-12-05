@@ -139,7 +139,7 @@ await assert.rejects(() => kernel.tx(s => s, { checkOperation: () => { throw err
   try {
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), revision: authoritative - 1 }) + '\n')
     await assert.rejects(() => noop(false), /EACCES/, 'PROJECTION_FAILURE_NOT_THROWN')
-    assert.doesNotReject(() => noop(true), 'PROJECTION_OPTIONAL_NOT_TOLERATED')
+    await assert.doesNotReject(() => noop(true), 'PROJECTION_OPTIONAL_NOT_TOLERATED')
   } finally {
     fs.renameSync = origRename
     await noop()
