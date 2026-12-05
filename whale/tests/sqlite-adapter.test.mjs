@@ -464,6 +464,22 @@ test('AC6 登记后数据库 digest 等于原始 Buffer 的 SHA-256', () => {
   assert.equal(row.digest, expected);
   assert.equal(Number(row.count), 1);
 });
+
+test('AD store.fileDigest 与 hash.mjs 同算法（字节级，含非法 UTF-8）', () => {
+  const buf = Buffer.from('AD 原始字节 digest');
+  const expected = createHash('sha256').update(buf).digest('hex');
+  assert.equal(store.fileDigest(buf), expected, 'store.fileDigest 必须是字节级 SHA-256');
+  assert.equal(store.fileDigest(buf), fileDigest(buf), '必须与 hash.mjs 的 fileDigest 一致');
+
+  // 非法 UTF-8：旧实现 buf.toString('utf8') 会替换成 U+FFFD，digest 必然不同
+  const bad = Buffer.from([0xff, 0xfe, 0x00, 0x9c, 0x80, 0x41]);
+  const badExpected = createHash('sha256').update(bad).digest('hex');
+  assert.equal(store.fileDigest(bad), badExpected);
+  assert.equal(store.fileDigest(bad), fileDigest(bad), '非法 UTF-8 下也必须与 hash.mjs 一致');
+
+  // Uint8Array 行为明确：按底层字节计算
+  assert.equal(store.fileDigest(new Uint8Array(bad)), badExpected);
+});
 store.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

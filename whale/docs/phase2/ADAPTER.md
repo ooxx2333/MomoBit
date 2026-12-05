@@ -1,9 +1,15 @@
-# SQLite Storage Adapter · 实现说明 v4（阶段 2 · 第 1 步，最终审查后修订）
+# SQLite Storage Adapter · 实现说明 v5（阶段 2 · 第 1 步，接口一致性修复后）
 
 > 分支：`impl/sqlite-adapter`
 > 设计依据：[`SQLITE_MIGRATION_DESIGN.md`](./SQLITE_MIGRATION_DESIGN.md) v6、[`schema.sql`](./schema.sql) v6
 > 边界：**只实现存储适配器**。未写迁移工具、未接线业务命令、未建生产库、未部署、未恢复桃桃、未改 `main`。
 
+## 0. v5 修订摘要（对应接口一致性审查）
+
+| 审查项 | 修订 |
+|---|---|
+| `store.fileDigest()` 仍做 `buf.toString('utf8')` | 改为直接委托 `hash.mjs` 的字节级 `fileDigest(buf)`；`sha256Hex` import 已清理（无其他用途）。`store.fileDigest` 与内部校验走同一算法，传入 `Buffer` / `Uint8Array` 都按原始字节计算 |
+| §4 对 `markFileWritten` 的描述是旧语义 | 改为「调用方传入的 digest/count 一律忽略」，与 v4 实现一致 |
 ## 0. v4 修订摘要（对应最终审查）
 
 | 审查项 | 修订 |
@@ -68,7 +74,7 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 `prepared → file_written → indexed → completed`，另有 `failed`。
 
 - `beginArchive({ids})`：事务内读热区、逐条核 hash、写 `archives`（`ids_digest`、唯一 `path`）+ `archive_items` 清单（`active=1`）。
-- `markFileWritten(name, {digest?, count?})`：不传 digest 时由 Adapter 读文件字节算出；校验条数。
+- `markFileWritten(name, _ignored?)`：**调用方传入的 digest/count 一律忽略**（仅为兼容保留签名），Adapter 始终自己读归档文件、对原始字节算 SHA-256、解析 events 并校验条数 == `archives.expected_count`；任何一项失败都不推进状态。
 - `verifyArchive(name,{requireDigest})`：**唯一校验入口**——文件存在 → 字节 digest ↔ `archives.digest` → 条数 ↔ `expected_count` → ID 集合 ↔ 清单 → 逐条 hash → `ids_digest`。
 - `indexArchive(name)`：按清单写 `archive_events` → `indexed`。
 - `completeArchive(name)`：先 `verifyArchive(requireDigest)`，再在同一事务里比对索引 ↔ 清单，删热区 + `active=0` + `completed`。
@@ -84,7 +90,7 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 
 ## 5. 测试结果
 
-`node tests/sqlite-adapter.test.mjs`：**34/34 通过**（连跑 3 轮一致）。
+`node tests/sqlite-adapter.test.mjs`：**35/35 通过**（连跑 3 轮一致）。
 
 | 用例 | 覆盖 |
 |---|---|
@@ -122,6 +128,7 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 | AC4 | 文件缺失 → `ARCHIVE_FILE_MISSING`，状态保持 `prepared` |
 | AC5 | 文件不是合法 JSON → `ARCHIVE_FILE_INVALID`，状态保持 `prepared` |
 | AC6 | 登记后 `archives.digest` 等于原始 Buffer 的 SHA-256 |
+| AD | `store.fileDigest()` 与 `hash.mjs` 的 `fileDigest()` 同算法：普通 Buffer、非法 UTF-8 Buffer、`Uint8Array` 三种输入都等于 Node `crypto` 对原始字节的 SHA-256 |
 
 ## 6. 已知限制
 

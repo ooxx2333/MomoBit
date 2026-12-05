@@ -27,7 +27,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { canonicalJson, eventHash, fileDigest, idsDigest, resolveEventHash, sha256Hex } from './hash.mjs';
+import { canonicalJson, eventHash, fileDigest, idsDigest, resolveEventHash } from './hash.mjs';
 
 const SCHEMA_PATH = fileURLToPath(new URL('../../../docs/phase2/schema.sql', import.meta.url));
 
@@ -676,7 +676,8 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
     beginArchive, markFileWritten, manifest, verifyAgainstManifest, verifyArchive,
     indexArchive, completeArchive, repairArchives,
     stats,
-    fileDigest: (buf) => sha256Hex(buf.toString('utf8')),
+    // 最终审查：公开接口必须与 hash.mjs 的字节级算法一致，禁止 utf8 往返。
+    fileDigest: (buf) => fileDigest(buf),
     close: () => db.close(),
   };
 }
