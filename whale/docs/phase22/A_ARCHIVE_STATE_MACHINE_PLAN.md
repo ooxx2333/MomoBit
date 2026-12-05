@@ -98,14 +98,14 @@ migrateArchiveId(db):
   catch e: throw e                        // BEGIN 即 busy：无事务可回滚 → 交给 initWithRetry 重试，不 close
   try:
     cols = db.prepare("PRAGMA table_info(archives)").all()
-    if !cols.includes('archive_id'):
+    if !cols.some(c => c.name === 'archive_id'):
         db.exec('ALTER TABLE archives ADD COLUMN archive_id TEXT')
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_archives_fp_archive_id ...')
     db.exec('COMMIT')
   catch e:
     try { db.exec('ROLLBACK') } catch {}  // 尽力回滚
     if isBusy(e): throw e                 // busy 族：不 close，按预算重试
-    db.close()                            // 确定性失败：best-effort close 后再抛
+    try { db.close() } catch {}           // 确定性失败：best-effort close 后再抛
     throw KERNEL_INIT_FAILED(stage='migration', causeCode=e.code)
 ```
 
@@ -161,7 +161,7 @@ archivePrepare({ archiveId?, ids, name?, fromAt?, toAt? })
 3. 确定 `archiveId` 与命中行：
    - 有 ID → 3a 查询（§2.4 排序）；无 ID → 指纹查询（§2.4）。
 4. 命中判定（§2.4）：completed 幂等/冲突；prepared/file_written/indexed 一致性；failed → 5。
-5. **failed 重试**：旧行保留（`status='failed'`、name/path 不变），新 attempt 用新 name；`attempt = count(SELECT 1 FROM archives WHERE fp=? AND archive_id=?)+1`（含 failed 行；派生值，不写库）。
+5. **failed 重试**：旧行保留（`status='failed'`、name/path 不变），新 attempt 用新 name；`attempt = (SELECT count(*) FROM archives WHERE fp=? AND archive_id=?)+1`（含 failed 行；派生值，不写库）。
 6. 名称冲突检查（新 attempt 分支）：`SELECT 1 FROM archives WHERE name=?` → 命中则 `ARCHIVE_NAME_TAKEN`（跨 fp 亦报，因 name 全局 PK）。legacy 行不参与。
 7. `BEGIN IMMEDIATE`（`begin(deadline,'archive-prepare')`）。
 8. 重新按 §2.4 查询（事务内二次确认，防并发窗口）。
