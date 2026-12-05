@@ -65,7 +65,7 @@
 | 写入 | 归属 | 规则 |
 | --- | --- | --- |
 | `events` / `mirrors` 行 | SQLite 事务 | `BEGIN IMMEDIATE`；事件插入 + 账本 `pending` 同一事务；账本 `completed` 只在文件写成功后提交 |
-| 文件投影（diary/tasks/style/owner） | 跨存储 | **只允许幂等追加**，每行带 `<!-- ev:<eventId> -->`；写入前查标记，已有则视为成功（不重复追加） |
+| 文件投影 | 跨存储 | **协议见 §7（唯一权威定义）**：事件型 = 幂等追加；汇总型 = 从库整文件重建。两类不可混用 |
 | 报告结果 | 调用方 | 事务失败 → 必须返回失败（**不得**因文件已写而报成功）；抛 `MEMORY_MIRROR_FAILED` 语义保留 |
 
 恢复协议：
@@ -90,7 +90,7 @@
 检索策略（覆盖热区 + 历史归档，四层）：
 
 1. 查询长度 ≥ 3 字 → 先 `events_fts MATCH`（热区，trigram 子串），再 `archive_fts MATCH`（归档索引）；两路结果按 `at` 合并。
-2. 查询长度 < 3 字 → 对 `events` 与 `archive_events` 各做 `LIKE '%q%'`（限量后扫描）。
+2. 查询长度 < 3 字 → 对 `events` 与 `archive_events` 各做 `LIKE '%q%'`，但**必须先限定扫描范围再限量**（见 §12「短查询边界」）：按 `at` 倒序分页扫描，每侧默认最多扫 2000 行；结果按 `at DESC, id DESC` 合并；任一侧被截断时返回 `truncated: true`，**不允许静默遗漏**。
 3. 明确标签/人名/BV 号 → `event_keywords`（精确匹配，不依赖分词）。
 4. 命中归档 → 用 `archive_name` 读原始 `archive/*.json`，**校验 digest** 后返回完整事件；校验失败明确报错，不返回残缺内容。
 
@@ -104,7 +104,29 @@
 - 溢出时把完整事件写 `archive/*.json`（登记 digest），**同时**把检索所需的最小字段写入 `archive_events` + `archive_fts`，并从 `events` 删除该行（FTS 触发器同步清理）；
 - `allEvents()` 读热区 + 归档索引 + 文件校验（沿用阶段 1.1 的 digest 语义）。
 
-这样「历史记忆可搜、载荷不膨胀」。归档索引体积 ≈ 文本本身（trigram 后 3–4 倍），仍远小于把 `data` 整块入库。
+这样「历史记忆可搜、载荷不膨胀」。归档索引 ≈ 文本本身（`text` + `title` 两列，trigram 后约 3–4 倍于这两列的字数，需实测确认，见 §12），仍远小于把 `data` 整块入库。
+
+### 4.4.1 归档状态机与崩溃恢复（`repair archives`）
+
+归档是「文件 + 库」两处写，必须可判定、可恢复。每次归档是一条 `archives` 记录，状态推进：
+
+| 状态 | 含义 | 崩溃后恢复动作 |
+| --- | --- | --- |
+| `prepared` | 已登记任务，文件未写 | 无文件 → 直接删除该任务（热区事件没动，零损失） |
+| `file_written` | 归档文件已落盘并登记 digest，索引未写 | 校验文件 digest → 用文件内容重建 `archive_events` → 推进到 `completed` |
+| `indexed` | 索引已写，热区未删 | 校验索引与文件条目集合一致 → **同一事务内**删除热区事件 + 置 `completed` |
+| `completed` | 热区已删、索引齐全 | 校验 `archive_events` 条数 = `expected_count`；文件缺失/digest 不符 → 报 `ARCHIVE_PAYLOAD_MISSING` / `ARCHIVE_DIGEST_MISMATCH`，不删任何东西 |
+| `failed` | 归档失败 | 只报告；**绝不删除热区事件**；可重试 |
+
+不变式：
+
+1. **删除热区事件与置 `completed` 必须在同一个事务里**，不存在「删了但没标完成」的中间态；反之亦然。
+2. `repair archives` 可在任意状态安全重跑（幂等）：重复索引 `INSERT OR IGNORE archive_events`，重复删除 `DELETE ... WHERE id IN (...)` 本就幂等。
+3. **任何情况下都不能因为归档失败而丢弃热区原始事件**——归档把热区事件删掉的前提是「文件已落盘且 digest 已校验」。
+4. 孤立归档文件（有文件、无 `archives` 记录）→ 补一条 `file_written` 记录后走正常恢复，不静默删除。
+5. 索引缺失载荷（`archive_events` 有、文件无）→ 报错并保留索引，供人工/重导出处理；不假装成功。
+
+`repair archives` 输出四类清单：`recovered`（已恢复）、`still_pending`（未能恢复，附原因）、`orphan_files`（孤立文件）、`errors`（digest/载荷错误）。
 
 ### 4.5 持久性（评审问题 5）
 
@@ -201,6 +223,34 @@ const got = {
 
 **共同底线**：投影失败只影响派生文件，**不影响已提交的库内记忆**；投影永远是「可再生」的，权威永远在库。
 
+### 7.1 `growth/style.md` 的分区（唯一需要「两类混用」的文件）
+
+`style.md` 同时承载两种内容，必须在文件里物理分区，重建时只碰汇总区：
+
+```markdown
+# 表达习惯
+
+<!-- summary:start -->
+## 汇总（自动重建，勿手改）
+（从 style_notes 里按主题聚合的当前表达习惯；每次 rebuild 整段替换）
+<!-- summary:end -->
+
+<!-- events:start -->
+## 学习记录（只追加）
+- 2026-12-04 主人说「别用感叹号」 <!-- ev:9f0c… -->
+- 2026-12-04 我记住「少用颜文字」 <!-- ev:3ab1… -->
+<!-- events:end -->
+```
+
+规则：
+
+1. 汇总区 = `<!-- summary:start -->` 到 `<!-- summary:end -->` 之间，重建时**整段替换**，区外的追加行原样保留。
+2. 追加区 = `<!-- events:start -->` 之后，只按 eventId 幂等追加，**永不重写历史行**。
+3. 重建是「读文件 → 保留 events 区 → 替换 summary 区 → `.tmp` → 原子 rename」，因此任何一次重建都不会丢学习记录。
+4. 两个区缺失时（旧文件/手改坏）→ 按上述骨架补齐，旧内容并入 events 区并标注 `<!-- migrated -->`，不删除原文。
+5. `rebuild-projections` 对 `style.md` 也必须走这条路径，不能简单整文件覆盖。
+
+
 | .md | 权威 | 失败策略 |
 | --- | --- | --- |
 | `memory/state.md` | `meta`/`runtime_state` | 汇总型：重建失败记 `projectionError` |
@@ -287,7 +337,8 @@ modelProvider, modelName, storage, transcribe, asrModel
 | 镜像缺失 | `repair`：`LEFT JOIN mirrors` 找无账本事件 + 扫文件标记；幂等补写 |
 | 账本与文件不一致 | 见 §4.2 的四条规则；报告 `MIRROR_FILE_MISSING` 等明确码 |
 | 归档 digest 不匹配 | 明确失败并列文件名，不跳过 |
-| 投影损坏 | 从库重建投影（`memory rebuild-projections`） |
+| 归档状态机未完成 | `repair archives`（§4.4.1）：按 `prepared/file_written/indexed/completed` 四态恢复，孤立文件补登记，索引缺载荷报错 |
+| 投影损坏 | 从库重建投影（`memory rebuild-projections`）；`growth/style.md` 走 §7.1 分区重建，保留追加区 |
 
 ---
 
@@ -309,6 +360,10 @@ modelProvider, modelName, storage, transcribe, asrModel
 | L | 投影两类协议：事件型重复执行不产生重复行；汇总型（owner/state/identity）修正/撤回后整文件重建正确，`.tmp` 失败不破坏旧文件 |
 | M | 新连接 PRAGMA 契约：`journal_mode=wal`、`synchronous=2`、`foreign_keys=1`、`busy_timeout=5000` 读回断言 |
 | N | 标题可选：无标题事件迁移成功；有标题事件可被 `title` 检索命中；`data` 原样不变 |
+| O | 归档崩溃恢复：在 `prepared` / `file_written` / `indexed` / `completed` 四个状态分别强杀后重启，`repair archives` 都能判定并恢复；孤立归档文件能被补登记；`failed` 状态下热区事件一条不少 |
+| P | 归档恢复幂等：同一 `repair archives` 连跑三次，`archive_events` 行数、热区行数、文件数均不增不减 |
+| Q | 短查询边界：>2000 行时 2 字查询返回 `truncated:true`（不静默）；缩小窗口后能找回；结果按 `at DESC, id DESC` 稳定排序 |
+| R | `growth/style.md` 分区：汇总重建后追加区逐行保留（含 `<!-- ev:… -->` 标记），重跑重建不产生重复行 |
 
 ---
 
@@ -318,14 +373,25 @@ modelProvider, modelName, storage, transcribe, asrModel
 | --- | --- |
 | `node:sqlite` 仍标 experimental | adapter 隔离；升级前跑契约测试 |
 | 同步 API 在长查询时阻塞事件循环 | 长查询分段/限量；不在写事务内做 IO |
-| trigram 索引体积（约为原文 3–4 倍） | 只索引 `text`；归档事件不入 FTS |
+| trigram 索引体积 | **两套 FTS（热区 `events_fts`、归档 `archive_fts`），都索引 `text + title`**；原始 `data` 不入 FTS。当前只有 trigram 选择性实测，体积要按真实归档样本单独测（见下方未决） |
 | Windows 杀软/文件锁 | `busy_timeout` + 有上限退避；文档注明排除目录 |
 | 双写期分叉 | 六项指标每日巡检；不一致立即停用 sqlite |
+| 归档崩溃窗口 | 状态机 `prepared→file_written→indexed→completed` + `repair archives`（§4.4.1）；四态都可确定并恢复；`failed` 绝不删除热区事件 |
 
-**仍未定（评审可再拍）**：FTS 是否对 `data` 里的标题也建索引（体积换召回）。
+### 12.1 短查询边界（< 3 字，对应 §4.3 第 2 条）
+
+- **结果上限与扫描上限是两件事**：`LIMIT` 只限制返回行数，不代表数据库只扫了这么多行。
+- 扫描：按 `at DESC` 分批取候选（每批 500 行），热区与归档**各最多 2000 行**；达到结果上限（默认 100）即停。
+- 排序：两路合并后统一 `ORDER BY at DESC, id DESC`，近的在前，与 trigram 路径一致。
+- 截断：任一侧扫满 2000 行仍有未扫候选 → 返回 `truncated: true`，并标明是哪一侧、已扫行数；调用方可扩大窗口重查。**不允许把「没扫到」静默当成「不存在」**。
+- 已知取舍：超过 2000 行的 2 字查询可能漏，但一定是显式 `truncated`；≥3 字走 trigram，不受此限。
+
+**仍未定（评审可再拍）**：归档 FTS 的真实体积与写入成本，需在实现阶段用真实归档样本测量；若超预算，降级方案是归档只索引 `text`，标题改由 `event_keywords` 行承担。
 
 ---
 
 ## 13. 交付说明
 
-本文件 + `schema.sql` + `REVIEW-ROUND1.md` 是唯一产出：**无实现代码、无迁移脚本、无 adapter、无数据库文件、未改生产、未恢复桃桃**。
+本文件 + `schema.sql` + `REVIEW-ROUND1.md` / `REVIEW-ROUND2.md` / `REVIEW-ROUND3.md` 是唯一产出：**无实现代码、无迁移脚本、无 adapter、无数据库文件、未改生产、未恢复桃桃**。
+
+版本：v4（对应 `REVIEW-ROUND3.md`）。与 v3 的差异只有五处：§4.4.1 归档状态机与 `repair archives`、§7/§4.2 投影协议合并为单一定义（§7.1 定 `style.md` 分区）、§12 检索风险描述按两套 FTS 纠正、§12.1 短查询扫描边界与排序、§11 新增 O–R 四个归档/投影/短查询用例。

@@ -106,16 +106,29 @@ CREATE TRIGGER IF NOT EXISTS trg_archive_ad AFTER DELETE ON archive_events BEGIN
   INSERT INTO archive_fts(archive_fts, rowid, text, title) VALUES ('delete', old.rowid, old.text, old.title);
 END;
 
+-- ── 归档任务 + 归档元数据（状态机，崩溃可恢复） ──────────────
+-- 状态：prepared → file_written → indexed → completed（failed 为终态，可重试）
+-- 不变式：
+--   1) 只有 completed 才允许「热区事件已删除」；
+--   2) 删除热区事件与置 completed 必须在同一个事务里；
+--   3) failed 绝不删除任何热区事件。
 CREATE TABLE IF NOT EXISTS archives (
-  name       TEXT PRIMARY KEY,
-  fp         TEXT NOT NULL,
-  count      INTEGER NOT NULL,
-  from_at    INTEGER,
-  to_at      INTEGER,
-  digest     TEXT NOT NULL,
-  path       TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  name           TEXT PRIMARY KEY,
+  fp             TEXT NOT NULL,
+  status         TEXT NOT NULL CHECK (status IN ('prepared','file_written','indexed','completed','failed')),
+  expected_count INTEGER NOT NULL DEFAULT 0,
+  indexed_count  INTEGER NOT NULL DEFAULT 0,
+  count          INTEGER,
+  from_at        INTEGER,
+  to_at          INTEGER,
+  digest         TEXT,
+  path           TEXT,
+  error          TEXT,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  completed_at   INTEGER
 );
+CREATE INDEX IF NOT EXISTS ix_archives_fp_status ON archives(fp, status);
 
 -- 明确标签/人名/BV 号（精确匹配，不依赖分词）
 CREATE TABLE IF NOT EXISTS event_keywords (
