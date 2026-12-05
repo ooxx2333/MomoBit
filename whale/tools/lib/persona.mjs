@@ -14,6 +14,14 @@ import { HOME, personaPath } from './paths.mjs'
 
 /** 核心人格文件（唯一来源）。 */
 export const CORE_PATH = personaPath
+/**
+ * 核心人格的**当次**解析路径：允许进程内切换 BILI_WHALE_PERSONA（测试/多路径场景）。
+ * 缓存与读取都用它，避免不同路径之间错误复用。
+ */
+export function corePath() {
+  const override = process.env.BILI_WHALE_PERSONA
+  return override ? path.resolve(override) : CORE_PATH
+}
 /** 场景切片目录。 */
 export const SLICE_DIR = path.join(HOME, '.bili-ai', 'personas')
 /** 仓库根（whale/tools/lib → ../..）。 */
@@ -49,8 +57,9 @@ export function legacyPersonas() {
 }
 
 export function loadCore() {
-  const text = read(CORE_PATH)
-  return { path: CORE_PATH, text, exists: !!text.trim(), sha256: text ? sha(text) : '', bytes: text.length }
+  const file = corePath()
+  const text = read(file)
+  return { path: file, text, exists: !!text.trim(), sha256: text ? sha(text) : '', bytes: text.length }
 }
 
 /** 核心人格缺失时抛错（明确失败，而不是拿旧文件顶替）。 */
@@ -59,8 +68,8 @@ export function requireCore() {
   if (!core.exists) {
     throw new PersonaError(
       'PERSONA_MISSING',
-      '核心人格文件不存在或为空：' + CORE_PATH + '（请恢复该文件；旧版 feishu/persona.md 不会自动顶上，可用 `memory persona migrate` 显式迁移）',
-      { path: CORE_PATH },
+      '核心人格文件不存在或为空：' + core.path + '（请恢复该文件；旧版 feishu/persona.md 不会自动顶上，可用 `memory persona migrate` 显式迁移）',
+      { path: core.path },
     )
   }
   return core
@@ -89,7 +98,7 @@ export function loadPersona({ scene = 'bili', allowLegacy = false } = {}) {
   } else if (allowLegacy && scene === 'feishu') {
     const old = legacyPersonas().find((p) => p.exists)
     if (!old) {
-      throw new PersonaError('PERSONA_MISSING', '核心人格缺失，且没有可用的旧版 feishu/persona.md：' + CORE_PATH, { path: CORE_PATH })
+      throw new PersonaError('PERSONA_MISSING', '核心人格缺失，且没有可用的旧版 feishu/persona.md：' + core.path, { path: core.path })
     }
     parts.push(read(old.path).trim())
     legacy = true
@@ -97,8 +106,8 @@ export function loadPersona({ scene = 'bili', allowLegacy = false } = {}) {
   } else {
     throw new PersonaError(
       'PERSONA_MISSING',
-      '核心人格文件不存在或为空：' + CORE_PATH + '（旧版 feishu/persona.md 不会自动回退）',
-      { path: CORE_PATH },
+      '核心人格文件不存在或为空：' + core.path + '（旧版 feishu/persona.md 不会自动回退）',
+      { path: core.path },
     )
   }
   if (slice.exists) parts.push(slice.text.trim())
@@ -118,39 +127,57 @@ export function loadPersona({ scene = 'bili', allowLegacy = false } = {}) {
  * 不覆盖已有核心；不删除旧文件；返回备份路径。
  */
 export function migrateLegacyPersona() {
+  const target = corePath()
   const core = loadCore()
-  if (core.exists) return { migrated: false, reason: 'core-exists', path: CORE_PATH }
+  if (core.exists) return { migrated: false, reason: 'core-exists', path: target }
   const legacy = legacyPersonas().find((p) => p.exists)
   if (!legacy) return { migrated: false, reason: 'no-legacy' }
   const text = read(legacy.path)
   if (!text.trim()) return { migrated: false, reason: 'legacy-empty' }
-  fs.mkdirSync(path.dirname(CORE_PATH), { recursive: true })
-  const backup = CORE_PATH + '.bak-' + Date.now()
-  if (fs.existsSync(CORE_PATH)) fs.copyFileSync(CORE_PATH, backup)
-  fs.writeFileSync(CORE_PATH, text, 'utf8')
-  return { migrated: true, from: legacy.path, path: CORE_PATH, backup: fs.existsSync(backup) ? backup : '' }
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  const backup = target + '.bak-' + Date.now()
+  if (fs.existsSync(target)) fs.copyFileSync(target, backup)
+  fs.writeFileSync(target, text, 'utf8')
+  return { migrated: true, from: legacy.path, path: target, backup: fs.existsSync(backup) ? backup : '' }
 }
 
 /**
  * 带缓存的取人格（阶段 1.1 修复）：同一份文件在 mtime+size 不变时只真正读一次。
+ * 缓存按「解析后的核心路径 + scene」隔离：不同账号/HOME/`BILI_WHALE_PERSONA` 不会错误复用。
  * 缺失核心人格时抛 PersonaError(PERSONA_MISSING) —— 所有投递子路径都走这里，不再有旁路。
  */
-let personaCache = { sig: '', text: '' }
+const personaCache = new Map()
+const PERSONA_CACHE_MAX = 16
+
 export function loadPersonaCached({ scene = 'bili' } = {}) {
+  const file = corePath()
+  const key = file + '|' + scene
+  const sliceFile = path.join(SLICE_DIR, String(scene) + '.md')
   let sig = ''
   try {
-    const st = fs.statSync(CORE_PATH)
-    sig = st.mtimeMs + ':' + st.size
+    const st = fs.statSync(file)
+    const sl = fs.existsSync(sliceFile) ? fs.statSync(sliceFile) : null
+    sig = st.mtimeMs + ':' + st.size + '|' + (sl ? sl.mtimeMs + ':' + sl.size : 'none')
   } catch { sig = '' }
-  if (sig && personaCache.sig === sig && personaCache.scene === scene) return personaCache.text
+  const hit = personaCache.get(key)
+  if (sig && hit && hit.sig === sig) return hit.text
   const loaded = loadPersona({ scene })
-  personaCache = { sig, scene, text: loaded.text }
+  personaCache.set(key, { sig, text: loaded.text })
+  if (personaCache.size > PERSONA_CACHE_MAX) {
+    const oldest = personaCache.keys().next().value
+    personaCache.delete(oldest)
+  }
   return loaded.text
+}
+
+/** 缓存诊断（测试/体检用）。 */
+export function personaCacheInfo() {
+  return { size: personaCache.size, keys: [...personaCache.keys()] }
 }
 
 /** 清缓存（测试用：模拟文件变化）。 */
 export function resetPersonaCache() {
-  personaCache = { sig: '', scene: '', text: '' }
+  personaCache.clear()
 }
 
 /** 人格体检：给 `memory persona` 用。 */

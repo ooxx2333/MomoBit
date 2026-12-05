@@ -271,16 +271,63 @@ export function applyMirror(snapshot) {
 }
 
 /**
+ * 从事件库重建账本条目（不直接落盘；调用方决定写不写）。
+ * 分类必须完整：可恢复 / 已镜像 / 失败 / 无记忆类型（不可恢复）/ 窗口外，一样都不能静默丢。
+ */
+function rebuildFromEvents(store, sinceDays, dry) {
+  const days = Math.max(1, Number(sinceDays) || 7)
+  const since = Date.now() - days * 86400000
+  let events = []
+  try {
+    events = store.search('', { limit: 5000, archives: true }) || []
+  } catch (e) {
+    const err = new Error('重建账本失败：读不到事件库（' + e.message + '）——拒绝把账本重建为空')
+    err.code = 'MEMORY_REBUILD_NO_STORE'
+    throw err
+  }
+  const out = {
+    events: events.length, memory: 0, completed: [], alreadyMirrored: [], failed: [],
+    ignored: [], outOfWindow: [], entries: {}, windowDays: days, dry: !!dry,
+  }
+  for (const ev of events) {
+    const kind = ev?.data?.memoryKind
+    if (!ev?.id || !kind) { out.ignored.push(ev?.id || '(no-id)'); continue }
+    if (Number(ev.at) < since) { out.outOfWindow.push(ev.id); continue }
+    out.memory++
+    const snap = { eventId: ev.id, kind, text: String(ev.text || ''), data: ev.data || {}, target: targetOf(kind) }
+    if (dry) { out.completed.push(ev.id); continue }
+    try {
+      const mirror = applyMirror(snap)
+      out.entries[ev.id] = {
+        eventId: ev.id, kind, target: mirror.target, status: 'completed', attempts: 1,
+        mirrors: [mirror], error: '', createdAt: nowIso(), updatedAt: nowIso(),
+      }
+      if (mirror.skipped) out.alreadyMirrored.push(ev.id)
+      else out.completed.push(ev.id)
+    } catch (e) {
+      out.entries[ev.id] = {
+        eventId: ev.id, kind, target: targetOf(kind), status: 'failed', attempts: 1,
+        mirrors: [], error: String(e.message || e).slice(0, 400),
+        snapshot: snap, createdAt: nowIso(), updatedAt: nowIso(),
+      }
+      out.failed.push({ eventId: ev.id, error: String(e.message || e).slice(0, 200) })
+    }
+  }
+  return out
+}
+
+/**
  * 补写未完成的镜像。
  * @param {object} opts
  *   store:  life store（用于扫描没有被账本记录的历史事件）
  *   scan:   是否顺带扫描最近事件（默认 true）
  *   sinceDays: 扫描窗口（默认 7 天；**更早的事件不会被扫到**，这是已知限制）
  *   dry:    只报告不写（连 MEMORY_INDEX.md 也不碰）
- *   rebuildLedger: 账本损坏时重建（先隔离坏文件，再按事件重建 completed 记录）
+ *   rebuildLedger: 账本损坏时依据事件库重建（隔离坏文件 → 逐条幂等补镜像 → 写回状态；
+ *                  无 data.memoryKind 的事件与窗口外的事件都会在 report.rebuild 里显式登记）
  */
 export function repair({ store = null, scan = true, sinceDays = 7, dry = false, rebuildLedger = false } = {}) {
-  const report = { repaired: [], alreadyComplete: [], failed: [], scanned: 0, dry, corrupt: null, pruned: [] }
+  const report = { repaired: [], alreadyComplete: [], failed: [], scanned: 0, dry, corrupt: null, pruned: [], rebuild: null }
   const initial = loadLedger()
   if (initial.corrupt) {
     report.corrupt = initial.corrupt
@@ -290,13 +337,25 @@ export function repair({ store = null, scan = true, sinceDays = 7, dry = false, 
       err.hint = '确认坏文件已隔离后，运行 memory repair --rebuild-ledger 依据事件重建账本'
       throw err
     }
-    if (!dry) saveLedger(EMPTY_LEDGER())
+    if (!store?.search) {
+      const err = new Error('账本已损坏，但重建需要事件库（store 不可用）——拒绝静默重建为空账本')
+      err.code = 'MEMORY_REBUILD_NO_STORE'
+      throw err
+    }
+    const rebuilt = rebuildFromEvents(store, sinceDays, dry)
+    if (!dry) saveLedger({ schema: 1, entries: rebuilt.entries, corrupt: null })
+    report.rebuild = { ...rebuilt, entries: undefined }
   }
 
   if (!dry) report.pruned = prune({})
   const todo = pendingEntries()
   for (const entry of todo) {
-    const snap = entry.snapshot || { eventId: entry.eventId, kind: entry.kind, text: '', data: {} }
+    // 没有快照的条目不能凭空补写（手滑补一条空行比不补更糟）：明确报告，等人工或重建
+    if (!entry.snapshot && !entry.text) {
+      report.failed.push({ eventId: entry.eventId, error: '缺少快照与正文，无法补写（可用 --rebuild-ledger 依据事件重建）' })
+      continue
+    }
+    const snap = entry.snapshot || { eventId: entry.eventId, kind: entry.kind, text: String(entry.text || ''), data: entry.data || {}, target: entry.target || targetOf(entry.kind) }
     if (dry) { report.scanned++; continue }
     beginMirror({ ...snap, eventId: entry.eventId })
     try {
@@ -308,7 +367,8 @@ export function repair({ store = null, scan = true, sinceDays = 7, dry = false, 
       report.failed.push({ eventId: entry.eventId, error: e.message })
     }
   }
-  if (scan && store?.search) {
+  // 重建已经覆盖了事件扫描，不再重复扫一遍（否则 alreadyComplete 会被灌一遍噪音）
+  if (!report.rebuild && scan && store?.search) {
     const since = Date.now() - Math.max(1, Number(sinceDays) || 7) * 86400000
     let events = []
     try { events = store.search('', { limit: 2000, archives: true }) || [] } catch { events = [] }

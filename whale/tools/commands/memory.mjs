@@ -19,6 +19,7 @@ import {
 } from '../lib/memory.mjs'
 import { remember as memoryRemember, context as memoryContext, memoryStatus, repairMemories } from '../lib/memory-api.mjs'
 import { loadPersona, personaStatus, migrateLegacyPersona } from '../lib/persona.mjs'
+import { lifeStore } from '../lib/life-runtime.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (n) => argv.includes(`--${n}`)
@@ -63,7 +64,11 @@ try {
       if (flag('md')) console.log('\n--- state.md 投影 ---\n' + STATE_MD)
     }
   } else if (cmd === 'repair') {
+    // 重建/扫描都需要事件库；拿不到时 repair 会明确报错，不会静默重建为空账本
+    let store = null
+    try { store = lifeStore() } catch { store = null }
     const r = repairMemories({
+      store,
       scan: !flag('no-scan'),
       sinceDays: Number(flat('since') ?? 7) || 7,
       dry: flag('dry'),
@@ -72,6 +77,12 @@ try {
     if (flag('json')) console.log(JSON.stringify(r, null, 2))
     else {
       if (r.corrupt) console.log(`⚠️ 账本损坏：${r.corrupt.error}；已隔离到 ${r.corrupt.quarantinedTo || '(未隔离)'}`)
+      if (r.rebuild) {
+        const b = r.rebuild
+        console.log(`账本重建（窗口 ${b.windowDays} 天，事件 ${b.events} 条）：可恢复 ${b.memory} 条 → 补写 ${b.completed.length} · 已存在镜像 ${b.alreadyMirrored.length} · 失败 ${b.failed.length}${b.dry ? '（dry-run，未写入）' : ''}`)
+        if (b.ignored.length) console.log(`  ⚠️ 无记忆类型、无法恢复 ${b.ignored.length} 条：${b.ignored.slice(0, 8).join(', ')}${b.ignored.length > 8 ? ' …' : ''}`)
+        if (b.outOfWindow.length) console.log(`  ⚠️ 窗口外、本次未处理 ${b.outOfWindow.length} 条：${b.outOfWindow.slice(0, 8).join(', ')}${b.outOfWindow.length > 8 ? ' …' : ''}`)
+      }
       if (r.pruned?.length) console.log(`账本瘦身：清理 completed ${r.pruned.length} 条`)
       console.log(`镜像修复：补写 ${r.repaired.length} 条，失败 ${r.failed.length} 条，扫描 ${r.scanned} 条${r.dry ? '（dry-run，未写入）' : ''}`)
       for (const x of r.repaired) console.log(`  ✓ ${x.eventId} · ${x.kind} → ${x.target}`)
