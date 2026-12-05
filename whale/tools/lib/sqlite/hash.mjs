@@ -56,6 +56,20 @@ export function sha256Hex(input) {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
+/**
+ * 原始字节的 SHA-256（第三轮审查 P1-2）。
+ * 归档文件必须先读成 Buffer，直接对字节哈希；禁止 toString('utf8') 后再哈希
+ * （非法 UTF-8 会被替换成 U+FFFD，不同字节可能得到同一个 digest）。
+ */
+export function sha256Buffer(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** 文件 digest 的唯实现：与 sha256Buffer 同一份字节级逻辑。 */
+export function fileDigest(bytes) {
+  return sha256Buffer(bytes);
+}
+
 /** 事件对象（数据库行或文件里的对象）→ 规范哈希。 */
 export function eventHash(event) {
   const payload = {

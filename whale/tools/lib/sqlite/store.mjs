@@ -14,13 +14,20 @@
  *  P1-5 recordWithMirror：事件 + pending 镜像账本同一事务。
  *  P2   snapshot 语义：重试保留首次 snapshot；search 排序/截断；清单 DELETE 保护；
  *       canonicalJson 边界。
+ *
+ * v3 修订（第三轮源码审查）：
+ *  P1-1 回滚失败不重试：ROLLBACK 失败 → TXN_ROLLBACK_FAILED（非 busy，withRetry 不再重放）；
+ *       COMMIT 失败仍为 TXN_UNKNOWN。
+ *  P1-2 文件 digest 走原始字节：sha256Buffer / fileDigest 直接哈希 Buffer，不做 utf8 往返。
+ *  P2-1 失败标记原子化：archives.status='failed' 与 archive_items.active=0 同一事务。
+ *  P2-2 indexArchive 从热区重算事件 hash 并与清单比对，不一致拒绝建索引。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { canonicalJson, eventHash, idsDigest, resolveEventHash, sha256Hex } from './hash.mjs';
+import { canonicalJson, eventHash, fileDigest, idsDigest, resolveEventHash, sha256Hex } from './hash.mjs';
 
 const SCHEMA_PATH = fileURLToPath(new URL('../../../docs/phase2/schema.sql', import.meta.url));
 
@@ -67,25 +74,39 @@ function withRetry(fn, attempts = 5) {
     try {
       return fn();
     } catch (e) {
-      if (!isBusy(e) || i >= attempts - 1) throw e;
+      // 事务状态不确定的错误（TXN_*）即使文案里带 SQLITE_BUSY 也不得重放。
+      const noRetry = e && /^TXN_/.test(String(e.code || ''));
+      if (noRetry || !isBusy(e) || i >= attempts - 1) throw e;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
       wait *= 2;
     }
   }
 }
 
-/** 整段事务级重试；只有确认已回滚才重试，COMMIT 不确定直接抛 TXN_UNKNOWN。 */
-function tx(db, fn, { retries = 5 } = {}) {
+/** 整段事务级重试；只有确认已回滚才重试，COMMIT/ROLLBACK 失败直接抛明确错误。 */
+export function tx(db, fn, { retries = 5 } = {}) {
   return withRetry(() => {
     db.exec('BEGIN IMMEDIATE');
     let out;
     try {
       out = fn();
     } catch (e) {
+      // 第三轮审查 P1-1：只有确认 ROLLBACK 成功，才允许按 busy 重试。
+      // 回滚失败意味着连接仍处在事务里，状态不确定 —— 抛非 busy 错误，绝不重放事务函数。
+      let rollbackError = null;
       try {
         db.exec('ROLLBACK');
-      } catch {
-        /* 回滚失败不掩盖原始错误 */
+      } catch (rb) {
+        rollbackError = rb;
+      }
+      if (rollbackError) {
+        const err = storeError('TXN_ROLLBACK_FAILED', `事务回滚失败，连接状态不确定，不能重试：${rollbackError.message}`, {
+          cause: String(e && e.message),
+          rollbackError: String(rollbackError.message),
+        });
+        err.cause = rollbackError;
+        err.rolledBack = false;
+        throw err;
       }
       throw e;
     }
@@ -191,7 +212,8 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
     } catch (e) {
       throw storeError('ARCHIVE_FILE_MISSING', `归档文件读不到：${full}`, { file: full, cause: e.message });
     }
-    const digest = sha256Hex(bytes.toString('utf8'));
+    // 第三轮审查 P1-2：对读到的**字节**直接哈希，不做 utf8 往返。
+    const digest = fileDigest(bytes);
     let parsed;
     try {
       parsed = JSON.parse(bytes.toString('utf8'));
@@ -536,6 +558,16 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
       for (const it of items) {
         const ev = one('SELECT * FROM events WHERE id = ? AND fp = ?', it.event_id, fp);
         if (!ev) throw storeError('ARCHIVE_EVENT_MISSING', `热区里没有事件 ${it.event_id}`, { eventId: it.event_id });
+        // 第三轮审查 P2-2：从热区重算 hash 并与清单比对。
+        // 清单 hash 只能证明「归档那一刻的内容」，不能替当前热区内容背书。
+        const { hash: hotHash } = resolveEventHash({ ...rowToEvent(ev), hash: null });
+        if (hotHash !== it.event_hash) {
+          throw storeError('ARCHIVE_HASH_MISMATCH', `热区事件 ${it.event_id} 内容与归档清单不符，拒绝写入索引`, {
+            eventId: it.event_id,
+            manifest: it.event_hash,
+            actual: hotHash,
+          });
+        }
         ins.run(ev.id, fp, ev.at, ev.seq, ev.kind, ev.text, ev.title, name, it.event_hash);
       }
       db.prepare("UPDATE archives SET status = 'indexed', indexed_count = ?, updated_at = ? WHERE name = ?").run(items.length, Date.now(), name);
@@ -607,8 +639,16 @@ export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
       } catch (e) {
         report.errors.push({ name: t.name, status: t.status, code: e.code || 'ERROR', message: e.message });
         if (t.status === 'prepared' || t.status === 'file_written' || t.status === 'indexed') {
-          db.prepare("UPDATE archives SET status = 'failed', error = ?, updated_at = ? WHERE name = ?").run(`${e.code || 'ERROR'}: ${e.message}`, Date.now(), t.name);
-          db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(t.name);
+          // 第三轮审查 P2-1：archives.status 与 archive_items.active 必须同一事务，
+          // 任一失败两者一起回滚；标记失败本身失败时，不掩盖原始错误。
+          try {
+            tx(db, () => {
+              db.prepare("UPDATE archives SET status = 'failed', error = ?, updated_at = ? WHERE name = ?").run(`${e.code || 'ERROR'}: ${e.message}`, Date.now(), t.name);
+              db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(t.name);
+            });
+          } catch (markErr) {
+            report.errors.push({ name: t.name, code: 'MARK_FAILED_FAILED', message: `标记 failed 失败：${markErr.message}` });
+          }
         }
       }
     }

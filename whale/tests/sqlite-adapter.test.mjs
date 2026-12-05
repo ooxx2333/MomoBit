@@ -1,4 +1,4 @@
-﻿/**
+/**
  * SQLite Storage Adapter v2 测试（阶段 2 · 第一轮审查后）
  * 覆盖 A–X：连接契约、事件、检索、记忆、镜像、归档正常/崩溃/损坏、清单保护、
  *           readOnly、recordWithMirror、canonicalJson 边界、truncated、并发。
@@ -8,8 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { openStore } from '../tools/lib/sqlite/store.mjs';
-import { canonicalJson, eventHash } from '../tools/lib/sqlite/hash.mjs';
+import { createHash } from 'node:crypto';
+import { openStore, tx } from '../tools/lib/sqlite/store.mjs';
+import { canonicalJson, eventHash, fileDigest, sha256Buffer } from '../tools/lib/sqlite/hash.mjs';
 
 const NODE = process.execPath;
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
@@ -293,6 +294,115 @@ test('X 并发：两个进程写不同事件都能成功', () => {
   const s3 = openStore({ file: file3, fp: FP });
   assert.equal(s3.stats().events, 2);
   s3.close();
+});
+
+test('Y tx 重试边界：只有 ROLLBACK 成功才重试，回滚失败不重放', () => {
+  // Y1 回滚成功 → busy 可重试
+  let body = 0;
+  let rollbacks = 0;
+  const okDb = {
+    exec(sql) {
+      if (sql === 'ROLLBACK') rollbacks += 1;
+      return undefined;
+    },
+  };
+  const out = tx(okDb, () => {
+    body += 1;
+    if (body === 1) throw new Error('SQLITE_BUSY: database is locked');
+    return 'ok';
+  });
+  assert.equal(out, 'ok');
+  assert.equal(body, 2, 'ROBUST：回滚成功后应重试一次');
+  assert.equal(rollbacks, 1);
+
+  // Y2 回滚失败 → 明确错误，事务主体只执行一次
+  let body2 = 0;
+  const badDb = {
+    exec(sql) {
+      if (sql === 'ROLLBACK') throw new Error('SQLITE_BUSY: rollback failed');
+      return undefined;
+    },
+  };
+  assert.throws(
+    () => tx(badDb, () => {
+      body2 += 1;
+      throw new Error('SQLITE_BUSY: database is locked');
+    }),
+    (e) => e.code === 'TXN_ROLLBACK_FAILED' && e.rolledBack === false,
+  );
+  assert.equal(body2, 1, '回滚失败绝不能重放事务主体');
+
+  // Y3 COMMIT 失败 → TXN_UNKNOWN，语义不变
+  let body3 = 0;
+  const commitDb = {
+    exec(sql) {
+      if (sql === 'COMMIT') throw new Error('disk I/O error');
+      return undefined;
+    },
+  };
+  assert.throws(
+    () => tx(commitDb, () => {
+      body3 += 1;
+      return 'x';
+    }),
+    (e) => e.code === 'TXN_UNKNOWN',
+  );
+  assert.equal(body3, 1);
+});
+
+test('Z 归档 digest 走原始字节（非法 UTF-8 也不做 utf8 往返）', () => {
+  const good = Buffer.from(JSON.stringify({ events: [] }), 'utf8');
+  assert.equal(fileDigest(good), createHash('sha256').update(good).digest('hex'));
+  const badBytes = Buffer.from([0xff, 0xfe, 0x00, 0x41, 0x80]);
+  assert.equal(fileDigest(badBytes), createHash('sha256').update(badBytes).digest('hex'));
+  assert.notEqual(
+    fileDigest(badBytes),
+    fileDigest(Buffer.from(badBytes.toString('utf8'), 'utf8')),
+    'utf8 往返会丢字节信息，digest 必须不同',
+  );
+  assert.equal(sha256Buffer(badBytes), fileDigest(badBytes));
+
+  // 文件字节变化 → 完整性校验失败
+  const r = store.record('observed', { text: '字节校验' }, { text: '字节校验' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, {});
+  store.indexArchive(arc.name);
+  fs.appendFileSync(path.join(arcDir, arc.path), ' ');
+  assert.throws(() => store.completeArchive(arc.name), (e) => e.code === 'ARCHIVE_DIGEST_MISMATCH');
+  assert.equal(store.getEvent(r.id) !== undefined, true, '校验失败时热区必须保留');
+});
+
+test('AA 失败标记原子化：第二条 UPDATE 失败时两张表一起回滚', () => {
+  const r = store.record('observed', { text: 'AA 失败原子' }, { text: 'AA 失败原子' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, {});
+  fs.appendFileSync(path.join(arcDir, arc.path), ' ');
+  store.db.exec("CREATE TRIGGER trg_test_block_items BEFORE UPDATE OF active ON archive_items BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+  const rep = store.repairArchives();
+  assert.ok(rep.errors.some((e) => e.name === arc.name && e.code === 'ARCHIVE_DIGEST_MISMATCH'));
+  assert.ok(rep.errors.some((e) => e.code === 'MARK_FAILED_FAILED'), '标记失败本身失败必须报告');
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'file_written');
+  assert.ok(store.db.prepare('SELECT active FROM archive_items WHERE archive_name = ?').all(arc.name).every((i) => i.active === 1));
+
+  // 正对照：解除阻断后两处一起更新
+  store.db.exec('DROP TRIGGER trg_test_block_items');
+  store.repairArchives();
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'failed');
+  assert.ok(store.db.prepare('SELECT active FROM archive_items WHERE archive_name = ?').all(arc.name).every((i) => i.active === 0));
+});
+
+test('AB indexArchive 核对热区事件 hash，篡改后拒绝建索引', () => {
+  const r = store.record('observed', { text: 'AB 篡改前' }, { text: 'AB 篡改前' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, {});
+  store.db.prepare('UPDATE events SET text = ? WHERE id = ?').run('AB 篡改后', r.id);
+  assert.throws(() => store.indexArchive(arc.name), (e) => e.code === 'ARCHIVE_HASH_MISMATCH');
+  assert.equal(store.db.prepare('SELECT COUNT(*) c FROM archive_events WHERE archive_name = ?').get(arc.name).c, 0);
+  assert.equal(store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name).status, 'file_written');
+  assert.ok(store.getEvent(r.id), '热区事件必须保留');
 });
 
 store.close();

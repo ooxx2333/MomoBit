@@ -1,10 +1,19 @@
-# SQLite Storage Adapter · 实现说明 v2（阶段 2 · 第 1 步，第一轮审查后修订）
+# SQLite Storage Adapter · 实现说明 v3（阶段 2 · 第 1 步，第三轮审查后修订）
 
 > 分支：`impl/sqlite-adapter`
 > 设计依据：[`SQLITE_MIGRATION_DESIGN.md`](./SQLITE_MIGRATION_DESIGN.md) v6、[`schema.sql`](./schema.sql) v6
 > 边界：**只实现存储适配器**。未写迁移工具、未接线业务命令、未建生产库、未部署、未恢复桃桃、未改 `main`。
 
-## 0. v2 修订摘要（对应第一轮审查）
+## 0. v3 修订摘要（对应第三轮审查）
+
+| 审查项 | 修订 |
+|---|---|
+| P1 事务回滚失败仍被重试 | `tx()` 只有确认 `ROLLBACK` 成功才进入 busy 重试；回滚失败抛 `TXN_ROLLBACK_FAILED`（`rolledBack:false`，非 busy，`withRetry` 额外对 `TXN_*` 一律不重放）；COMMIT 失败仍是 `TXN_UNKNOWN`，不重放 |
+| P1 文件 digest 走 utf8 字符串 | 新增 `sha256Buffer` / `fileDigest`，直接哈希 `Buffer`；`readArchivePayload()` 与 `markFileWritten()` 都用字节级 digest，不再 `toString('utf8')` 往返；事件对象仍走 canonical JSON |
+| P2 失败标记非原子 | `repairArchives()` 的失败标记改为同一事务：`archives.status='failed'` 与 `archive_items.active=0` 一起提交/一起回滚；标记本身失败记 `MARK_FAILED_FAILED`，不掩盖原始错误 |
+| P2 index 不核对热区 | `indexArchive()` 对每条热区事件重算 hash 并与 `archive_items.event_hash` 比对，不一致抛 `ARCHIVE_HASH_MISMATCH`，事务回滚、状态停在 `file_written`、`archive_events` 无残留 |
+
+## 0.1 v2 修订摘要（对应第一轮审查）
 
 | 审查项 | 修订 |
 |---|---|
@@ -68,7 +77,7 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 
 ## 5. 测试结果
 
-`node tests/sqlite-adapter.test.mjs`：**24/24 通过**（连跑 3 轮一致）。
+`node tests/sqlite-adapter.test.mjs`：**28/28 通过**（连跑 3 轮一致）。
 
 | 用例 | 覆盖 |
 |---|---|
@@ -96,6 +105,10 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 | V | `truncated` 按真实扫描判定、排序稳定 |
 | W | 清单 DELETE 保护（completed 不可删、prepared 可删） |
 | X | 两进程写不同事件都成功 |
+| Y | `tx()` 重试边界：回滚成功才重试；回滚失败抛 `TXN_ROLLBACK_FAILED` 且主体只执行一次；COMMIT 失败 `TXN_UNKNOWN` |
+| Z | 文件 digest 按原始字节（非法 UTF-8 与 `crypto` 对 Buffer 的结果一致）；字节变化后归档完整性校验失败 |
+| AA | 失败标记原子化：第二条 UPDATE 失败时 `archives.status` 与 `archive_items.active` 一起回滚，并报告 `MARK_FAILED_FAILED` |
+| AB | `indexArchive` 核对热区 hash：篡改热区事件后拒绝建索引，`archive_events` 无残留、状态停在 `file_written`、热区保留 |
 
 ## 6. 已知限制
 
@@ -105,6 +118,8 @@ DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行�
 - Windows 跨用户会话的文件/命名管道语义未验证（技术债）。
 - `node:sqlite` 在 Node 24 仍标记实验 API，升级大版本需回归本测试。
 - 只读连接要求库已是 WAL；非 WAL 库只读打开会明确失败（不会替它改配置）。
+- `tx(db, fn, {retries})` 从模块命名导出（测试用），业务代码不应绕过 Adapter 公开接口直接持有事务入口；接入时可改回私有或加 `@internal` 标注。
+- 失败标记本身失败（`MARK_FAILED_FAILED`）时，任务会停在原状态等待下次 `repair`，不会伪造 `failed`。
 
 ## 7. 回滚
 
