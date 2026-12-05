@@ -1,8 +1,8 @@
-# JSON → SQLite 迁移工具（阶段 2.1）
+﻿# JSON → SQLite 迁移工具（阶段 2.1）
 
 分支：`impl/sqlite-migrate`（从 `impl/sqlite-adapter @ 9933724` 拉出）
 代码：`whale/tools/lib/sqlite/migrate.mjs`、`whale/tools/commands/migrate.mjs`
-测试：`whale/tests/sqlite-migrate.test.mjs`（8 个用例）
+测试：`whale/tests/sqlite-migrate.test.mjs`（16 个用例）
 
 ## 1. 能力
 
@@ -88,3 +88,21 @@ node tools/bili.mjs migrate verify --db <file.sqlite>
 5. 测试：Adapter 43/43（含 AE），迁移 10/10（新增 I/J），连续三轮通过；`node --check` 三个文件全 0。
 
 边界不变：未部署、未建生产库、未改 main、桃桃仍暂停。
+
+
+## 7. 第二轮修复（v2）
+
+审查指出的六项问题及处理：
+
+1. **迁移冲突保护**：所有写入改为 `upsertChecked()` —— 主键已存在时逐列比对，内容不同抛 `MIGRATION_ROW_CONFLICT`，不再用 `INSERT OR IGNORE` 静默吞掉（覆盖 events / mirrors / archives / archive_items / archive_events / memories / pool_items / ups / interest_topics / interest_events / diary / task_logs / style_notes 共 13 处）。
+2. **迁移快照锁定**：首次迁移写 `migration.id`（不可变）、`migration.source_manifest_digest`（源文件清单 `{path,size,sha256}` 排序后的摘要）、`migration.version`；`--resume` 校验三者，缺 id → `MIGRATE_NOT_OWNED`、摘要不符 → `MIGRATE_RESUME_MISMATCH`、版本不符 → `MIGRATE_VERSION_MISMATCH`。
+3. **状态完整性**：`STATE_FIELDS` 显式列出 threads / pending / proposals / drafts / agenda / leases / archives / cognition / affect / relations / dynamic→dynamicMemory / sessionBoundary；`settings` 只落 `meta`；未知分区原样进 `runtime_state('extras:<k>')` 并给 `STATE_EXTRANEOUS_KEY` 警告（不静默丢）。
+4. **归档完整校验**：`verify()` 检查归档文件存在、字节 digest、可解析、条数、ids_digest、逐条 hash、`archive_fts` 计数；孤儿检查扩到 interest_events / style_notes。
+5. **失败报告**：`runMigration()` 用 try/catch 包住 preflight → backup → migrate → verify，任何阶段抛错都写报告（`steps[].status = 'failed'` + error 的 code/message/detail）。
+6. **故障测试**：新增 K 冲突、L 快照变化、M 归档篡改、N 状态完整性、O 备份失败报告、P 中途中断续跑。
+
+另修两处 P2：`loadSources()` 的 `memory/state.json` 损坏不再静默跳过（进 problems）；`whale-life` 目录匹配从 `startsWith` 改为只认 shortId / 完整 fp。
+
+测试：`tests/sqlite-migrate.test.mjs` 16 个用例，连续三轮 16/16；Adapter 回归全部通过；`node --check` 全 0。
+
+已知限制：`upsertChecked` 的比对是字符串级（NULL 与空串等价）；崩溃恢复靠「缺失行补写 + 幂等比对」，没有真正的事务崩溃注入测试。

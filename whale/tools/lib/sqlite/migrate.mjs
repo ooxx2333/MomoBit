@@ -1,4 +1,4 @@
-/**
+﻿/**
  * JSON → SQLite 迁移工具（阶段 2.1）
  *
  * 设计约束（对应 SQLITE_MIGRATION_DESIGN.md v6）：
@@ -12,7 +12,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { openStore, tx } from './store.mjs';
 import { canonicalJson, eventHash, fileDigest, idsDigest } from './hash.mjs';
 import { fingerprint } from '../life-store.mjs';
@@ -34,6 +34,44 @@ const fail = (code, message, detail = {}) => {
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
+
+/**
+ * 迁移写入：主键不存在就插入；存在则逐列比对，完全一致才视为幂等成功，
+ * 不一致抛 MIGRATION_ROW_CONFLICT（--resume 不允许把两次快照混进同一个库）。
+ * 这是对 `INSERT OR IGNORE` 的直接替代：后者会把「同主键不同内容」静默吞掉。
+ */
+function upsertChecked(db, { table, key, values, label = table }) {
+  const keyCols = Object.keys(key);
+  const row = db.prepare(`SELECT * FROM ${table} WHERE ${keyCols.map((c) => `${c} = ?`).join(' AND ')}`).get(...keyCols.map((c) => key[c]));
+  const norm = (v) => (v === null || v === undefined ? '' : String(v));
+  if (!row) {
+    const all = { ...key, ...values };
+    const cols = Object.keys(all);
+    db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => all[c]));
+    return 'inserted';
+  }
+  const diff = Object.keys(values).filter((c) => norm(row[c]) !== norm(values[c]));
+  if (diff.length) {
+    throw new MigrationError('MIGRATION_ROW_CONFLICT', `${label} 主键已存在但内容不同：${JSON.stringify(key)}（列 ${diff.join('/')}）`, { table, key, fields: diff });
+  }
+  return 'unchanged';
+}
+
+/** state.json 已知分区的目标位置：settings 的唯一权威在 meta，其余进 runtime_state。 */
+const STATE_FIELDS = {
+  threads: 'threads',
+  pending: 'pending',
+  proposals: 'proposals',
+  drafts: 'drafts',
+  agenda: 'agenda',
+  leases: 'leases',
+  archives: 'archives',
+  cognition: 'cognition',
+  affect: 'affect',
+  relations: 'relations',
+  dynamic: 'dynamicMemory',
+  sessionBoundary: 'sessionBoundary',
+};
 
 function readJson(file, { optional = false, label = file } = {}) {
   let bytes;
@@ -104,10 +142,12 @@ export function loadSources({ home, dshHome, sourceLabel = '~/.bili-ai' }) {
   // 也兼容早期用完整 fp 的布局。
   const lifeRoot = path.join(dshHome, 'whale-life');
   const shortId = fp.slice(0, 24);
+  // 只认两种确切名字：完整 fp 或 fp 前 24 位。以前用 startsWith 匹配，
+  // 多个账号的目录同前缀时可能挑到别人的 life 目录。
   let lifeDir = path.join(lifeRoot, shortId);
-  if (!fs.existsSync(lifeDir) && fs.existsSync(lifeRoot)) {
-    const hit = fs.readdirSync(lifeRoot).find((n) => n.startsWith(shortId));
-    if (hit) lifeDir = path.join(lifeRoot, hit);
+  if (!fs.existsSync(lifeDir)) {
+    const full = path.join(lifeRoot, fp);
+    if (fs.existsSync(full)) lifeDir = full;
   }
   pushFile(configFile, config.bytes);
 
@@ -155,10 +195,13 @@ export function loadSources({ home, dshHome, sourceLabel = '~/.bili-ai' }) {
   let memoryState = null;
   const memStateFile = path.join(home, 'memory', 'state.json');
   if (fs.existsSync(memStateFile)) {
-    const r = readJson(memStateFile, { optional: true, label: 'memory/state.json' });
+    const r = readJson(memStateFile, { label: 'memory/state.json' });
     if (r.ok) {
       memoryState = r.value;
       pushFile(memStateFile, r.bytes);
+    } else {
+      // 投影坏了不能默默跳过：它里面有最近任务与情绪，缺了就是迁不全。
+      problems.push({ code: 'SOURCE_INVALID', message: `memory/state.json 不可用：${r.error}`, file: memStateFile });
     }
   }
 
@@ -352,31 +395,65 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
   const store = openStore({ file: dbPath, fp: src.fp, archiveRoot: archivesDir });
   const db = store.db;
   const stats = { events: 0, archiveEvents: 0, archives: 0, memories: 0, mirrors: 0, pool: 0, ups: 0, interestTopics: 0, interestEvents: 0, diary: 0, tasks: 0, style: 0 };
+  const warnings = [];
 
   try {
+    // 源清单摘要：把「这次迁移读到的所有源文件」钉成一个不可变身份。
+    // --resume 时只要有一个字节变了，摘要就对不上，必须拒绝续跑。
+    const manifestDigest = sha256(Buffer.from(canonicalJson(
+      [...src.files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })),
+    )));
+
+    if (exists && resume) {
+      const kv = Object.fromEntries(
+        db.prepare("SELECT key, value FROM meta WHERE fp = ? AND key IN ('migration.id','migration.source_manifest_digest','migration.version')").all(src.fp).map((r) => [r.key, r.value]),
+      );
+      if (!kv['migration.id']) fail('MIGRATE_NOT_OWNED', '目标库不是迁移工具创建的（缺少 migration.id），拒绝 --resume');
+      if (kv['migration.source_manifest_digest'] && kv['migration.source_manifest_digest'] !== manifestDigest) {
+        fail('MIGRATE_RESUME_MISMATCH', '源数据在首次迁移后发生了变化（源清单摘要不同），拒绝续跑；请迁到新库', {
+          expected: kv['migration.source_manifest_digest'],
+          actual: manifestDigest,
+        });
+      }
+      if (kv['migration.version'] && kv['migration.version'] !== String(MIGRATION_VERSION)) {
+        fail('MIGRATE_VERSION_MISMATCH', '迁移版本与首次迁移不同，拒绝续跑', { expected: kv['migration.version'], actual: String(MIGRATION_VERSION) });
+      }
+    }
+
     tx(db, () => {
       insertMeta(db, src.fp, 'fp', src.fp);
+      // migration.id 只在第一次迁移时生成，之后不可变（--resume 不能换身份）。
+      db.prepare('INSERT INTO meta (fp, key, value) VALUES (?, ?, ?) ON CONFLICT(fp, key) DO NOTHING').run(src.fp, 'migration.id', randomUUID());
       insertMeta(db, src.fp, 'migration.version', String(MIGRATION_VERSION));
       insertMeta(db, src.fp, 'schema_version', String(MIGRATION_VERSION));
       insertMeta(db, src.fp, 'migration.source', src.sourceLabel || '');
+      insertMeta(db, src.fp, 'migration.source_manifest_digest', manifestDigest);
       insertMeta(db, src.fp, 'migration.legacy_events_digest', legacyEventsDigest(src.state.events));
     });
 
     // ---- 热区事件 + 镜像账本（同一事务：要么事件与 mirror 记账都落库，要么整体回滚） ----
     // 迁移是「一次性快照搬运」：所有 mirror 一律以 pending 落库，committed 由后续对账推进；
     // 不把源里的 completed 直接抄进来，否则对账会把「迁移前就标完成」误当成「迁移后已完成」。
-    const evStmt = db.prepare(`INSERT OR IGNORE INTO events (id, fp, seq, at, kind, text, title, dedupe_key, data, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const mirrorStmt = db.prepare(`INSERT OR IGNORE INTO mirrors (event_id, fp, status, attempts, snapshot, targets, created_at, updated_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)`);
     tx(db, () => {
       for (const ev of src.state.events) {
         const norm = normalizeLegacyEvent(ev, src.fp);
         // data 统一走 canonicalJson：与 Adapter 的 insertEvent() 保持同一序列化，迁移后的 hash 才能一致。
-        evStmt.run(norm.id, src.fp, norm.seq, norm.at, norm.kind, norm.text, norm.title, norm.dedupeKey, norm.data == null ? null : canonicalJson(norm.data), eventHash(norm));
+        upsertChecked(db, {
+          table: 'events',
+          key: { id: norm.id, fp: src.fp },
+          values: { seq: norm.seq, at: norm.at, kind: norm.kind, text: norm.text, title: norm.title, dedupe_key: norm.dedupeKey, data: norm.data == null ? null : canonicalJson(norm.data), hash: eventHash(norm) },
+          label: '事件',
+        });
         stats.events += 1;
       }
       const entries = src.mirror?.entries || {};
       for (const [eventId, e] of Object.entries(entries)) {
-        mirrorStmt.run(eventId, src.fp, Number(e.attempts || 0), e.snapshot == null ? null : canonicalJson(e.snapshot), e.mirrors == null ? null : canonicalJson(e.mirrors), Number(e.createdAt) || Date.now(), Number(e.updatedAt) || Date.now());
+        upsertChecked(db, {
+          table: 'mirrors',
+          key: { event_id: eventId },
+          values: { fp: src.fp, status: 'pending', attempts: Number(e.attempts || 0), snapshot: e.snapshot == null ? null : canonicalJson(e.snapshot), targets: e.mirrors == null ? null : canonicalJson(e.mirrors), created_at: Number(e.createdAt) || 0, updated_at: Number(e.updatedAt) || 0 },
+          label: '镜像账本',
+        });
         stats.mirrors += 1;
       }
     });
@@ -396,14 +473,22 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
       const fromAt = Math.min(...arc.events.map((e) => Number(e.at) || 0));
       const toAt = Math.max(...arc.events.map((e) => Number(e.at) || 0));
       tx(db, () => {
-        db.prepare(`INSERT OR IGNORE INTO archives (name, fp, status, expected_count, indexed_count, count, from_at, to_at, digest, ids_digest, path, error, created_at, updated_at, completed_at) VALUES (?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`).run(
-          arc.name, src.fp, arc.events.length, arc.events.length, arc.events.length, fromAt, toAt, arc.digest, idsDigest(ids), arc.name, Date.now(), Date.now(), Date.now(),
-        );
+        upsertChecked(db, {
+          table: 'archives',
+          key: { name: arc.name, fp: src.fp },
+          values: { status: 'completed', expected_count: arc.events.length, indexed_count: arc.events.length, count: arc.events.length, from_at: fromAt, to_at: toAt, digest: arc.digest, ids_digest: idsDigest(ids), path: arc.name, error: null, created_at: Number(arc.at) || fromAt, updated_at: Number(arc.at) || fromAt, completed_at: Number(arc.at) || fromAt },
+          label: '归档任务',
+        });
         for (const ev of arc.events) {
           const norm = normalizeLegacyEvent(ev, src.fp);
           const hash = eventHash(norm);
-          db.prepare('INSERT OR IGNORE INTO archive_items (archive_name, fp, event_id, event_hash, active) VALUES (?, ?, ?, ?, 1)').run(arc.name, src.fp, norm.id, hash);
-          db.prepare('INSERT OR IGNORE INTO archive_events (id, fp, at, seq, kind, text, title, archive_name, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(norm.id, src.fp, norm.at, norm.seq, norm.kind, norm.text, norm.title, arc.name, hash);
+          upsertChecked(db, { table: 'archive_items', key: { archive_name: arc.name, event_id: norm.id }, values: { fp: src.fp, event_hash: hash, active: 1 }, label: '归档清单' });
+          upsertChecked(db, {
+            table: 'archive_events',
+            key: { id: norm.id, fp: src.fp },
+            values: { at: norm.at, seq: norm.seq, kind: norm.kind, text: norm.text, title: norm.title, archive_name: arc.name, hash },
+            label: '归档事件',
+          });
           stats.archiveEvents += 1;
         }
       });
@@ -420,15 +505,27 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
         const payload = { ...rest };
         if (type && !kind) payload.legacyType = type;
         if (status && !ALLOWED_MEM_STATUS.has(status)) payload.legacyStatus = status;
-        db.prepare(`INSERT OR IGNORE INTO memories (id, fp, kind, text, topic, confidence, source, status, supersedes, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-          String(id || sha256(JSON.stringify(m)).slice(0, 24)), src.fp, String(kind || type || 'fact'), String(text ?? ''), topic ?? null, confidence ?? null, source ?? null, ALLOWED_MEM_STATUS.has(status) ? status : 'active', supersedes ?? null, Object.keys(payload).length ? JSON.stringify(payload) : null, Number(createdAt || memAt) || Date.now(), Number(updatedAt || memAt) || Date.now(),
-        );
+        upsertChecked(db, {
+          table: 'memories',
+          key: { id: String(id || sha256(JSON.stringify(m)).slice(0, 24)), fp: src.fp },
+          values: { kind: String(kind || type || 'fact'), text: String(text ?? ''), topic: topic ?? null, confidence: confidence ?? null, source: source ?? null, status: ALLOWED_MEM_STATUS.has(status) ? status : 'active', supersedes: supersedes ?? null, data: Object.keys(payload).length ? JSON.stringify(payload) : null, created_at: Number(createdAt || memAt) || 0, updated_at: Number(updatedAt || memAt) || 0 },
+          label: '记忆',
+        });
         stats.memories += 1;
       }
-      const putState = (key, value) => db.prepare('INSERT INTO runtime_state (fp, key, value, digest, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(fp, key) DO UPDATE SET value = excluded.value, digest = excluded.digest, updated_at = excluded.updated_at').run(src.fp, key, JSON.stringify(value), sha256(JSON.stringify(value)), Date.now());
-      // state.json 的其余分区按原样进 runtime_state：不丢字段，也不臆造结构。
-      for (const key of ['threads', 'pending', 'proposals', 'drafts', 'agenda', 'leases', 'archives', 'settings', 'cognition', 'affect']) {
-        if (src.state[key] !== undefined) putState(key, src.state[key]);
+      const putState = (key, value) => db.prepare('INSERT INTO runtime_state (fp, key, value, digest, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(fp, key) DO UPDATE SET value = excluded.value, digest = excluded.digest, updated_at = excluded.updated_at').run(src.fp, key, JSON.stringify(value), sha256(JSON.stringify(value)), 0);
+      // state.json 的已知分区：按 STATE_FIELDS 显式映射到 runtime_state（不维护易漏的硬编码数组）。
+      for (const [srcKey, dstKey] of Object.entries(STATE_FIELDS)) {
+        if (src.state[srcKey] !== undefined) putState(dstKey, src.state[srcKey]);
+      }
+      // settings 的唯一权威在 meta；runtime_state 不再写一份，避免双权威。
+      if (src.state.settings !== undefined) insertMeta(db, src.fp, 'settings', canonicalJson(src.state.settings));
+      // 未知分区：策略是「原样保留 + 明确警告」，既不静默丢弃，也不假装认识它。
+      const knownKeys = new Set([...Object.keys(STATE_FIELDS), 'settings', 'events', 'memories']);
+      for (const [k, v] of Object.entries(src.state)) {
+        if (knownKeys.has(k)) continue;
+        putState('extras:' + k, v);
+        warnings.push({ code: 'STATE_EXTRANEOUS_KEY', message: `state.json 里有未识别分区 ${k}，已原样保留到 runtime_state('extras:${k}')` });
       }
       if (src.checkpoint) putState('checkpoint', src.checkpoint);
       if (src.docs.memoryState) putState('memory_state', src.docs.memoryState);
@@ -441,27 +538,41 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
     tx(db, () => {
       const items = src.pool?.items || {};
       for (const [key, p] of Object.entries(items)) {
-        db.prepare(`INSERT OR IGNORE INTO pool_items (bvid, fp, tier, score, title, up_name, up_mid, reason, note, pushed_at, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-          String(p.bvid || key), src.fp, String(p.tier || 'fish'), p.score ?? null, p.title ?? null, p.up ?? null, p.mid == null ? null : String(p.mid), p.reason ?? null, p.note ?? null, p.pushedAt ?? null, Number(p.addedAt) || Date.now(), Number(p.updatedAt) || Date.now(),
-        );
+        upsertChecked(db, {
+          table: 'pool_items',
+          key: { bvid: String(p.bvid || key), fp: src.fp },
+          values: { tier: String(p.tier || 'fish'), score: p.score ?? null, title: p.title ?? null, up_name: p.up ?? null, up_mid: p.mid == null ? null : String(p.mid), reason: p.reason ?? null, note: p.note ?? null, pushed_at: p.pushedAt ?? null, added_at: Number(p.addedAt) || 0, updated_at: Number(p.updatedAt) || 0 },
+          label: '内容池',
+        });
         stats.pool += 1;
       }
       const ups = src.ups?.ups || {};
       for (const [mid, u] of Object.entries(ups)) {
-        db.prepare(`INSERT OR IGNORE INTO ups (mid, fp, name, note, good, bad, added_at, last_good_at, last_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-          String(mid), src.fp, u.name ?? null, u.note ?? null, Number(u.good || 0), Number(u.bad || 0), Number(u.addedAt) || Date.now(), u.lastGoodAt ?? null, u.lastCheckedAt ?? null,
-        );
+        upsertChecked(db, {
+          table: 'ups',
+          key: { mid: String(mid), fp: src.fp },
+          values: { name: u.name ?? null, note: u.note ?? null, good: Number(u.good || 0), bad: Number(u.bad || 0), added_at: Number(u.addedAt) || 0, last_good_at: u.lastGoodAt ?? null, last_checked_at: u.lastCheckedAt ?? null },
+          label: 'UP 名单',
+        });
         stats.ups += 1;
       }
       const topics = src.interest?.topics || {};
       for (const [topic, t] of Object.entries(topics)) {
-        db.prepare('INSERT OR IGNORE INTO interest_topics (topic, fp, weight, updated_at) VALUES (?, ?, ?, ?)').run(String(topic), src.fp, Number(t?.weight ?? 0), Number(t?.updatedAt) || Date.now());
+        upsertChecked(db, {
+          table: 'interest_topics',
+          key: { topic: String(topic), fp: src.fp },
+          values: { weight: Number(t?.weight ?? 0), updated_at: Number(t?.updatedAt) || 0 },
+          label: '兴趣主题',
+        });
         stats.interestTopics += 1;
       }
       for (const ev of Array.isArray(src.interest?.events) ? src.interest.events : []) {
-        db.prepare('INSERT OR IGNORE INTO interest_events (id, fp, at, signal, topic, delta, text, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-          String(ev.id || sha256(JSON.stringify(ev)).slice(0, 24)), src.fp, Number(ev.at) || 0, String(ev.signal || ''), ev.topic ?? null, ev.delta ?? null, ev.text ?? null, ev.source ?? null,
-        );
+        upsertChecked(db, {
+          table: 'interest_events',
+          key: { id: String(ev.id || sha256(JSON.stringify(ev)).slice(0, 24)), fp: src.fp },
+          values: { at: Number(ev.at) || 0, signal: String(ev.signal || ''), topic: ev.topic ?? null, delta: ev.delta ?? null, text: ev.text ?? null, source: ev.source ?? null },
+          label: '兴趣事件',
+        });
         stats.interestEvents += 1;
       }
     });
@@ -470,15 +581,15 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
     tx(db, () => {
       for (const d of src.docs.diary) {
         if (!d.date) continue;
-        db.prepare('INSERT OR IGNORE INTO diary (date, fp, body, updated_at) VALUES (?, ?, ?, ?)').run(d.date, src.fp, d.body, Date.now());
+        upsertChecked(db, { table: 'diary', key: { date: d.date, fp: src.fp }, values: { body: d.body, updated_at: 0 }, label: '日记' });
         stats.diary += 1;
       }
       for (const t of src.docs.tasks) {
-        db.prepare('INSERT OR IGNORE INTO task_logs (id, fp, at, task, body) VALUES (?, ?, ?, ?, ?)').run(t.id, src.fp, t.at, t.id, t.body);
+        upsertChecked(db, { table: 'task_logs', key: { id: t.id, fp: src.fp }, values: { at: t.at, task: t.id, body: t.body }, label: '任务日志' });
         stats.tasks += 1;
       }
       if (src.docs.style) {
-        db.prepare('INSERT OR IGNORE INTO style_notes (id, fp, at, body) VALUES (?, ?, ?, ?)').run(src.docs.style.id, src.fp, src.docs.style.at, src.docs.style.body);
+        upsertChecked(db, { table: 'style_notes', key: { id: src.docs.style.id, fp: src.fp }, values: { at: src.docs.style.at, body: src.docs.style.body }, label: '表达习惯' });
         stats.style += 1;
       }
       insertMeta(db, src.fp, 'migration.completed_at', new Date().toISOString());
@@ -574,7 +685,43 @@ export function verify({ home, dshHome, dbPath, archivesDir }) {
     cmpSet('interest_topics', db.prepare('SELECT topic FROM interest_topics').all().map((r) => r.topic), Object.keys(src.interest?.topics || {}));
     cmpSet('diary', db.prepare('SELECT date FROM diary').all().map((r) => r.date), src.docs.diary.filter((d) => d.date).map((d) => d.date));
     cmpSet('task_logs', db.prepare('SELECT id FROM task_logs').all().map((r) => r.id), src.docs.tasks.map((t) => t.id));
+    cmpSet('interest_events', db.prepare('SELECT id FROM interest_events').all().map((r) => r.id), (src.interest?.events || []).map((e) => e.id || sha256(JSON.stringify(e)).slice(0, 24)));
+    cmpSet('style_notes', db.prepare('SELECT id FROM style_notes').all().map((r) => r.id), src.docs.style ? [src.docs.style.id] : []);
     if (extraRows.length) problems.push({ code: 'ORPHAN_ROWS', message: '库里有源中不存在的行', tables: extraRows });
+
+    // 归档不能只看数量：文件是否还在、字节 digest 是否一致、内容是否与索引对得上、
+    // archive_fts 是否覆盖全部归档事件 —— 任何一项不达标都不算迁移完整。
+    for (const a of db.prepare('SELECT name, path, digest, ids_digest, expected_count FROM archives WHERE fp = ?').all(src.fp)) {
+      const file = path.join(archivesDir, a.path);
+      if (!fs.existsSync(file)) {
+        problems.push({ code: 'ARCHIVE_FILE_MISSING', archive: a.name, path: file });
+        continue;
+      }
+      const bytes = fs.readFileSync(file);
+      const digest = fileDigest(bytes);
+      if (digest !== a.digest) problems.push({ code: 'ARCHIVE_DIGEST_MISMATCH', archive: a.name, expect: a.digest, actual: digest });
+      let payload = null;
+      try {
+        payload = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        problems.push({ code: 'ARCHIVE_FILE_INVALID', archive: a.name });
+        continue;
+      }
+      const fileIds = (payload.events || []).map((e) => String(e.id));
+      if (fileIds.length !== Number(a.expected_count)) {
+        problems.push({ code: 'ARCHIVE_COUNT_MISMATCH', archive: a.name, expect: Number(a.expected_count), actual: fileIds.length });
+      }
+      if (idsDigest(fileIds) !== a.ids_digest) problems.push({ code: 'ARCHIVE_EVENT_SET_MISMATCH', archive: a.name });
+      const dbHash = new Map(db.prepare('SELECT id, hash FROM archive_events WHERE archive_name = ?').all(a.name).map((r) => [String(r.id), r.hash]));
+      for (const ev of payload.events || []) {
+        const id = String(ev.id);
+        const expectHash = eventHash(normalizeLegacyEvent(ev, src.fp));
+        if (!dbHash.has(id)) problems.push({ code: 'ARCHIVE_EVENT_MISSING', archive: a.name, eventId: id });
+        else if (dbHash.get(id) !== expectHash) problems.push({ code: 'ARCHIVE_HASH_MISMATCH', archive: a.name, eventId: id });
+      }
+    }
+    const archFts = db.prepare('SELECT COUNT(*) c FROM archive_fts').get().c;
+    if (archFts !== actual.archiveEvents) problems.push({ code: 'ARCHIVE_FTS_MISMATCH', expect: actual.archiveEvents, actual: archFts });
 
     return { ok: problems.length === 0, problems, expect, actual, extraRows, eventDigest: dbEventDigest };
   } finally {
@@ -585,20 +732,44 @@ export function verify({ home, dshHome, dbPath, archivesDir }) {
 /** 端到端：预检 → 备份 → 迁移 → 校验，写 JSON + Markdown 报告。 */
 export function runMigration({ home, dshHome, dbPath, archivesDir, backupDir, resume = false, reportDir }) {
   const started = Date.now();
-  const pre = preflight({ home, dshHome });
-  const report = { version: MIGRATION_VERSION, startedAt: new Date(started).toISOString(), fp: pre.fp, preflight: pre, steps: [] };
-  if (!pre.ok) {
+  const report = { version: MIGRATION_VERSION, startedAt: new Date(started).toISOString(), steps: [] };
+  let step = 'preflight';
+  try {
+    const pre = preflight({ home, dshHome });
+    report.fp = pre.fp;
+    report.preflight = pre;
+    if (!pre.ok) {
+      report.ok = false;
+      report.steps.push({ step: 'preflight', status: 'blocked', problems: pre.blocked });
+      return finishReport(report, reportDir, started);
+    }
+    report.steps.push({ step: 'preflight', status: 'ok', counts: pre.counts });
+
+    step = 'backup';
+    const bak = backup({ home, dshHome, backupDir });
+    report.steps.push({ step: 'backup', status: 'ok', dir: bak.dir, files: bak.manifest.count });
+
+    step = 'migrate';
+    const mig = migrate({ home, dshHome, dbPath, archivesDir, resume });
+    report.steps.push({ step: 'migrate', status: 'ok', stats: mig.stats, warnings: mig.warnings });
+
+    step = 'verify';
+    const ver = verify({ home, dshHome, dbPath, archivesDir });
+    report.steps.push({ step: 'verify', status: ver.ok ? 'ok' : 'failed', problems: ver.problems, expect: ver.expect, actual: ver.actual });
+    report.ok = ver.ok;
+  } catch (e) {
+    // 任何一步抛错都要落报告：备份失败、迁移中途失败都不能只留一个堆栈。
     report.ok = false;
-    report.steps.push({ step: 'preflight', status: 'blocked', problems: pre.blocked });
-    return writeReport(report, reportDir);
+    report.steps.push({
+      step,
+      status: 'failed',
+      error: { code: e?.code || 'MIGRATION_FAILED', message: String(e?.message || e), detail: e?.detail ?? null },
+    });
   }
-  const bak = backup({ home, dshHome, backupDir });
-  report.steps.push({ step: 'backup', status: 'ok', dir: bak.dir, files: bak.manifest.count });
-  const mig = migrate({ home, dshHome, dbPath, archivesDir, resume });
-  report.steps.push({ step: 'migrate', status: 'ok', stats: mig.stats });
-  const ver = verify({ home, dshHome, dbPath, archivesDir });
-  report.steps.push({ step: 'verify', status: ver.ok ? 'ok' : 'failed', problems: ver.problems, expect: ver.expect, actual: ver.actual });
-  report.ok = ver.ok;
+  return finishReport(report, reportDir, started);
+}
+
+function finishReport(report, reportDir, started) {
   report.finishedAt = new Date().toISOString();
   report.durationMs = Date.now() - started;
   return writeReport(report, reportDir);
@@ -658,3 +829,5 @@ function writeReport(report, reportDir) {
   fs.writeFileSync(mdFile, lines.join('\n'));
   return { ...report, jsonFile, mdFile };
 }
+
+

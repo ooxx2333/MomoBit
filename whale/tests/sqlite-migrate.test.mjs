@@ -217,8 +217,9 @@ test('H 端到端：runMigration 生成 JSON + Markdown 报告', () => {
   const md = fs.readFileSync(out.mdFile, 'utf8');
   assert.match(md, /结果：\*\*通过\*\*/);
   const parsed = JSON.parse(fs.readFileSync(out.jsonFile, 'utf8'));
-  assert.equal(parsed.steps.length, 3);
-  assert.equal(parsed.steps[0].step, 'backup');
+  assert.equal(parsed.steps.length, 4);
+  assert.equal(parsed.steps[0].step, 'preflight');
+  assert.equal(parsed.steps[1].step, 'backup');
 });
 
 test('I 镜像账本：迁移后全部 pending，事件 hash 等于 Adapter 契约', () => {
@@ -265,6 +266,105 @@ test('J verify 拒绝不完整库，并能发现库里多出来的孤儿行', ()
   const orphanProblem = v2.problems.find((p) => p.code === 'ORPHAN_ROWS');
   assert.ok(orphanProblem, JSON.stringify(v2.problems));
   assert.ok(orphanProblem.tables.some((t) => t.table === 'events' && t.sample.includes('ghost')));
+});
+
+test('K 冲突：同主键不同内容必须显式失败，不能静默覆盖', () => {
+  const h = makeHome({ eventCount: 5, archiveCount: 0 });
+  const tdb = path.join(h.root, 'k.sqlite');
+  const adir = path.join(h.root, 'ka');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  s.prepare("UPDATE events SET text = '被手工改过' WHERE id = 'e0'").run();
+  s.close();
+  assert.throws(
+    () => migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true }),
+    (e) => e.code === 'MIGRATION_ROW_CONFLICT',
+  );
+});
+
+test('L 快照锁定：源在首次迁移后变化，--resume 必须拒绝', () => {
+  const h = makeHome({ eventCount: 5, archiveCount: 0 });
+  const tdb = path.join(h.root, 'l.sqlite');
+  const adir = path.join(h.root, 'la');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const stateFile = path.join(h.dshHome, 'whale-life', h.fp, 'state.json');
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  state.events.push({ id: 'late', at: 1_790_000_001_000, kind: 'observed', text: '后加的事件', seq: 99, data: {} });
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  assert.throws(
+    () => migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true }),
+    (e) => e.code === 'MIGRATE_RESUME_MISMATCH',
+  );
+});
+
+test('M 归档篡改：verify 必须发现文件内容与库不一致', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 1, perArchive: 4 });
+  const tdb = path.join(h.root, 'm.sqlite');
+  const adir = path.join(h.root, 'ma');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const file = path.join(adir, 'arc-0.json');
+  const payload = JSON.parse(fs.readFileSync(file, 'utf8'));
+  payload.events[0].text = '被改过的归档正文';
+  fs.writeFileSync(file, JSON.stringify(payload));
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(
+    ver.problems.some((p) => ['ARCHIVE_DIGEST_MISMATCH', 'ARCHIVE_HASH_MISMATCH'].includes(p.code)),
+    JSON.stringify(ver.problems),
+  );
+});
+
+test('N 状态完整性：relations/dynamic/settings/checkpoint 都落到正确位置', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 0 });
+  const tdb = path.join(h.root, 'n.sqlite');
+  const adir = path.join(h.root, 'na');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  const get = (key) => s.prepare('SELECT value FROM runtime_state WHERE fp = ? AND key = ?').get(h.fp, key);
+  assert.ok(get('relations'), 'relations 必须迁进 runtime_state');
+  assert.deepEqual(JSON.parse(get('relations').value), { 2002: { name: '主人' } });
+  assert.ok(get('dynamicMemory'), 'dynamic 必须迁成 dynamicMemory');
+  assert.deepEqual(JSON.parse(get('dynamicMemory').value), { mood: 'ok' });
+  assert.ok(get('checkpoint'), 'checkpoint 必须保留');
+  const settings = s.prepare("SELECT value FROM meta WHERE fp = ? AND key = 'settings'").get(h.fp);
+  assert.ok(settings, 'settings 的唯一权威在 meta');
+  assert.equal(s.prepare("SELECT COUNT(*) c FROM runtime_state WHERE key = 'settings'").get().c, 0, 'runtime_state 不允许再有 settings');
+  s.close();
+});
+
+test('O 失败报告：备份阶段异常也要生成报告，而不是只抛堆栈', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 0 });
+  const blocker = path.join(h.root, 'not-a-dir');
+  fs.writeFileSync(blocker, 'x');
+  const out = runMigration({
+    home: h.home,
+    dshHome: h.dshHome,
+    dbPath: path.join(h.root, 'o.sqlite'),
+    archivesDir: path.join(h.root, 'oa'),
+    backupDir: blocker,
+    reportDir: path.join(h.root, 'oreports'),
+  });
+  assert.equal(out.ok, false);
+  const failedStep = out.steps.find((s) => s.status === 'failed');
+  assert.ok(failedStep, '必须有失败阶段记录');
+  assert.equal(failedStep.step, 'backup');
+  assert.ok(fs.existsSync(out.jsonFile), '失败也要落报告文件');
+});
+
+test('P 中途中断：续跑补回缺失事件并重新完成', () => {
+  const h = makeHome({ eventCount: 8, archiveCount: 0 });
+  const tdb = path.join(h.root, 'p.sqlite');
+  const adir = path.join(h.root, 'pa');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  s.prepare("DELETE FROM events WHERE id IN ('e5','e6','e7')").run();
+  s.prepare("DELETE FROM meta WHERE key = 'migration.completed_at'").run();
+  s.close();
+  const out = migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true });
+  assert.equal(out.ok, true);
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, true, JSON.stringify(ver.problems));
+  assert.equal(ver.actual.events, 8);
 });
 
 const failed = results.filter((r) => !r.ok);
