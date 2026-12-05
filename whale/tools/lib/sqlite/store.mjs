@@ -1,9 +1,19 @@
 /**
- * SQLite Storage Adapter（阶段 2 · 实现阶段第 1 步）
+ * SQLite Storage Adapter v2（阶段 2 · 实现第 1 步，第一轮审查后修订）
  *
  * 设计基线：docs/phase2/SQLITE_MIGRATION_DESIGN.md v6 + schema.sql v6。
- * 本文件只做「存储适配器」：打开库、连接契约、事件/记忆/镜像账本/归档状态机。
+ * 本文件只做「存储适配器」：连接契约、事件/记忆/镜像账本/归档状态机。
  * 不包含 JSON→SQLite 迁移、不包含业务命令接线、不部署。
+ *
+ * v2 修订（对应审查 P1/P2）：
+ *  P1-1 归档文件完整性：所有恢复/完成路径都由 Adapter 自己读文件字节、重算 SHA-256，
+ *       校验 digest/条数/ID 集合/逐条 hash 之后，才允许删除热区。
+ *  P1-2 allEvents()：归档事件从归档文件还原完整对象（含 data），不完整就明确失败。
+ *  P1-3 readOnly：只读连接不执行任何写初始化、不建目录，只读回校验已有库配置。
+ *  P1-4 withRetry 接入事务入口：整段事务级重试；COMMIT 结果不确定时绝不重放。
+ *  P1-5 recordWithMirror：事件 + pending 镜像账本同一事务。
+ *  P2   snapshot 语义：重试保留首次 snapshot；search 排序/截断；清单 DELETE 保护；
+ *       canonicalJson 边界。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +24,6 @@ import { canonicalJson, eventHash, idsDigest, resolveEventHash, sha256Hex } from
 
 const SCHEMA_PATH = fileURLToPath(new URL('../../../docs/phase2/schema.sql', import.meta.url));
 
-/** 连接契约：键 → 读回期望值（PRAGMA 是连接级设置，必须读回验证）。 */
 const PRAGMA_CONTRACT = {
   journal_mode: 'wal',
   synchronous: 2,
@@ -22,12 +31,24 @@ const PRAGMA_CONTRACT = {
   busy_timeout: 5000,
 };
 
-/** archive_items 清单不可变：只允许改 active。由实现层建触发器兜底。 */
-const IMMUTABILITY_SQL = `
+const REQUIRED_TABLES = ['events', 'archive_events', 'archives', 'archive_items', 'mirrors', 'memories'];
+
+/** archive_items：清单不可改；未完成的归档清单也不许随便删。 */
+const GUARD_TRIGGERS_SQL = `
 CREATE TRIGGER IF NOT EXISTS trg_archive_items_immutable
 BEFORE UPDATE OF archive_name, event_id, event_hash, fp ON archive_items
 BEGIN
   SELECT RAISE(ABORT, 'archive_items 清单不可修改（只允许释放 active）');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_items_no_delete
+BEFORE DELETE ON archive_items
+WHEN EXISTS (
+  SELECT 1 FROM archives a
+   WHERE a.name = old.archive_name AND a.status IN ('file_written','indexed','completed')
+)
+BEGIN
+  SELECT RAISE(ABORT, '已完成/进行中的归档清单不可删除');
 END;
 `;
 
@@ -38,49 +59,67 @@ function storeError(code, message, extra = {}) {
   return err;
 }
 
-function withRetry(db, fn, attempts = 5) {
+const isBusy = (e) => /SQLITE_BUSY|database is locked/i.test(String(e && e.message));
+
+function withRetry(fn, attempts = 5) {
   let wait = 20;
-  for (let i = 0; i < attempts; i += 1) {
+  for (let i = 0; ; i += 1) {
     try {
       return fn();
     } catch (e) {
-      const busy = /SQLITE_BUSY|database is locked/i.test(String(e.message));
-      if (!busy || i === attempts - 1) throw e;
+      if (!isBusy(e) || i >= attempts - 1) throw e;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
       wait *= 2;
     }
   }
-  throw storeError('SQLITE_BUSY', '数据库忙且重试耗尽');
 }
 
-function tx(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const out = fn();
-    db.exec('COMMIT');
-    return out;
-  } catch (e) {
+/** 整段事务级重试；只有确认已回滚才重试，COMMIT 不确定直接抛 TXN_UNKNOWN。 */
+function tx(db, fn, { retries = 5 } = {}) {
+  return withRetry(() => {
+    db.exec('BEGIN IMMEDIATE');
+    let out;
     try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* 回滚失败不掩盖原始错误 */
+      out = fn();
+    } catch (e) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        /* 回滚失败不掩盖原始错误 */
+      }
+      throw e;
     }
-    throw e;
-  }
+    try {
+      db.exec('COMMIT');
+    } catch (e) {
+      const err = storeError('TXN_UNKNOWN', `COMMIT 结果不确定，不能重放：${e.message}`);
+      err.cause = e;
+      throw err;
+    }
+    return out;
+  }, retries);
 }
 
-function applyContract(db) {
+function setWritableContract(db) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
-  const actual = {
+  return readContract(db);
+}
+
+function readContract(db) {
+  return {
     journal_mode: String(db.prepare('PRAGMA journal_mode').get().journal_mode || '').toLowerCase(),
     synchronous: Number(db.prepare('PRAGMA synchronous').get().synchronous),
     foreign_keys: Number(db.prepare('PRAGMA foreign_keys').get().foreign_keys),
     busy_timeout: Number(db.prepare('PRAGMA busy_timeout').get().timeout),
   };
+}
+
+function assertContract(actual, { allowSynchronousMismatch = false } = {}) {
   for (const [key, want] of Object.entries(PRAGMA_CONTRACT)) {
+    if (allowSynchronousMismatch && key === 'synchronous') continue;
     if (actual[key] !== want) {
       throw storeError('PRAGMA_CONTRACT_FAILED', `PRAGMA ${key} 读回 ${actual[key]}，期望 ${want}`, {
         pragma: key,
@@ -89,10 +128,15 @@ function applyContract(db) {
       });
     }
   }
-  return actual;
 }
 
-/** 稳定、可读、几乎不碰撞的归档文件名；碰撞由 (fp,path) 唯一索引兜底。 */
+function missingTables(db) {
+  const names = new Set(
+    db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map((r) => r.name),
+  );
+  return REQUIRED_TABLES.filter((t) => !names.has(t));
+}
+
 export function archiveFileName(fp, now = Date.now()) {
   const d = new Date(now);
   const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -103,67 +147,86 @@ export function archiveFileName(fp, now = Date.now()) {
   return `archive-${fp}-${stamp}-${rand}.json`;
 }
 
-export function openStore({ file, fp, readOnly = false }) {
+export function openStore({ file, fp, readOnly = false, archiveRoot } = {}) {
   if (!file) throw storeError('STORE_FILE_REQUIRED', '必须指定数据库文件路径');
   if (!fp) throw storeError('STORE_FP_REQUIRED', '必须指定账号指纹 fp');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const archivesDir = archiveRoot || path.join(path.dirname(file), 'archive');
+  if (!readOnly) fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (readOnly && !fs.existsSync(file)) {
+    throw storeError('STORE_NOT_FOUND', `只读打开失败：数据库不存在 ${file}`, { file });
+  }
   const db = new DatabaseSync(file, readOnly ? { readOnly: true } : {});
-  const pragmas = applyContract(db);
-  if (!readOnly) {
-    db.exec(fs.readFileSync(SCHEMA_PATH, 'utf8'));
-    try {
-      db.exec(IMMUTABILITY_SQL);
-    } catch {
-      // 老库没有该列也不影响正确性：实现层仍不提供修改清单的入口
+  let pragmas;
+  if (readOnly) {
+    // 只读连接不做任何写初始化：只设置连接级、只读检查已有配置。
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('PRAGMA busy_timeout = 5000');
+    pragmas = readContract(db);
+    assertContract(pragmas, { allowSynchronousMismatch: true });
+    const missing = missingTables(db);
+    if (missing.length) {
+      throw storeError('SCHEMA_MISSING', `只读打开失败：缺少表 ${missing.join(',')}`, { missing });
     }
+  } else {
+    pragmas = setWritableContract(db);
+    assertContract(pragmas);
+    db.exec(fs.readFileSync(SCHEMA_PATH, 'utf8'));
+    db.exec(GUARD_TRIGGERS_SQL);
   }
   const q = (sql, ...args) => db.prepare(sql).all(...args);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
 
-  // ── 事件 ───────────────────────────────────────────────────
-  function record(kind, data, { dedupeKey = null, at = Date.now(), seq = null, text = '', title = null } = {}) {
-    const id = data?.id ? String(data.id) : randomUUID();
-    return tx(db, () => {
-      const existing = one('SELECT id FROM events WHERE id = ?', id);
-      if (existing) return { id: existing.id, duplicated: true, hash: null };
-      if (dedupeKey) {
-        const dup = one('SELECT id FROM events WHERE fp = ? AND dedupe_key = ?', fp, dedupeKey);
-        if (dup) return { id: dup.id, duplicated: true, hash: null };
-      }
-      const row = {
-        id,
-        fp,
-        seq,
-        at,
-        kind,
-        text,
-        title,
-        dedupeKey,
-        data: data == null ? null : typeof data === 'string' ? data : canonicalJson(data),
-      };
-      const { hash } = resolveEventHash(row);
-      try {
-        db.prepare(
-          `INSERT INTO events (id, fp, seq, at, kind, text, title, dedupe_key, data, hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO NOTHING`,
-        ).run(row.id, row.fp, row.seq, row.at, row.kind, row.text, row.title, row.dedupeKey, row.data, hash);
-      } catch (e) {
-        // 并发下另一个进程可能刚好插入了同一个 dedupe_key：唯一索引拦下后回到既有记录
-        if (/UNIQUE|constraint/i.test(String(e.message)) && dedupeKey) {
-          const dup = one('SELECT id FROM events WHERE fp = ? AND dedupe_key = ?', fp, dedupeKey);
-          if (dup) return { id: dup.id, duplicated: true, hash: null };
-        }
-        throw e;
-      }
-      const exists = one('SELECT id FROM events WHERE id = ?', id);
-      return { id, duplicated: !exists, hash };
-    });
+  // ── 归档文件通道（Adapter 自己读字节，不接受调用方传 digest） ──────
+  function archivePathFor(name) {
+    const row = one('SELECT path FROM archives WHERE name = ? AND fp = ?', name, fp);
+    if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
+    return path.join(archivesDir, row.path);
   }
 
-  function getEvent(id) {
-    const row = one('SELECT * FROM events WHERE id = ?', id);
-    return row ? rowToEvent(row) : null;
+  function readArchivePayload(relPath) {
+    const full = path.isAbsolute(relPath) ? relPath : path.join(archivesDir, relPath);
+    let bytes;
+    try {
+      bytes = fs.readFileSync(full);
+    } catch (e) {
+      throw storeError('ARCHIVE_FILE_MISSING', `归档文件读不到：${full}`, { file: full, cause: e.message });
+    }
+    const digest = sha256Hex(bytes.toString('utf8'));
+    let parsed;
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'));
+    } catch (e) {
+      throw storeError('ARCHIVE_FILE_INVALID', `归档文件不是合法 JSON：${full}`, { file: full });
+    }
+    if (!parsed || !Array.isArray(parsed.events)) {
+      throw storeError('ARCHIVE_FILE_INVALID', `归档文件缺少 events 数组：${full}`, { file: full });
+    }
+    return { file: full, bytes, digest, events: parsed.events };
+  }
+
+  /** 唯一校验入口：文件字节 digest → 条数 → ID 集合 → 逐条 hash → 索引。 */
+  function verifyArchive(name, { requireDigest = true } = {}) {
+    const row = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
+    if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
+    const payload = readArchivePayload(row.path);
+    if (requireDigest) {
+      if (!row.digest) throw storeError('ARCHIVE_DIGEST_MISSING', `归档 ${name} 没有记录 digest，拒绝删除热区`);
+      if (payload.digest !== row.digest) {
+        throw storeError('ARCHIVE_DIGEST_MISMATCH', `归档文件 digest 与记录不符：${row.path}`, {
+          expected: row.digest,
+          actual: payload.digest,
+        });
+      }
+    }
+    const items = manifest(name);
+    if (items.length !== Number(row.expected_count)) {
+      throw storeError('ARCHIVE_MANIFEST_MISMATCH', `清单 ${items.length} 条 ≠ expected_count ${row.expected_count}`);
+    }
+    verifyAgainstManifest(name, payload.events);
+    if (idsDigest(items.map((i) => i.event_id)) !== row.ids_digest) {
+      throw storeError('ARCHIVE_IDS_MISMATCH', '清单 ids_digest 与 archives 记录不符');
+    }
+    return { ...payload, items, row };
   }
 
   function rowToEvent(row) {
@@ -181,44 +244,146 @@ export function openStore({ file, fp, readOnly = false }) {
     };
   }
 
-  function likeQuery(qtext, limit) {
-    const scan = 2000;
-    const hot = q('SELECT * FROM events WHERE fp = ? AND (text LIKE ? OR title LIKE ?) ORDER BY at DESC, id DESC LIMIT ?',
-      fp, `%${qtext}%`, `%${qtext}%`, scan).slice(0, limit);
-    const arch = q('SELECT * FROM archive_events WHERE fp = ? AND (text LIKE ? OR title LIKE ?) ORDER BY at DESC, id DESC LIMIT ?',
-      fp, `%${qtext}%`, `%${qtext}%`, scan).slice(0, limit);
-    return { hot, arch };
+  // ── 事件 ───────────────────────────────────────────────────
+  function insertEvent({ id, kind, data, dedupeKey, at, seq, text, title }) {
+    const row = {
+      id,
+      fp,
+      seq,
+      at,
+      kind,
+      text,
+      title,
+      dedupeKey,
+      data: data == null ? null : typeof data === 'string' ? data : canonicalJson(data),
+    };
+    const { hash } = resolveEventHash(row);
+    try {
+      db.prepare(
+        `INSERT INTO events (id, fp, seq, at, kind, text, title, dedupe_key, data, hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
+      ).run(row.id, row.fp, row.seq, row.at, row.kind, row.text, row.title, row.dedupeKey, row.data, hash);
+    } catch (e) {
+      if (/UNIQUE|constraint/i.test(String(e.message)) && dedupeKey) {
+        const dup = one('SELECT id FROM events WHERE fp = ? AND dedupe_key = ?', fp, dedupeKey);
+        if (dup) return { id: dup.id, duplicated: true, hash: null };
+      }
+      throw e;
+    }
+    const exists = one('SELECT id FROM events WHERE id = ?', id);
+    return { id, duplicated: !exists, hash };
   }
 
-  /** 检索：≥3 字走 trigram FTS，<3 字走 LIKE（有扫描上限，返回 truncated 标记）。 */
+  function record(kind, data, { dedupeKey = null, at = Date.now(), seq = null, text = '', title = null } = {}) {
+    const id = data?.id ? String(data.id) : randomUUID();
+    return tx(db, () => {
+      const existing = one('SELECT id FROM events WHERE id = ?', id);
+      if (existing) return { id: existing.id, duplicated: true, hash: null };
+      if (dedupeKey) {
+        const dup = one('SELECT id FROM events WHERE fp = ? AND dedupe_key = ?', fp, dedupeKey);
+        if (dup) return { id: dup.id, duplicated: true, hash: null };
+      }
+      return insertEvent({ id, kind, data, dedupeKey, at, seq, text, title });
+    });
+  }
+
+  /** 事件 + pending 镜像账本同一事务（v6 原子性要求）。 */
+  function recordWithMirror(kind, data, { mirrorSnapshot = null, dedupeKey = null, at = Date.now(), seq = null, text = '', title = null } = {}) {
+    const id = data?.id ? String(data.id) : randomUUID();
+    return tx(db, () => {
+      const existing = one('SELECT id FROM events WHERE id = ?', id);
+      if (existing) {
+        beginMirrorRow(existing.id, mirrorSnapshot, { insertOnly: true });
+        return { id: existing.id, duplicated: true, hash: null };
+      }
+      if (dedupeKey) {
+        const dup = one('SELECT id FROM events WHERE fp = ? AND dedupe_key = ?', fp, dedupeKey);
+        if (dup) {
+          beginMirrorRow(dup.id, mirrorSnapshot, { insertOnly: true });
+          return { id: dup.id, duplicated: true, hash: null };
+        }
+      }
+      const out = insertEvent({ id, kind, data, dedupeKey, at, seq, text, title });
+      beginMirrorRow(out.id, mirrorSnapshot, { insertOnly: true });
+      return out;
+    });
+  }
+
+  function getEvent(id) {
+    const row = one('SELECT * FROM events WHERE id = ?', id);
+    return row ? rowToEvent(row) : null;
+  }
+
   function search(qtext, { limit = 20, includeArchive = true } = {}) {
     const text = String(qtext || '').trim();
-    if (!text) return { rows: [], truncated: false };
+    if (!text) return { rows: [], truncated: false, scanned: 0 };
     if (text.length >= 3) {
       const phrase = '"' + text.replace(/"/g, '""') + '"';
-      const hot = q('SELECT e.* FROM events e JOIN events_fts ON events_fts.rowid = e.rowid WHERE events_fts MATCH ? AND e.fp = ? ORDER BY e.at DESC LIMIT ?', phrase, fp, limit).map(rowToEvent);
+      const hot = q(
+        'SELECT e.* FROM events e JOIN events_fts ON events_fts.rowid = e.rowid WHERE events_fts MATCH ? AND e.fp = ? ORDER BY e.at DESC, e.id DESC LIMIT ?',
+        phrase, fp, limit,
+      ).map(rowToEvent);
       const arch = includeArchive
-        ? q('SELECT a.* FROM archive_events a JOIN archive_fts ON archive_fts.rowid = a.rowid WHERE archive_fts MATCH ? AND a.fp = ? ORDER BY a.at DESC LIMIT ?', phrase, fp, limit)
+        ? q(
+            'SELECT a.* FROM archive_events a JOIN archive_fts ON archive_fts.rowid = a.rowid WHERE archive_fts MATCH ? AND a.fp = ? ORDER BY a.at DESC, a.id DESC LIMIT ?',
+            phrase, fp, limit,
+          )
         : [];
-      const merged = [...hot, ...arch].sort((a, b) => b.at - a.at || String(b.id).localeCompare(String(a.id))).slice(0, limit);
-      return { rows: merged, truncated: false };
+      const merged = [...hot, ...arch]
+        .sort((a, b) => b.at - a.at || String(b.id).localeCompare(String(a.id)))
+        .slice(0, limit);
+      return { rows: merged, truncated: false, scanned: hot.length + arch.length };
     }
-    const { hot, arch } = includeArchive ? likeQuery(text, limit) : { hot: likeQuery(text, limit).hot, arch: [] };
-    const merged = [...hot, ...arch].map(rowToEvent).sort((a, b) => b.at - a.at || String(b.id).localeCompare(String(a.id)));
-    return { rows: merged.slice(0, limit), truncated: hot.length >= limit && arch.length >= limit };
+    const scan = 2000;
+    const hotRows = q(
+      'SELECT * FROM events WHERE fp = ? AND (text LIKE ? OR title LIKE ?) ORDER BY at DESC, id DESC LIMIT ?',
+      fp, `%${text}%`, `%${text}%`, scan,
+    );
+    const archRows = includeArchive
+      ? q(
+          'SELECT * FROM archive_events WHERE fp = ? AND (text LIKE ? OR title LIKE ?) ORDER BY at DESC, id DESC LIMIT ?',
+          fp, `%${text}%`, `%${text}%`, scan,
+        )
+      : [];
+    const truncated = hotRows.length >= scan || archRows.length >= scan;
+    const merged = [...hotRows.map(rowToEvent), ...archRows]
+      .sort((a, b) => b.at - a.at || String(b.id).localeCompare(String(a.id)))
+      .slice(0, limit);
+    return { rows: merged, truncated, scanned: hotRows.length + archRows.length };
   }
 
-  function allEvents() {
+  /** 热区 + 全部归档的完整事件（归档从文件还原 data，校验失败即抛错）。 */
+  function allEvents({ archives = true } = {}) {
     const hot = q('SELECT * FROM events WHERE fp = ? ORDER BY at ASC', fp).map(rowToEvent);
-    const arch = q('SELECT * FROM archive_events WHERE fp = ? ORDER BY at ASC', fp);
-    return [...hot, ...arch].sort((a, b) => a.at - b.at);
+    if (!archives) return hot;
+    const tasks = q("SELECT name FROM archives WHERE fp = ? AND status = 'completed' ORDER BY created_at ASC", fp);
+    const out = [...hot];
+    for (const t of tasks) {
+      const { events } = verifyArchive(t.name, { requireDigest: true });
+      for (const ev of events) {
+        out.push({
+          id: ev.id,
+          fp,
+          seq: ev.seq ?? null,
+          at: ev.at,
+          kind: ev.kind,
+          text: ev.text ?? '',
+          title: ev.title ?? null,
+          dedupeKey: ev.dedupeKey ?? ev.dedupe_key ?? null,
+          data: typeof ev.data === 'string' ? ev.data : ev.data == null ? null : canonicalJson(ev.data),
+          hash: ev.hash ?? null,
+        });
+      }
+    }
+    return out.sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id)));
   }
 
   // ── 记忆 ───────────────────────────────────────────────────
   function remember(kind, text, { topic = null, confidence = null, source = null, data = null, supersedes = null } = {}) {
     const id = randomUUID();
-    const now = Date.now();
     return tx(db, () => {
+      const now = Date.now();
       if (supersedes) {
         db.prepare("UPDATE memories SET status = 'corrected', updated_at = ? WHERE id = ? AND fp = ?").run(now, supersedes, fp);
       }
@@ -234,23 +399,48 @@ export function openStore({ file, fp, readOnly = false }) {
     return q("SELECT * FROM memories WHERE fp = ? AND kind = ? AND status = 'active' ORDER BY updated_at DESC", fp, kind);
   }
 
-  // ── 镜像账本 ───────────────────────────────────────────────
-  function beginMirror(eventId, snapshot = null) {
+  // ── 镜像账本（全部走事务；snapshot 语义：首次写入后不再被覆盖） ───
+  function beginMirrorRow(eventId, snapshot, { insertOnly = false } = {}) {
     const now = Date.now();
+    const snap = snapshot == null ? null : canonicalJson(snapshot);
+    if (insertOnly) {
+      db.prepare(
+        `INSERT INTO mirrors (event_id, fp, status, attempts, snapshot, targets, created_at, updated_at)
+         VALUES (?, ?, 'pending', 0, ?, NULL, ?, ?)
+         ON CONFLICT(event_id) DO UPDATE SET status = CASE WHEN mirrors.status = 'completed' THEN 'completed' ELSE 'pending' END,
+                                            updated_at = excluded.updated_at`,
+      ).run(eventId, fp, snap, now, now);
+      return;
+    }
     db.prepare(
       `INSERT INTO mirrors (event_id, fp, status, attempts, snapshot, targets, created_at, updated_at)
        VALUES (?, ?, 'pending', 1, ?, NULL, ?, ?)
-       ON CONFLICT(event_id) DO UPDATE SET status = 'pending', attempts = attempts + 1, updated_at = excluded.updated_at`,
-    ).run(eventId, fp, snapshot == null ? null : canonicalJson(snapshot), now, now);
-    return { eventId, status: 'pending' };
+       ON CONFLICT(event_id) DO UPDATE SET status = 'pending',
+                                           attempts = mirrors.attempts + 1,
+                                           snapshot = COALESCE(mirrors.snapshot, excluded.snapshot),
+                                           updated_at = excluded.updated_at`,
+    ).run(eventId, fp, snap, now, now);
+  }
+
+  function beginMirror(eventId, snapshot = null) {
+    return tx(db, () => {
+      beginMirrorRow(eventId, snapshot);
+      return { eventId, status: 'pending' };
+    });
   }
 
   function completeMirror(eventId) {
-    db.prepare("UPDATE mirrors SET status = 'completed', updated_at = ? WHERE event_id = ?").run(Date.now(), eventId);
+    return tx(db, () => {
+      db.prepare("UPDATE mirrors SET status = 'completed', updated_at = ? WHERE event_id = ? AND fp = ?").run(Date.now(), eventId, fp);
+      return { eventId, status: 'completed' };
+    });
   }
 
   function failMirror(eventId, error) {
-    db.prepare("UPDATE mirrors SET status = 'failed', error = ?, updated_at = ? WHERE event_id = ?").run(String(error), Date.now(), eventId);
+    return tx(db, () => {
+      db.prepare("UPDATE mirrors SET status = 'failed', error = ?, updated_at = ? WHERE event_id = ? AND fp = ?").run(String(error), Date.now(), eventId, fp);
+      return { eventId, status: 'failed' };
+    });
   }
 
   function pendingMirrors() {
@@ -274,36 +464,42 @@ export function openStore({ file, fp, readOnly = false }) {
       while (one('SELECT name FROM archives WHERE fp = ? AND path = ?', fp, file) && guard < 32) {
         file = archiveFileName(fp, now + (guard += 1));
       }
+      const digestIds = idsDigest(rows.map((r) => r.id));
       db.prepare(
         `INSERT INTO archives (name, fp, status, expected_count, indexed_count, from_at, to_at, ids_digest, path, created_at, updated_at)
          VALUES (?, ?, 'prepared', ?, 0, ?, ?, ?, ?, ?, ?)`,
-      ).run(name, fp, rows.length, Math.min(...rows.map((r) => r.at)), Math.max(...rows.map((r) => r.at)), idsDigest(rows.map((r) => r.id)), file, now, now);
+      ).run(name, fp, rows.length, Math.min(...rows.map((r) => r.at)), Math.max(...rows.map((r) => r.at)), digestIds, file, now, now);
       const ins = db.prepare('INSERT INTO archive_items (archive_name, fp, event_id, event_hash, active) VALUES (?, ?, ?, ?, 1)');
       for (const r of rows) ins.run(name, fp, r.id, r.hash);
-      return { name, path: file, count: rows.length, idsDigest: idsDigest(rows.map((r) => r.id)), items: rows.map((r) => ({ id: r.id, hash: r.hash, at: r.at })) };
+      return { name, path: file, count: rows.length, idsDigest: digestIds, items: rows.map((r) => ({ id: r.id, hash: r.hash, at: r.at })) };
     });
   }
 
-  function markFileWritten(name, { digest, count }) {
-    if (!digest) throw storeError('ARCHIVE_DIGEST_REQUIRED', '必须提供文件 digest');
+  function markFileWritten(name, { digest, count } = {}) {
     const row = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
     if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
-    if (row.status !== 'prepared' && row.status !== 'file_written') {
+    if (!['prepared', 'file_written'].includes(row.status)) {
       throw storeError('ARCHIVE_BAD_STATE', `归档 ${name} 当前状态 ${row.status}，不能登记文件`, { status: row.status });
+    }
+    let finalDigest = digest;
+    if (!finalDigest) {
+      const payload = readArchivePayload(row.path);
+      finalDigest = payload.digest;
+      if (count == null) count = payload.events.length;
     }
     if (count != null && Number(count) !== Number(row.expected_count)) {
       throw storeError('ARCHIVE_COUNT_MISMATCH', `文件条数 ${count} ≠ 清单 ${row.expected_count}`, { expected: row.expected_count, actual: count });
     }
-    db.prepare("UPDATE archives SET status = 'file_written', digest = ?, count = ?, updated_at = ? WHERE name = ?").run(digest, count ?? row.expected_count, Date.now(), name);
-    return { name, status: 'file_written' };
+    return tx(db, () => {
+      db.prepare("UPDATE archives SET status = 'file_written', digest = ?, count = ?, updated_at = ? WHERE name = ?").run(finalDigest, count ?? row.expected_count, Date.now(), name);
+      return { name, status: 'file_written' };
+    });
   }
 
   function manifest(name) {
-    const rows = q('SELECT * FROM archive_items WHERE archive_name = ? ORDER BY event_id', name);
-    return rows;
+    return q('SELECT * FROM archive_items WHERE archive_name = ? ORDER BY event_id', name);
   }
 
-  /** 校验：一批事件对象是否与清单一致（条数/ID 集合/逐条 hash）。 */
   function verifyAgainstManifest(name, events) {
     const items = manifest(name);
     if (!items.length) throw storeError('ARCHIVE_MANIFEST_EMPTY', `归档 ${name} 没有清单`);
@@ -325,7 +521,6 @@ export function openStore({ file, fp, readOnly = false }) {
     return true;
   }
 
-  /** 重建索引（从热区按清单写 archive_events），只推进到 indexed。 */
   function indexArchive(name) {
     const row = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
     if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
@@ -348,14 +543,14 @@ export function openStore({ file, fp, readOnly = false }) {
     });
   }
 
-  /** 完成：校验索引 ↔ 清单，再在同一事务里删热区 + completed + active=0。 */
+  /** 完成前必须重新读文件、重算 digest、逐条校验；然后同一事务删热区。 */
   function completeArchive(name) {
-    const row = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
-    if (!row) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
-    if (row.status === 'completed') return { name, status: 'completed', already: true };
-    if (row.status !== 'indexed') throw storeError('ARCHIVE_BAD_STATE', `归档 ${name} 状态 ${row.status}，不能完成`, { status: row.status });
+    const pre = one('SELECT * FROM archives WHERE name = ? AND fp = ?', name, fp);
+    if (!pre) throw storeError('ARCHIVE_NOT_FOUND', `归档任务 ${name} 不存在`);
+    if (pre.status === 'completed') return { name, status: 'completed', already: true };
+    if (pre.status !== 'indexed') throw storeError('ARCHIVE_BAD_STATE', `归档 ${name} 状态 ${pre.status}，不能完成`, { status: pre.status });
+    const { items } = verifyArchive(name, { requireDigest: true });
     return tx(db, () => {
-      const items = manifest(name);
       const idx = q('SELECT id, hash FROM archive_events WHERE archive_name = ?', name);
       if (idx.length !== items.length) throw storeError('ARCHIVE_COUNT_MISMATCH', `索引 ${idx.length} 条 ≠ 清单 ${items.length} 条`);
       const byId = new Map(idx.map((r) => [r.id, r.hash]));
@@ -364,29 +559,23 @@ export function openStore({ file, fp, readOnly = false }) {
           throw storeError('ARCHIVE_HASH_MISMATCH', `索引里事件 ${it.event_id} 的 hash 与清单不符`, { eventId: it.event_id });
         }
       }
-      if (idsDigest(items.map((i) => i.event_id)) !== row.ids_digest) {
-        throw storeError('ARCHIVE_IDS_MISMATCH', '清单的 ids_digest 与记录不符');
-      }
       const del = db.prepare('DELETE FROM events WHERE id = ? AND fp = ?');
       for (const it of items) del.run(it.event_id, fp);
-      db.prepare("UPDATE archive_items SET active = 0 WHERE archive_name = ?").run(name);
+      db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(name);
       db.prepare("UPDATE archives SET status = 'completed', completed_at = ?, updated_at = ? WHERE name = ?").run(Date.now(), Date.now(), name);
       return { name, status: 'completed', removed: items.length };
     });
   }
 
-  /**
-   * 归档恢复：按状态机把每个未完成任务推到可判定状态。
-   * readArchive(path) 由调用方提供：返回 { events: [...] } 或抛错（文件缺失/损坏）。
-   */
-  function repairArchives({ readArchive } = {}) {
+  /** 恢复：任何推进到 completed 的路径都必须先通过 verifyArchive()。 */
+  function repairArchives() {
     const tasks = q("SELECT * FROM archives WHERE fp = ? AND status <> 'completed' ORDER BY created_at ASC", fp);
     const report = { recovered: [], stillPending: [], errors: [] };
     for (const t of tasks) {
       try {
         if (t.status === 'prepared') {
-          const file = readArchive ? readArchive(t.path) : null;
-          if (!file) {
+          const full = path.join(archivesDir, t.path);
+          if (!fs.existsSync(full)) {
             tx(db, () => {
               db.prepare('DELETE FROM archive_items WHERE archive_name = ?').run(t.name);
               db.prepare('DELETE FROM archives WHERE name = ?').run(t.name);
@@ -394,29 +583,33 @@ export function openStore({ file, fp, readOnly = false }) {
             report.recovered.push({ name: t.name, action: 'dropped-empty-prepared' });
             continue;
           }
-          verifyAgainstManifest(t.name, file.events);
-          markFileWritten(t.name, { digest: file.digest, count: file.events.length });
+          const payload = verifyArchive(t.name, { requireDigest: false });
+          markFileWritten(t.name, { digest: payload.digest, count: payload.events.length });
           indexArchive(t.name);
           completeArchive(t.name);
-          report.recovered.push({ name: t.name, action: 'prepared-with-file → completed' });
+          report.recovered.push({ name: t.name, action: 'prepared+file → completed' });
           continue;
         }
         if (t.status === 'file_written') {
+          verifyArchive(t.name, { requireDigest: true });
           indexArchive(t.name);
           completeArchive(t.name);
-          report.recovered.push({ name: t.name, action: 'file_written → indexed → completed' });
+          report.recovered.push({ name: t.name, action: 'file_written → completed' });
           continue;
         }
         if (t.status === 'indexed') {
+          verifyArchive(t.name, { requireDigest: true });
           completeArchive(t.name);
           report.recovered.push({ name: t.name, action: 'indexed → completed' });
           continue;
         }
-        if (t.status === 'failed') {
-          report.stillPending.push({ name: t.name, status: 'failed', error: t.error || '' });
-        }
+        if (t.status === 'failed') report.stillPending.push({ name: t.name, status: 'failed', error: t.error || '' });
       } catch (e) {
         report.errors.push({ name: t.name, status: t.status, code: e.code || 'ERROR', message: e.message });
+        if (t.status === 'prepared' || t.status === 'file_written' || t.status === 'indexed') {
+          db.prepare("UPDATE archives SET status = 'failed', error = ?, updated_at = ? WHERE name = ?").run(`${e.code || 'ERROR'}: ${e.message}`, Date.now(), t.name);
+          db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(t.name);
+        }
       }
     }
     return report;
@@ -434,27 +627,12 @@ export function openStore({ file, fp, readOnly = false }) {
   }
 
   return {
-    db,
-    fp,
-    file,
-    pragmas,
-    record,
-    getEvent,
-    search,
-    allEvents,
-    remember,
-    effectiveMemories,
-    beginMirror,
-    completeMirror,
-    failMirror,
-    pendingMirrors,
-    beginArchive,
-    markFileWritten,
-    manifest,
-    verifyAgainstManifest,
-    indexArchive,
-    completeArchive,
-    repairArchives,
+    db, fp, file, archivesDir, pragmas, readOnly,
+    record, recordWithMirror, getEvent, search, allEvents,
+    remember, effectiveMemories,
+    beginMirror, completeMirror, failMirror, pendingMirrors,
+    beginArchive, markFileWritten, manifest, verifyAgainstManifest, verifyArchive,
+    indexArchive, completeArchive, repairArchives,
     stats,
     fileDigest: (buf) => sha256Hex(buf.toString('utf8')),
     close: () => db.close(),

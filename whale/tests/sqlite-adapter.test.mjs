@@ -1,7 +1,7 @@
-/**
- * SQLite Storage Adapter 测试（阶段 2 · 实现第 1 步）
- * 覆盖：连接契约、事件写入/去重/检索、记忆、镜像账本、归档状态机与崩溃恢复、
- *       清单不可变、并发认领、hash 契约。
+﻿/**
+ * SQLite Storage Adapter v2 测试（阶段 2 · 第一轮审查后）
+ * 覆盖 A–X：连接契约、事件、检索、记忆、镜像、归档正常/崩溃/损坏、清单保护、
+ *           readOnly、recordWithMirror、canonicalJson 边界、truncated、并发。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openStore } from '../tools/lib/sqlite/store.mjs';
-import { canonicalJson, eventHash, idsDigest } from '../tools/lib/sqlite/hash.mjs';
+import { canonicalJson, eventHash } from '../tools/lib/sqlite/hash.mjs';
 
 const NODE = process.execPath;
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
@@ -21,7 +21,7 @@ function test(name, fn) {
     console.log('✓ ' + name);
   } catch (e) {
     results.push({ name, ok: false, error: e });
-    console.log('✗ ' + name + '\n   ' + (e && e.stack ? e.stack.split('\n').slice(0, 3).join('\n   ') : e));
+    console.log('✗ ' + name + '\n   ' + String(e && e.stack ? e.stack : e).split('\n').slice(0, 4).join('\n   '));
   }
 }
 
@@ -29,8 +29,26 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-adapter-'));
 const dbFile = path.join(dir, 'momo.sqlite');
 const FP = 'fp-test';
 const store = openStore({ file: dbFile, fp: FP });
+const arcDir = store.archivesDir;
 
-test('A 连接契约读回', () => {
+function writeArchive(arc, events) {
+  const payload = Buffer.from(JSON.stringify({ events }), 'utf8');
+  const full = path.join(arcDir, arc.path);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, payload);
+  return full;
+}
+function archiveThree() {
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    ids.push(store.record('observed', { text: `归档测试 ${i} 键盘` }, { text: `归档测试 ${i} 键盘`, title: `标题${i}` }).id);
+  }
+  const arc = store.beginArchive({ ids });
+  writeArchive(arc, ids.map((id) => ({ ...store.getEvent(id), hash: null })));
+  return arc;
+}
+
+test('A 连接契约读回（可写）', () => {
   assert.equal(store.pragmas.journal_mode, 'wal');
   assert.equal(store.pragmas.synchronous, 2);
   assert.equal(store.pragmas.foreign_keys, 1);
@@ -45,7 +63,7 @@ test('B 事件写入与 dedupe', () => {
   assert.equal(store.stats().events, 1);
 });
 
-test('C 哈希确定性：同一事件两次计算相同', () => {
+test('C 哈希确定性与键序无关', () => {
   const ev = { id: 'e1', fp: FP, seq: 1, at: 1, kind: 'observed', text: 'x', title: null, dedupeKey: null, data: { a: 1, b: [2, 3] } };
   assert.equal(eventHash(ev), eventHash({ ...ev }));
   assert.equal(canonicalJson({ b: 1, a: 2 }), canonicalJson({ a: 2, b: 1 }));
@@ -53,8 +71,8 @@ test('C 哈希确定性：同一事件两次计算相同', () => {
 
 test('D 检索：FTS 与短查询回退', () => {
   store.record('observed', { text: '绝区零第三章通关' }, { text: '绝区零第三章通关', title: '绝区零第三章' });
-  const hit = store.search('区零里');
-  assert.equal(hit.rows.length >= 0, true);
+  const hit = store.search('绝区零第');
+  assert.ok(hit.rows.length >= 1);
   const short = store.search('猫');
   assert.equal(typeof short.truncated, 'boolean');
 });
@@ -65,12 +83,15 @@ test('E 记忆写入与修正', () => {
   const fixed = store.remember('fact', '主人更常玩鸣潮', { supersedes: m.id });
   const eff = store.effectiveMemories('fact');
   assert.ok(eff.some((x) => x.id === fixed.id));
-  assert.ok(!eff.some((x) => x.id === m.id), '被修正的条目不应再是 active');
+  assert.ok(!eff.some((x) => x.id === m.id));
 });
 
-test('F 镜像账本', () => {
+test('F 镜像账本 + snapshot 语义（重试不覆盖首次快照）', () => {
   store.beginMirror('ev-m1', { targets: ['diary'] });
-  assert.equal(store.pendingMirrors().length, 1);
+  store.beginMirror('ev-m1', { targets: ['changed'] });
+  const row = store.db.prepare('SELECT snapshot, attempts FROM mirrors WHERE event_id = ?').get('ev-m1');
+  assert.equal(row.snapshot, JSON.stringify({ targets: ['diary'] }));
+  assert.equal(row.attempts, 2);
   store.completeMirror('ev-m1');
   assert.equal(store.pendingMirrors().length, 0);
   store.beginMirror('ev-m2');
@@ -78,89 +99,76 @@ test('F 镜像账本', () => {
   assert.equal(store.pendingMirrors().length, 1);
 });
 
-test('G 归档正常路径 + 归档后仍可检索', () => {
-  const ids = [];
-  for (let i = 0; i < 3; i += 1) {
-    const r = store.record('observed', { text: `归档测试 ${i} 键盘` }, { text: `归档测试 ${i} 键盘`, title: `标题${i}` });
-    ids.push(r.id);
-  }
-  const arc = store.beginArchive({ ids });
-  assert.equal(arc.count, 3);
-  const events = ids.map((id) => store.getEvent(id));
-  const payload = Buffer.from(JSON.stringify({ events, name: arc.name }), 'utf8');
-  const filePath = path.join(dir, arc.path);
-  fs.writeFileSync(filePath, payload);
-  store.markFileWritten(arc.name, { digest: store.fileDigest(payload), count: 3 });
+test('G 归档正常路径 + 归档后检索 + allEvents 完整', () => {
+  const arc = archiveThree();
+  store.markFileWritten(arc.name, {});
   store.indexArchive(arc.name);
-  const done = store.completeArchive(arc.name);
-  assert.equal(done.status, 'completed');
-  assert.equal(store.stats().events, 2); // B 用例 1 条 + D 用例 1 条
+  assert.equal(store.completeArchive(arc.name).status, 'completed');
+  assert.equal(store.stats().events, 2); // B + D
   assert.equal(store.stats().archiveEvents, 3);
   assert.equal(store.manifest(arc.name).every((i) => i.active === 0), true);
-  const found = store.search('键盘');
-  assert.ok(found.rows.some((r) => r.id === ids[0]));
+  assert.ok(store.search('键盘').rows.length >= 1);
+  const all = store.allEvents();
+  const archived = all.filter((e) => e.kind === 'observed' && String(e.text).startsWith('归档测试'));
+  assert.equal(archived.length, 3);
+  assert.equal(typeof archived[0].data, 'string');
+  assert.ok(JSON.parse(archived[0].data).text);
 });
 
-test('H 崩溃：prepared + 文件已存在 → 恢复完成', () => {
+test('H 崩溃：prepared + 文件 → 完成', () => {
   const r = store.record('observed', { text: 'prepared 崩溃' }, { text: 'prepared 崩溃' });
   const arc = store.beginArchive({ ids: [r.id] });
-  const events = [store.getEvent(r.id)];
-  const payload = Buffer.from(JSON.stringify({ events }), 'utf8');
-  const filePath = path.join(dir, arc.path);
-  fs.writeFileSync(filePath, payload);
-  const readArchive = (p) => {
-    const full = path.join(dir, p);
-    if (!fs.existsSync(full)) return null;
-    const raw = fs.readFileSync(full);
-    return { events: JSON.parse(raw.toString('utf8')).events, digest: store.fileDigest(raw) };
-  };
-  const rep = store.repairArchives({ readArchive });
+  writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  const rep = store.repairArchives();
   assert.ok(rep.recovered.some((x) => x.name === arc.name));
-  assert.equal(store.stats().events >= 0, true);
+  assert.equal(store.getEvent(r.id), null);
 });
 
-test('I 崩溃：prepared 无文件 → 删除任务、热区保留', () => {
+test('I 崩溃：prepared 无文件 → 删任务、热区保留', () => {
   const r = store.record('observed', { text: '无文件' }, { text: '无文件' });
   const arc = store.beginArchive({ ids: [r.id] });
-  const rep = store.repairArchives({ readArchive: () => null });
+  const rep = store.repairArchives();
   assert.ok(rep.recovered.some((x) => x.name === arc.name && x.action === 'dropped-empty-prepared'));
-  assert.ok(store.getEvent(r.id), '热区事件必须保留');
+  assert.ok(store.getEvent(r.id));
 });
 
 test('J 崩溃：file_written / indexed 恢复', () => {
   const r1 = store.record('observed', { text: 'fw' }, { text: 'fw' });
   const a1 = store.beginArchive({ ids: [r1.id] });
-  store.markFileWritten(a1.name, { digest: 'd1', count: 1 });
+  writeArchive(a1, [{ ...store.getEvent(r1.id), hash: null }]);
+  store.markFileWritten(a1.name, {});
   const r2 = store.record('observed', { text: 'ix' }, { text: 'ix' });
   const a2 = store.beginArchive({ ids: [r2.id] });
-  store.markFileWritten(a2.name, { digest: 'd2', count: 1 });
+  writeArchive(a2, [{ ...store.getEvent(r2.id), hash: null }]);
+  store.markFileWritten(a2.name, {});
   store.indexArchive(a2.name);
-  const rep = store.repairArchives({ readArchive: () => null });
+  const rep = store.repairArchives();
   assert.ok(rep.recovered.some((x) => x.name === a1.name));
   assert.ok(rep.recovered.some((x) => x.name === a2.name));
+  assert.equal(store.getEvent(r1.id), null);
+  assert.equal(store.getEvent(r2.id), null);
 });
 
-test('K 清单不可变：直接改 event_hash 被拒', () => {
+test('K 清单不可变：改 event_hash 被触发器拒绝', () => {
   const r = store.record('observed', { text: 'immutable' }, { text: 'immutable' });
   const arc = store.beginArchive({ ids: [r.id] });
   assert.throws(() => {
     store.db.prepare("UPDATE archive_items SET event_hash = 'tampered' WHERE archive_name = ?").run(arc.name);
   }, /不可修改|ABORT/i);
-  assert.equal(store.manifest(arc.name)[0].event_hash !== 'tampered', true);
 });
 
-test('L 清单校验：文件里换掉一条事件 → 失败', () => {
+test('L 清单校验：文件里换内容 → 校验失败', () => {
   const r = store.record('observed', { text: 'tamper-a' }, { text: 'tamper-a' });
   const arc = store.beginArchive({ ids: [r.id] });
-  const evil = [{ ...store.getEvent(r.id), text: '改了内容' }];
+  const evil = [{ ...store.getEvent(r.id), text: '改了内容', hash: null }];
   assert.throws(() => store.verifyAgainstManifest(arc.name, evil), /hash/i);
 });
 
-test('M failed 重试：新任务、新文件名、旧记录保留', () => {
+test('M failed 重试：新任务/新 path、旧记录保留', () => {
   const r = store.record('observed', { text: 'retry' }, { text: 'retry' });
   const a1 = store.beginArchive({ ids: [r.id] });
   store.db.prepare("UPDATE archives SET status = 'failed', error = 'boom' WHERE name = ?").run(a1.name);
-  store.db.prepare("UPDATE archive_items SET active = 0 WHERE archive_name = ?").run(a1.name);
+  store.db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(a1.name);
   const a2 = store.beginArchive({ ids: [r.id] });
   assert.notEqual(a2.name, a1.name);
   assert.notEqual(a2.path, a1.path);
@@ -169,20 +177,122 @@ test('M failed 重试：新任务、新文件名、旧记录保留', () => {
   assert.equal(old.error, 'boom');
 });
 
-test('N 并发：6 进程同一 dedupeKey → 1 条事件', () => {
+test('N 并发：6 进程同一 dedupeKey → 1 条事件、同一 id', () => {
   const worker = path.join(here, 'sqlite-writer.mjs');
   const file2 = path.join(dir, 'concurrent.sqlite');
-  const procs = [];
+  const outs = [];
   for (let i = 0; i < 6; i += 1) {
-    procs.push(
-      execFileSync(NODE, [worker, file2, FP, 'c-same'], { encoding: 'utf8' }).trim(),
-    );
+    outs.push(execFileSync(NODE, [worker, file2, FP, 'same', 'dedupe'], { encoding: 'utf8' }).trim());
   }
-  const ids = new Set(procs.map((p) => p.split('|')[0]));
-  assert.equal(ids.size, 1, '所有进程应返回同一个事件 id：' + procs.join(','));
+  assert.equal(new Set(outs.map((o) => o.split('|')[0])).size, 1, outs.join(','));
   const s2 = openStore({ file: file2, fp: FP });
   assert.equal(s2.stats().events, 1);
   s2.close();
+});
+
+test('O file_written 后文件被改 → complete 拒绝、热区保留', () => {
+  const r = store.record('observed', { text: 'corrupt-me' }, { text: 'corrupt-me' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  const full = writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, {});
+  store.indexArchive(arc.name);
+  fs.writeFileSync(full, Buffer.from(JSON.stringify({ events: [] }), 'utf8'));
+  assert.throws(() => store.completeArchive(arc.name), /digest|条数|COUNT/i);
+  assert.ok(store.getEvent(r.id), '校验失败不得删除热区');
+});
+
+test('P indexed 后文件损坏 → repair 明确失败、状态置 failed、热区保留', () => {
+  const r = store.record('observed', { text: 'repair-corrupt' }, { text: 'repair-corrupt' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  const full = writeArchive(arc, [{ ...store.getEvent(r.id), hash: null }]);
+  store.markFileWritten(arc.name, {});
+  store.indexArchive(arc.name);
+  fs.writeFileSync(full, Buffer.from('not-json', 'utf8'));
+  const rep = store.repairArchives();
+  assert.ok(rep.errors.some((x) => x.name === arc.name), '必须报告失败');
+  assert.ok(store.getEvent(r.id), '热区必须保留');
+  const row = store.db.prepare('SELECT status FROM archives WHERE name = ?').get(arc.name);
+  assert.equal(row.status, 'failed');
+});
+
+test('Q allEvents 返回归档事件的完整 data', () => {
+  const all = store.allEvents();
+  const archived = all.filter((e) => String(e.title || '').startsWith('标题'));
+  assert.equal(archived.length, 3);
+  for (const ev of archived) assert.ok(ev.data && JSON.parse(ev.data).text.startsWith('归档测试'));
+});
+
+test('R allEvents：归档文件缺失 → 明确失败', () => {
+  const all = store.allEvents({ archives: false });
+  assert.ok(all.length >= 1);
+  const before = store.db.prepare("SELECT name, path FROM archives WHERE fp = ? AND status = 'completed'").all(FP);
+  const victim = path.join(arcDir, before[0].path);
+  fs.renameSync(victim, victim + '.bak');
+  try {
+    assert.throws(() => store.allEvents(), (e) => e.code === 'ARCHIVE_FILE_MISSING');
+  } finally {
+    fs.renameSync(victim + '.bak', victim);
+  }
+});
+
+test('S readOnly：可读、不可写、缺库明确失败且不建目录', () => {
+  const ro = openStore({ file: dbFile, fp: FP, readOnly: true });
+  assert.equal(ro.pragmas.journal_mode, 'wal');
+  assert.throws(() => ro.record('observed', { text: 'x' }), /readonly|READONLY|attempt to write/i);
+  ro.close();
+  const nope = path.join(dir, 'nested', 'none.sqlite');
+  assert.throws(() => openStore({ file: nope, fp: FP, readOnly: true }), (e) => e.code === 'STORE_NOT_FOUND');
+  assert.equal(fs.existsSync(path.dirname(nope)), false, '只读打开不应创建目录');
+});
+
+test('T recordWithMirror：同一事务；失败时都不留下', () => {
+  const out = store.recordWithMirror('observed', { text: 'atomic' }, { mirrorSnapshot: { targets: ['diary'] }, text: 'atomic' });
+  const m = store.db.prepare('SELECT * FROM mirrors WHERE event_id = ?').get(out.id);
+  assert.equal(m.status, 'pending');
+  const before = store.stats().events;
+  assert.throws(() => store.recordWithMirror('observed', { text: 'bad', n: Number.NaN }, { text: 'bad' }), (e) => e.code === 'CANONICAL_JSON_INVALID');
+  assert.equal(store.stats().events, before, '失败时不应留下事件');
+});
+
+test('U canonicalJson 边界：非无损值明确报错', () => {
+  for (const bad of [undefined, Number.NaN, Number.POSITIVE_INFINITY, 10n, () => 1, { a: undefined }]) {
+    assert.throws(() => canonicalJson(bad), (e) => e.code === 'CANONICAL_JSON_INVALID');
+  }
+  const cyc = {}; cyc.self = cyc;
+  assert.throws(() => canonicalJson(cyc), /循环/);
+});
+
+test('V search truncated 按真实扫描判定 + 排序稳定', () => {
+  const big = openStore({ file: path.join(dir, 'big.sqlite'), fp: FP });
+  big.db.exec('BEGIN');
+  const ins = big.db.prepare('INSERT INTO events (id, fp, at, kind, text) VALUES (?, ?, ?, ?, ?)');
+  for (let i = 0; i < 2100; i += 1) ins.run(`bulk-${i}`, FP, 1000 + i, 'observed', `猫 ${i}`);
+  big.db.exec('COMMIT');
+  const res = big.search('猫', { limit: 20 });
+  assert.equal(res.truncated, true, '扫描触顶必须标记 truncated');
+  assert.equal(res.rows.length, 20);
+  assert.ok(res.rows.every((r, i) => i === 0 || r.at <= res.rows[i - 1].at), '按 at 降序');
+  big.close();
+});
+
+test('W 清单 DELETE 保护：completed 不可删、prepared 可删', () => {
+  const done = store.db.prepare("SELECT name FROM archives WHERE fp = ? AND status = 'completed' LIMIT 1").get(FP);
+  assert.throws(() => store.db.prepare('DELETE FROM archive_items WHERE archive_name = ?').run(done.name), /不可删除|ABORT/i);
+  const r = store.record('observed', { text: 'del-prepared' }, { text: 'del-prepared' });
+  const arc = store.beginArchive({ ids: [r.id] });
+  store.db.prepare('DELETE FROM archive_items WHERE archive_name = ?').run(arc.name);
+  assert.equal(store.manifest(arc.name).length, 0);
+});
+
+test('X 并发：两个进程写不同事件都能成功', () => {
+  const worker = path.join(here, 'sqlite-writer.mjs');
+  const file3 = path.join(dir, 'distinct.sqlite');
+  const a = execFileSync(NODE, [worker, file3, FP, 'a', 'distinct'], { encoding: 'utf8' }).trim();
+  const b = execFileSync(NODE, [worker, file3, FP, 'b', 'distinct'], { encoding: 'utf8' }).trim();
+  assert.notEqual(a.split('|')[0], b.split('|')[0]);
+  const s3 = openStore({ file: file3, fp: FP });
+  assert.equal(s3.stats().events, 2);
+  s3.close();
 });
 
 store.close();

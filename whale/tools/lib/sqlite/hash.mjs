@@ -6,15 +6,50 @@
  *  2. 序列化是确定性的：对象键递归排序，数组保序，UTF-8。
  *  3. events.hash 已存在时必须先验证；不存在时按本规则补算。
  *  4. 归档文件写完后，逐条重算并与 archive_items.event_hash 比较。
+ *  5. 不能被 JSON 无损表达的值（undefined / NaN / Infinity / BigInt / 函数 / 循环引用）必须显式报错，
+ *     不允许静默变成 null 或丢键（第一轮审查 P2）。
  */
 import { createHash } from 'node:crypto';
 
-/** 递归按键名排序后的稳定 JSON（对象键序不敏感、数组保序）。 */
-export function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map((v) => canonicalJson(v)).join(',') + ']';
+function badPath(pathText, why) {
+  const err = new Error(`无法确定性序列化：${pathText || '<root>'} ${why}`);
+  err.code = 'CANONICAL_JSON_INVALID';
+  err.path = pathText;
+  return err;
+}
+
+function canonicalize(value, pathText, seen) {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'string') return JSON.stringify(value);
+  if (type === 'boolean') return value ? 'true' : 'false';
+  if (type === 'number') {
+    if (!Number.isFinite(value)) throw badPath(pathText, `是非有限数字（${value}）`);
+    return JSON.stringify(value);
+  }
+  if (type === 'undefined') throw badPath(pathText, '是 undefined');
+  if (type === 'bigint') throw badPath(pathText, '是 BigInt');
+  if (type === 'function' || type === 'symbol') throw badPath(pathText, `是 ${type}`);
+  if (seen.has(value)) throw badPath(pathText, '存在循环引用');
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = value.map((v, i) => canonicalize(v, `${pathText}[${i}]`, seen));
+    seen.delete(value);
+    return '[' + out.join(',') + ']';
+  }
   const keys = Object.keys(value).sort();
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+  const parts = keys.map((k) => {
+    if (value[k] === undefined) throw badPath(`${pathText}.${k}`, '是 undefined');
+    return JSON.stringify(k) + ':' + canonicalize(value[k], pathText ? `${pathText}.${k}` : k, seen);
+  });
+  seen.delete(value);
+  return '{' + parts.join(',') + '}';
+}
+
+/** 递归按键名排序后的稳定 JSON；遇到无法无损表达的值直接抛 CANONICAL_JSON_INVALID。 */
+export function canonicalJson(value) {
+  if (value === undefined) throw badPath('', '是 undefined');
+  return canonicalize(value, '', new WeakSet());
 }
 
 export function sha256Hex(input) {

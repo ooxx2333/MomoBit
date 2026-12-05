@@ -1,99 +1,116 @@
-# SQLite Storage Adapter · 实现说明（阶段 2 · 第 1 步）
+# SQLite Storage Adapter · 实现说明 v2（阶段 2 · 第 1 步，第一轮审查后修订）
 
-> 分支：`impl/sqlite-adapter`（基于 `feature/memory-reliability-integration` @ 设计 v6 提交）
+> 分支：`impl/sqlite-adapter`
 > 设计依据：[`SQLITE_MIGRATION_DESIGN.md`](./SQLITE_MIGRATION_DESIGN.md) v6、[`schema.sql`](./schema.sql) v6
 > 边界：**只实现存储适配器**。未写迁移工具、未接线业务命令、未建生产库、未部署、未恢复桃桃、未改 `main`。
 
-## 1. 新增文件
+## 0. v2 修订摘要（对应第一轮审查）
+
+| 审查项 | 修订 |
+|---|---|
+| P1-1 归档恢复不校验文件 | 所有路径（`prepared`/`file_written`/`indexed`、`completeArchive`）都由 Adapter **自己读文件字节**重算 SHA-256，再校验 digest/条数/ID 集合/逐条 hash/索引，全部通过才允许删热区 |
+| P1-2 `allEvents()` 归档事件不完整 | 从归档文件还原**完整事件对象**（含 `data`），逐条校验；文件缺失/损坏直接抛错 |
+| P1-3 `readOnly` 无效 | 分两条初始化路径：只读连接不执行写 PRAGMA、不建目录、只读回校验配置与必需表 |
+| P1-4 `withRetry` 未接入事务 | `tx()` 改为整段事务重试；只有确认回滚后才重试；COMMIT 结果不确定抛 `TXN_UNKNOWN` 且绝不重放 |
+| P1-5 镜像账本无原子组合 | 新增 `recordWithMirror()`：事件 + pending 账本同一事务；所有 mirror 写操作都走 `tx()` |
+| P2 snapshot 语义 | 重试保留首次 snapshot（`COALESCE`），不再被新快照覆盖 |
+| P2 搜索截断/排序 | SQL 层统一 `at DESC, id DESC`；`truncated` 按真实扫描上限（2000）判定，返回 `scanned` |
+| P2 清单删除保护 | 新增触发器：`file_written/indexed/completed` 的清单不可 DELETE；`prepared` 可清理 |
+| P2 `canonicalJson` 边界 | `undefined/NaN/Infinity/BigInt/函数/Symbol/循环引用` → `CANONICAL_JSON_INVALID`，不静默变 `null` |
+
+## 1. 文件
 
 | 文件 | 作用 |
 |---|---|
-| `whale/tools/lib/sqlite/hash.mjs` | `canonicalJson` / `eventHash` / `resolveEventHash` / `idsDigest`：完整事件对象的确定性 SHA-256 |
+| `whale/tools/lib/sqlite/hash.mjs` | `canonicalJson`（严格）/ `eventHash` / `resolveEventHash` / `idsDigest` |
 | `whale/tools/lib/sqlite/store.mjs` | `openStore()`：连接契约、事件、记忆、镜像账本、归档状态机、`repairArchives()` |
-| `whale/tests/sqlite-adapter.test.mjs` | 14 个用例（A–N） |
-| `whale/tests/sqlite-writer.mjs` | 并发测试的写进程 |
+| `whale/tests/sqlite-adapter.test.mjs` | A–X 共 24 个用例 |
+| `whale/tests/sqlite-writer.mjs` | 并发测试写进程（同 key / 不同 key 两种模式） |
 
-DDL 仍以 `docs/phase2/schema.sql` 为唯一来源：`openStore()` 直接读取该文件执行建表，不在代码里复制一份（避免漂移）。若将来打包分发，需要把该文件随包发布或在构建期内联。
+DDL 唯一来源是 `docs/phase2/schema.sql`：`openStore()` 直接读取执行；实现层额外建两个防护触发器（清单不可改、已完成清单不可删）。
 
 ## 2. 连接契约
 
-`openStore()` 每次打开都执行并**读回校验**：
+可写模式：`journal_mode=wal / synchronous=2 / foreign_keys=1 / busy_timeout=5000`，逐项读回校验，不一致抛 `PRAGMA_CONTRACT_FAILED`。
 
-| PRAGMA | 期望 |
-|---|---|
-| `journal_mode` | `wal` |
-| `synchronous` | `2`（FULL） |
-| `foreign_keys` | `1` |
-| `busy_timeout` | `5000` |
+只读模式：不写任何 PRAGMA（`journal_mode` 是持久设置，只读回检查），仅设置连接级 `foreign_keys/busy_timeout` 并校验；缺库抛 `STORE_NOT_FOUND`、缺表抛 `SCHEMA_MISSING`、库不是 WAL 抛 `PRAGMA_CONTRACT_FAILED`；不创建父目录。
 
-任一项读回不一致 → `PRAGMA_CONTRACT_FAILED`（带 `pragma/actual/expected`），拒绝继续。
+写事务一律 `BEGIN IMMEDIATE`，`tx()` 对整段事务做有上限指数退避（5 次，20ms 起）；`COMMIT` 抛错 → `TXN_UNKNOWN`，不重放。
 
-写事务一律 `BEGIN IMMEDIATE`，遇到 `SQLITE_BUSY` 有上限指数退避（5 次，20ms 起），超限抛 `SQLITE_BUSY`。
+## 3. event_hash 契约
 
-## 3. event_hash 契约（第六轮审查要求）
+覆盖完整事件对象（`id/fp/seq/at/kind/text/title/dedupeKey/data`）；键递归排序、数组保序、UTF-8、SHA-256。
 
-- 覆盖**完整事件对象**：`id / fp / seq / at / kind / text / title / dedupeKey / data`。
-- 序列化确定性：对象键递归排序、数组保序、UTF-8。
-- `events.hash` 已存在 → 先重算核对；不符抛 `HASH_MISMATCH`（不静默覆盖）。
-- 不存在 → 归档时补算并写入 `archive_items.event_hash`。
-- 归档文件写完后，`verifyAgainstManifest()` **逐条**重算文件内事件并与清单比对，条数/ID 集合/重复/hash 任何一项不符都抛错。
+`events.hash` 存在先重算核对，不符抛 `HASH_MISMATCH`；不存在则归档时补算写入 `archive_items.event_hash`。
+
+归档文件写完后由 `verifyArchive()` **逐条**重算，与清单比对（条数/ID 集合/重复/hash 任一不符即失败）。
+
+`canonicalJson` 对非无损值显式报错（见 §0 表格），迁移历史脏数据时会被明确拦下而不是悄悄改值。
 
 ## 4. 归档状态机与恢复
 
-状态：`prepared → file_written → indexed → completed`，另有 `failed`。
+`prepared → file_written → indexed → completed`，另有 `failed`。
 
-- `beginArchive({ids})`：同一事务内读热区事件、逐条核 hash、写 `archives`（含 `ids_digest`、唯一 `path`）+ `archive_items` 清单（`active=1`）。清单存在后**不允许修改**：适配器不提供修改入口，且建了触发器拒绝 `UPDATE archive_items.event_hash/event_id/archive_name/fp`。
-- `markFileWritten(name, {digest, count})`：校验条数，登记文件 digest。
-- `indexArchive(name)`：按清单从热区写 `archive_events`（触发 `archive_fts`），状态 → `indexed`。
-- `completeArchive(name)`：校验索引 ↔ 清单 ↔ `ids_digest`，同一事务里删热区、`active=0`、`completed`。
-- `repairArchives({readArchive})`：
+- `beginArchive({ids})`：事务内读热区、逐条核 hash、写 `archives`（`ids_digest`、唯一 `path`）+ `archive_items` 清单（`active=1`）。
+- `markFileWritten(name, {digest?, count?})`：不传 digest 时由 Adapter 读文件字节算出；校验条数。
+- `verifyArchive(name,{requireDigest})`：**唯一校验入口**——文件存在 → 字节 digest ↔ `archives.digest` → 条数 ↔ `expected_count` → ID 集合 ↔ 清单 → 逐条 hash → `ids_digest`。
+- `indexArchive(name)`：按清单写 `archive_events` → `indexed`。
+- `completeArchive(name)`：先 `verifyArchive(requireDigest)`，再在同一事务里比对索引 ↔ 清单，删热区 + `active=0` + `completed`。
+- `repairArchives()`：任何推进到 `completed` 的路径都先过 `verifyArchive`；校验失败 → 状态置 `failed`、`error` 记因、热区**不删**、报告 `errors`。
 
 | 状态 | 恢复动作 |
 |---|---|
-| `prepared` + 文件不存在 | 删除任务与清单；**热区事件保留** |
-| `prepared` + 文件存在 | 校验文件 → 记为 `file_written` → 索引 → 完成 |
-| `file_written` | 索引 → 完成 |
-| `indexed` | 完成 |
-| `failed` | 不自动重试；报告中列出，需新建任务（新 path，不覆盖旧文件） |
-
-失败时**绝不删除热区事件**（条数/ID/hash 校验都发生在删除之前，且删除与 `completed` 同事务）。
+| `prepared` + 文件不存在 | 删除任务与清单；热区事件保留 |
+| `prepared` + 文件存在 | 校验（补算 digest）→ `file_written` → 索引 → 完成 |
+| `file_written` | 校验（digest 必填）→ 索引 → 完成 |
+| `indexed` | 校验 → 完成 |
+| `failed` | 不自动重试，报告中列出；需新建任务（新 path） |
 
 ## 5. 测试结果
 
-`node tests/sqlite-adapter.test.mjs`：**14/14 通过，连跑 3 轮稳定**。
+`node tests/sqlite-adapter.test.mjs`：**24/24 通过**（连跑 3 轮一致）。
 
 | 用例 | 覆盖 |
 |---|---|
 | A | 四项 PRAGMA 读回 |
-| B | 事件写入 + dedupe（同 key 返回同一 id） |
+| B | 事件写入 + dedupe |
 | C | 哈希确定性、键序无关 |
 | D | ≥3 字 FTS 命中、<3 字 LIKE 回退 |
-| E | 记忆写入/修正（旧条目转 corrected） |
-| F | 镜像账本 pending → completed / failed |
-| G | 归档正常路径 + 归档后仍可 FTS 检索 + 清单 `active=0` |
-| H | 崩溃：`prepared` + 文件已存在 → 恢复完成 |
+| E | 记忆写入/修正 |
+| F | 镜像账本；重试**不覆盖**首次 snapshot |
+| G | 归档正常路径 + 归档后检索 + `allEvents` 含完整 `data` |
+| H | 崩溃：`prepared` + 文件 → 完成 |
 | I | 崩溃：`prepared` 无文件 → 删任务、热区保留 |
 | J | 崩溃：`file_written` / `indexed` → 完成 |
-| K | 清单不可变：直接 UPDATE `event_hash` 被触发器拒绝 |
+| K | 清单不可变（UPDATE 被拒） |
 | L | 文件被换内容 → 清单校验失败 |
-| M | `failed` 重试：新任务/新 path，旧记录与错误保留 |
-| N | 6 进程并发同 dedupeKey → 1 条事件、同一 id |
+| M | `failed` 重试：新任务/新 path，旧记录保留 |
+| N | 6 进程同 dedupeKey → 1 条事件、同一 id |
+| O | `file_written` 后文件被改 → `complete` 拒绝、热区保留 |
+| P | `indexed` 后文件损坏 → `repair` 明确失败、状态 `failed`、热区保留 |
+| Q | `allEvents` 归档事件带完整 `data` |
+| R | 归档文件缺失 → `ARCHIVE_FILE_MISSING` |
+| S | readOnly：可读不可写、缺库失败、不建目录 |
+| T | `recordWithMirror` 原子性；失败不留事件/账本 |
+| U | `canonicalJson` 边界（undefined/NaN/Infinity/BigInt/函数/循环） |
+| V | `truncated` 按真实扫描判定、排序稳定 |
+| W | 清单 DELETE 保护（completed 不可删、prepared 可删） |
+| X | 两进程写不同事件都成功 |
 
-## 6. 已知限制（按设计范围，不在本步处理）
+## 6. 已知限制
 
-- 没有 JSON → SQLite 迁移工具、没有双写、没有业务接线（下一步）。
-- `repairArchives` 不扫描孤立归档文件（无清单的文件不会被删除），只处理有任务记录的情形；孤立文件清理留到迁移/维护阶段。
-- 短查询 LIKE 有扫描上限（2000 行/区），返回 `truncated` 标记；这是设计 §5.4 的既定行为。
-- 并发测试覆盖的是「6 个进程抢同一个 dedupeKey」；Windows 跨用户会话的命名管道/文件锁语义未验证（技术债）。
-- `node:sqlite` 在 Node 24 仍标记实验性，升级 Node 大版本时需要回归本测试。
+- 无迁移工具、无双写、无业务接线（下一步）。
+- `repairArchives` 不扫描孤立归档文件；无清单的文件不会被删除（留到维护阶段）。
+- 短查询 LIKE 扫描上限 2000 行/区，超出置 `truncated`（设计 §5.4）。
+- Windows 跨用户会话的文件/命名管道语义未验证（技术债）。
+- `node:sqlite` 在 Node 24 仍标记实验 API，升级大版本需回归本测试。
+- 只读连接要求库已是 WAL；非 WAL 库只读打开会明确失败（不会替它改配置）。
 
 ## 7. 回滚
 
-本分支只新增文件、不修改任何现有代码路径；回滚 = 不合并该分支即可。生产库从未创建，无数据影响。
+本分支只新增文件与实现层触发器，不改现有代码路径；回滚 = 不合并该分支。生产库从未创建，无数据影响。
 
-## 8. 下一步（等审查）
+## 8. 下一步（等第二轮审查）
 
-1. JSON → SQLite 迁移工具（含备份、校验、可回滚）。
-2. 影子读（JSON 与 SQLite 查询结果比对）。
-3. 专项测试（并发、崩溃、归档检索、投影重建）。
-4. 七天双写与六项一致性指标。
+1. 通过后：JSON → SQLite 迁移工具（备份/校验/可回滚）。
+2. 影子读、专项测试、七天双写与六项一致性指标。
