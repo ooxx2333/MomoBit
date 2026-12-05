@@ -42,6 +42,7 @@ try {
         code: e.code ?? null,
         stage: e.info?.stage ?? null,
         causeCode: e.info?.causeCode ?? null,
+        cause: e.info?.cause ?? null,
         attempts: e.info?.attempts ?? null,
         elapsedMs: e.info?.elapsedMs ?? null,
         message: String(e.message ?? e),

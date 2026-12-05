@@ -1,17 +1,18 @@
-# R5：Kernel 共享初始化接入——实现报告
+# R5/R6：Kernel 共享初始化接入——实现报告
 
 - 日期：2026-12-06
-- 分支：`impl/archive-state-machine-a`（父提交 `b88448d`，方案文档提交）
-- 授权来源：用户 R5 正式授权 + R4 裁决（Q1–Q7），见 lead 任务单
+- 分支：`impl/archive-state-machine-a`
+- 提交：`69a7a8f`（R5 实现，父 `b88448d`）+ R6 补测提交（只改测试与本文档，父 `69a7a8f`）
+- 授权来源：用户 R5 正式授权 + R4 裁决（Q1–Q7）；R6「先补测再验收」决定
 - 范围：**只接入初始化**。A 阶段（归档状态机 / `archive_id` 语义 / 归档 path 相对化）未触碰。
 
 ## 1. 交付物与授权核对
 
 | 文件 | 变更 | 授权 |
 | --- | --- | --- |
-| `whale/tools/lib/storage/sqlite-kernel.mjs` | 修改（+90/−29） | ✅ 授权内 |
-| `whale/tests/kernel-init-contract.test.mjs` | 新增（KI-1…KI-6，7 项） | ✅ 授权内 |
-| `whale/tests/kernel-init-child.mjs` | 新增（真实子进程辅助，无测试断言） | ✅ 授权内（子进程辅助） |
+| `whale/tools/lib/storage/sqlite-kernel.mjs` | R5 修改（+90/−29）；R6 **零行为改动** | ✅ 授权内 |
+| `whale/tests/kernel-init-contract.test.mjs` | 新增（KI-1…KI-10，11 项） | ✅ 授权内 |
+| `whale/tests/kernel-init-child.mjs` | 新增（真实子进程辅助，无测试断言；R6 仅让其多 emit `info.cause`） | ✅ 授权内（子进程辅助） |
 | `whale/docs/phase22/KERNEL_INIT_INTEGRATION_REPORT.md` | 新增（本文件） | ✅ 授权内 |
 | `init.mjs` / `store.mjs` / Adapter / `StoragePort` / `JsonStorage` / `schema.sql` / 归档状态机 / `repairArchives` | **零改动** | 禁止项，已核对 `git status` 与 `git diff --stat` |
 
@@ -59,49 +60,59 @@ node tests/kernel-init-contract.test.mjs
 | 用例 | 证明的性质 | 结果 |
 | --- | --- | --- |
 | KI-1 | 打开后 `journal_mode=wal` / `synchronous=2` / `foreign_keys=1` / `busy_timeout=5000`；2 个 guard 触发器存在 | 通过 |
-| KI-2 | `tx` / `archiveWrite` / `lock` / `checkpoint` 结束后 `busy_timeout` 恢复 5000；`begin` 超时（`MEMORY_DB_BUSY`）路径同样恢复 | 通过 |
+| KI-2 | `tx` / `archiveWrite` / `lock` / `checkpoint` 成功后 `busy_timeout` 恢复 5000；gate 超时（外部租约占 gate）断言 `stage='gate'`；begin 路径改由 KI-7 覆盖，不再用 `k.lock()` 冒充 | 通过 |
 | KI-3 | 8 个真实子进程并发首建 × 3 轮：全部成功、8 次自增全落盘、namespace 仅 1 行、PRAGMA/guard 达标 | 通过 |
-| KI-4a | delete 旧库 + 子进程 `BEGIN EXCLUSIVE`：WAL 切换在预算内失败（`stage=contract`、`INIT_RETRY_EXHAUSTED`、attempts=40、elapsed≈5.5s）；锁释放后重开成功、数据 42 不变、guard 补齐、checkpoint digest 保留 | 通过 |
-| KI-4b | WAL 完整库 + 子进程 `BEGIN IMMEDIATE`：预算耗尽（`stage=namespace`、`INIT_BUDGET_EXCEEDED`、attempts≥2、elapsed≈11.2s），释放后重开成功、数据 7 完整、持锁进程未提交行不可见 | 通过 |
+| KI-4a | delete 旧库 + 子进程 `BEGIN EXCLUSIVE`：WAL 切换在预算内失败（`stage=contract`、`INIT_RETRY_EXHAUSTED`、attempts=40、elapsed≈5.5s，并断言 `elapsedMs≥3000` 证明 40×100ms 不是立即失败）；释放后重开成功、数据 42 不变、guard 补齐、checkpoint digest 保留 | 通过 |
+| KI-4b | `assert.equal(INIT_BUDGET_MS, 10000)` 钉住预算；WAL 完整库 + 子进程 `BEGIN IMMEDIATE`：预算耗尽（`stage=namespace`、`INIT_BUDGET_EXCEEDED`、attempts≥2、elapsed≈11.2s，窗口 9.5–16s 含在途 busy 等待），释放后重开成功、数据 7 完整、持锁进程未提交行不可见 | 通过 |
 | KI-5 | guard 不阻断 `archiveWrite`（首写）；同 name 重试失败于 `UNIQUE(archives.fp, path)` 而非 guard；篡改 hash / 删除已完成清单被 guard 拒绝；`recursive_triggers=0` 断言与 `=ON` 时的 REPLACE 拦截 | 通过 |
-| KI-6 | 确定性坏库：`KERNEL_INIT_FAILED`、`stage=contract`、attempts=1、`causeCode=ERR_SQLITE_ERROR`、`cause` 含 `no such column` | 通过 |
+| KI-6 | 确定性坏库：`KERNEL_INIT_FAILED`、`stage=contract`、attempts=1、`causeCode==='ERR_SQLITE_ERROR'`、`info.cause` 为字符串且匹配 `no such column`、耗时 < 3000ms | 通过 |
+| KI-7 | **begin 争用**：真实外部进程持 `BEGIN IMMEDIATE`、gate 空闲，`tx` reject `MEMORY_DB_BUSY` 且 `stage='begin'`、耗时 3.5–6s、失败后 `busy_timeout=5000`；释放后 `tx` 成功 | 通过 |
+| KI-8 | **checkpoint deadline**：同外部锁、gate 空闲，`checkpoint()` reject `MEMORY_DB_BUSY`、`stage='checkpoint'`、3.5–6s、恢复 5000；释放后可 checkpoint（count=9） | 通过 |
+| KI-9 | **archiveWrite deadline**：同外部锁，`archiveWrite('a-lock')` reject `MEMORY_DB_BUSY`、`stage='archive'`、3.5–6s、恢复 5000；释放后可成功归档另一 name（不断言孤儿文件，只清临时目录） | 通过 |
+| KI-10 | **open stage**：`momo.sqlite` 建成目录后初始化抛 `KERNEL_INIT_FAILED`、`stage='open'`、`causeCode='ERR_SQLITE_ERROR'`、`info.cause` 含 `unable to open database file` | 通过 |
 
-实际输出：`R5 Kernel 初始化契约全部通过：7 项`，退出码 0，整轮墙钟约 23s（其中 KI-4a ≈5.6s、KI-4b ≈11.3s）。
+实际输出：`R6 Kernel 初始化契约全部通过：11 项`，退出码 0，整轮墙钟约 36s（KI-4a ≈5.6s、KI-4b ≈11.3s、KI-7/8/9 各 ≈4.1s）。
 
 回归（全部实际执行，非静态审查）：
 
-| 命令（cwd） | 结果 |
-| --- | --- |
-| `node tests/kernel-sqlite.test.mjs`（whale/） | `S2 全部通过：15 项`，exit 0 |
-| `node tests/storage-contract.test.mjs`（whale/） | 7 项断言通过，`storage 契约测试通过`，exit 0 |
-| `node tests/kernel-atomic-parity.test.mjs`（whale/） | `kernel 字节级对照通过`，exit 0 |
-| `node tests/kernel-s1-acceptance.test.mjs`（whale/） | `S1 验收通过（S1-1…S1-8）`，exit 0 |
-| `node tests/kernel-s1-legacy-parity.test.mjs`（whale/） | `S1-8 旧版/新版字节一致`，exit 0 |
-| `node tests/memory-phase1.test.mjs`（whale/） | `21 passed, 0 failed`，exit 0 |
-| `node --test tests/memory-phase11.test.mjs`（whale/） | `tests 11 / pass 11 / fail 0`，exit 0 |
-| `node tests/sqlite-migrate.test.mjs`（whale/） | `28/28 通过`，exit 0 |
-| `node whale/tests/sqlite-adapter.test.mjs`（仓库根） | 38 项断言通过，exit 0 |
+| 命令（cwd） | 结果 | 退出码 / 墙钟 |
+| --- | --- | --- |
+| `node tests/kernel-sqlite.test.mjs`（whale/） | `S2 全部通过：15 项` | 0 / 12s |
+| `node tests/storage-contract.test.mjs`（whale/） | 7 项断言通过，`storage 契约测试通过` | 0 / <1s |
+| `node tests/kernel-atomic-parity.test.mjs`（whale/） | `kernel 字节级对照通过` | 0 / 1s |
+| `node tests/kernel-s1-acceptance.test.mjs`（whale/） | `S1 验收通过（S1-1…S1-8）` | 0 / 1s |
+| `node tests/kernel-s1-legacy-parity.test.mjs`（whale/） | `S1-8 旧版/新版字节一致` | 0 / <1s |
+| `node tests/memory-phase1.test.mjs`（whale/） | `21 passed, 0 failed` | 0 / <1s |
+| `node --test tests/memory-phase11.test.mjs`（whale/） | `tests 11 / pass 11 / fail 0` | 0 / 5s |
+| `node tests/sqlite-migrate.test.mjs`（whale/） | `28/28 通过` | 0 / 4s |
+| `node whale/tests/sqlite-adapter.test.mjs`（仓库根） | 38 项断言通过（ASCII 路径，无 `:18` URL 编码问题） | 0 / 2s |
 
-未出现失败；并发首建与锁冲突路径的重试行为已由 KI-3 / KI-4 覆盖（KI-4 中 40 次重试与 2 轮预算均为真实发生）。
+未出现失败；并发首建与锁冲突路径的重试行为已由 KI-3 / KI-4 覆盖（KI-4 中 40 次重试与 2 轮预算均为真实发生）；begin / checkpoint / archiveWrite 的 deadline 与 open 阶段由 KI-7…KI-10 用真实外部进程补齐。所有持锁子进程都在 `finally` 中 `stopChild`（SIGTERM + 等待 exit），无残留进程。
 
 ## 6. 静态审查 vs 真实执行
 
 - 「Kernel 初始化后四项 PRAGMA 达标」：静态看旧代码缺断言、`begin` 会降级；真实执行 KI-1/KI-2 证明达标且运行期恒定。
 - 「guard 已存在」：静态看旧代码从不创建 guard；真实执行 KI-1 证明本次初始化补齐 2 个。
 - 「并发首建 8×3」：静态不可判定；真实子进程 3 轮全过（方案附录 A 曾测旧实现 8 进程 58/64 失败）。
-- 「预算耗尽」：真实执行证明 11.2s 内确定失败且 error shape 可观测；**未**证明严格 ≤10s（见 §4-D3）。
+- 「预算耗尽」：真实执行证明 11.2s 内确定失败且 error shape 可观测；**未**证明严格 ≤10s（见 §4-D3，用户已接受软上界）。
 - 「旧库升级」：真实执行 KI-4a 证明失败不落半成品、重开补齐 guard、数据与 checkpoint 完整。
+- 「begin / checkpoint / archiveWrite 的 deadline」：静态看只改了调用点；真实执行 KI-7/8/9 分别断言 `stage='begin'|'checkpoint'|'archive'`、3.5–6s、失败后 busy_timeout=5000、释放后成功——证明 gate 与 SQLite busy 共享同一 deadline 且错误确定。
+- 「open 失败包装」：静态看 `new DatabaseSync` 已被 try/catch；真实执行 KI-10 证明 `stage='open'`、`causeCode='ERR_SQLITE_ERROR'`、`info.cause` 可观测。
 
 ## 7. 遗留风险与后续
 
 - **Q2 句柄泄漏（暂缓，未修）**：初始化失败时 `DatabaseSync` 句柄不关闭，Windows 上会锁住目录（`fs.rmSync` 报 `EPERM`）。本提交的「预算耗尽」不涉及额外等待/定时器，但**句柄仍在**，需单独工单。风险：失败后调用方无法立刻删除库目录；不影响后续重开（同一路径可再打开）。
 - **Q5 `recursive_triggers` 依赖**：Kernel 的 `INSERT OR REPLACE INTO archive_items` 依赖 `recursive_triggers=OFF`（默认）才不触发 guard 的隐式 DELETE。A 阶段必须移除该隐式 DELETE 依赖（改为显式 upsert / 先删后插受控路径），否则任何打开 `recursive_triggers` 的进程都会让归档失败。KI-5 已固化该依赖的测试证据。
-- **预算软上界**：最坏约 11.2s（多一个在飞 busy 窗口）。若要求硬 10s，需要给 `applyWritableContract` 注入预算参数（改 `init.mjs`，本提交禁止）。
+- **预算软上界（F1，用户已接受）**：10s 是决策上界，典型失败观测 11.2s、最坏约 15s（多一个在途 `busy_timeout=5000` 窗口）。用户已明确接受该软上界，KI-4b 窗口 9.5–16s 与注释固化。若未来要硬 10s，需给 `applyWritableContract` 注入预算参数（改 `init.mjs`，本提交禁止）。
 - **`begin()` 恢复 5000 的副作用**：`begin` 降级到 ≤100ms 只发生在等待写锁期间，`finally` 恢复；`TXN_UNKNOWN` 路径（`commitOrUnknown` 抛错）不经过 `begin`，因此恢复不受影响；`archiveWrite` 的 commit 失败同样在 `begin` 之外，恢复已先发生。
-- **A 阶段接口约束（本提交只留约束、不实现）**：归档 path 必须走 `init.mjs` 的 `archiveRootFor` / `archiveAbsPath` / `archiveRelPath`，与 Adapter 的 `dirname(file)/archive` 布局对齐；Kernel 现在仍写绝对 `file` 路径（`archiveWrite` 未改），A 阶段需改为相对路径并处理 `archives.path` 的 `UNIQUE(fp, path)` 语义。
+- **A 阶段接口约束（本提交只留约束、不实现）**：归档 path 必须走 `init.mjs` 的 `archiveRootFor` / `archiveAbsPath` / `archiveRelPath`，与 Adapter 的 `dirname(file)/archive` 布局对齐；Kernel 现在仍写绝对 `file` 路径（`archiveWrite` 未改），A 阶段需改为相对路径并处理 `archives.path` 的 `UNIQUE(fp, path)` 语义（F12）。
+- **A 阶段硬约束（F5）**：`INSERT OR REPLACE INTO archive_items` 的 `event_id` 部分唯一索引会让跨归档 REPLACE 静默抢认领（探测已复现：a2 覆盖 a1 的 claim）。A 阶段必须改为显式 `active=0` + 受控 upsert，不得依赖 REPLACE 的隐式删除。
 - **同 name `archiveWrite` 重试**：第二次调用在 `archives` 唯一约束失败（KI-5 固化），保持 Q6 不处理。
+- **转 R6 的测试审查项**：F2 `project()` 无 deadline/无写锁（当前仅 gate）；F4 初始化失败不 close 句柄（Q2 暂缓）；F6 `causeErrcode` 字段命名（当前用 `causeCode`，与 `sqlite-adapter` 的 `errInfo` 约定待统一）；F11 非 ASCII 路径（`sqlite-adapter` 在中文路径下 `:18` URL 编码问题偶发，本次用 ASCII 副本跑通）。
 - 未 push、未合并 `main`、未触碰生产目录 / `plugins-src` / 桃桃。
 
 ## 8. 结论
 
-本前置提交达成唯一目标：Kernel 复用已验收的初始化契约（WAL、`synchronous=FULL`、`foreign_keys=ON`、`busy_timeout=5000`、正式 schema、guard 触发器），不再自建 DDL/PRAGMA 权威；保留并扩大并发首建重试语义，补齐 10s 初始化预算与确定错误形状，修复 `begin` 对 `busy_timeout` 的永久降级。测试以真实子进程覆盖正常、并发、旧库、锁冲突、预算耗尽、确定性失败五类路径，8 套回归全部通过。
+本前置提交（R5）达成唯一目标：Kernel 复用已验收的初始化契约（WAL、`synchronous=FULL`、`foreign_keys=ON`、`busy_timeout=5000`、正式 schema、guard 触发器），不再自建 DDL/PRAGMA 权威；保留并扩大并发首建重试语义，补齐 10s 初始化预算（软上界已由用户接受）与确定错误形状，修复 `begin` 对 `busy_timeout` 的永久降级。
+
+R6 补测（不改实现行为）把证据补到 11 项：新增 begin / checkpoint / archiveWrite 三条 gate 空闲、真实外部进程持锁的 deadline 用例，以及 open 阶段失败用例；KI-6 强化为断言 `causeCode==='ERR_SQLITE_ERROR'` + `info.cause` 文本；KI-4b 钉住 `INIT_BUDGET_MS===10000`，KI-4a 增加 `elapsedMs≥3000` 下界。9 套回归全部通过，`git status` 干净，未 push、未合并。

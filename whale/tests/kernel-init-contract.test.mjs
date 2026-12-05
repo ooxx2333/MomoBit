@@ -80,11 +80,10 @@ await test('KI-2 begin 结束后 busy_timeout 恢复 5000（成功/租约/归档
   assert.equal(readBusyTimeout(k._raw), 5000)
   await k.checkpoint({ count: 2 })
   assert.equal(readBusyTimeout(k._raw), 5000)
-  // begin 超时路径同样恢复（S2-10 形态：外部租约占住写锁，gate 之后 begin 用尽预算）
+  // gate 层面的超时（stage='gate'）：外部租约占住 gate，tx 在 gate 队列里耗尽 deadline。
+  // begin 层面的超时由 KI-7 用真实外部进程持锁覆盖，不再用 lock() 冒充。
   const lease2 = await k.lock()
-  const t0 = Date.now()
-  await assert.rejects(() => k.tx(s => { s.count = 99 }), e => e.code === 'MEMORY_DB_BUSY')
-  assert.ok(Date.now() - t0 <= OP_DEADLINE_MS + 1500, '超时应落在 op deadline 附近')
+  await assert.rejects(() => k.tx(s => { s.count = 99 }), e => e.code === 'MEMORY_DB_BUSY' && e.info?.stage === 'gate')
   assert.equal(readBusyTimeout(k._raw), 5000)
   await lease2.release()
   k.close()
@@ -130,6 +129,7 @@ await test('KI-4a delete 旧库 + EXCLUSIVE 持锁：WAL 切换冲突在预算�
     assert.equal(f.causeCode, 'INIT_RETRY_EXHAUSTED', 'WAL 切换失败应立即重试，40 次后放弃')
     assert.equal(f.attempts, 40)
     assert.ok(f.elapsedMs <= INIT_BUDGET_MS + 1000, `必须在预算内失败：${f.elapsedMs}ms`)
+    assert.ok(f.elapsedMs >= 3000, `40×100ms 重试不应是立即失败：${f.elapsedMs}ms`)
     assert.ok(wall <= INIT_BUDGET_MS + 5000, `子进程整体耗时过长：${wall}ms`)
   } finally {
     await stopChild(holder)
@@ -148,6 +148,7 @@ await test('KI-4a delete 旧库 + EXCLUSIVE 持锁：WAL 切换冲突在预算�
 })
 
 await test('KI-4b WAL 库 + IMMEDIATE 持锁：预算耗尽（INIT_BUDGET_EXCEEDED），释放后重开成功', async () => {
+  assert.equal(INIT_BUDGET_MS, 10000, '预算常量必须稳定为 10s（软上界由用户接受）')
   const dir = tmp('ki4b-')
   const k0 = createSqliteKernel({ dir, initialState: { count: 0 } })
   await k0.tx(s => { s.count = 7 })
@@ -166,6 +167,8 @@ await test('KI-4b WAL 库 + IMMEDIATE 持锁：预算耗尽（INIT_BUDGET_EXCEED
     assert.equal(f.stage, 'namespace', '完整 schema 的 DDL 是 no-op，持锁时阻塞的是 namespace 写入')
     assert.equal(f.causeCode, 'INIT_BUDGET_EXCEEDED', '两轮 busy 等待后必须耗尽共享预算而不是无限等')
     assert.ok(f.attempts >= 2, `应至少两轮尝试：${f.attempts}`)
+    // 10s 是决策上界；在途的 sqlite busy 等待（busy_timeout=5000）不可抢占，
+    // 故失败观测为「10s + 一次在途 busy 窗口」（典型 11.2s，最坏约 15s）——用户已接受该软上界。
     assert.ok(f.elapsedMs >= 9500 && f.elapsedMs <= 16000, `耗时应在 10s 预算附近（含在飞 busy 等待）：${f.elapsedMs}ms`)
     assert.ok(wall <= 25000, `子进程整体耗时过长：${wall}ms`)
   } finally {
@@ -225,8 +228,98 @@ await test('KI-6 初始化失败错误形状：KERNEL_INIT_FAILED + stage + caus
   assert.equal(f.stage, 'contract')
   assert.equal(f.attempts, 1, '确定性错误不得重试')
   assert.match(String(f.message), /no such column/)
-  assert.ok(f.causeCode, '必须保留原始错误码用于观测')
+  assert.equal(f.causeCode, 'ERR_SQLITE_ERROR', 'driver 原始码必须原样透出')
+  assert.equal(typeof f.cause, 'string', 'info.cause 必须是可观测的字符串')
+  assert.match(f.cause, /no such column/, 'info.cause 保留原始错误文本')
   assert.ok(f.elapsedMs < 3000, `确定性失败应立即返回：${f.elapsedMs}ms`)
 })
 
-console.log(`\nR5 Kernel 初始化契约全部通过：${results.length} 项`)
+// KI-7…KI-9 用真实外部进程持写锁（BEGIN IMMEDIATE），且 gate 必须空闲：
+// 只有 gate 空闲时，失败才会落在 begin/checkpoint/archive 的 deadline 上，而不是 gate 队列。
+// 不允许用 k.lock() 冒充 begin 超时（那是 gate 层，见 KI-2）。
+await test('KI-7 begin 争用：外部进程持锁时 tx 以 begin stage 超时，恢复 5000，释放后可写', async () => {
+  const dir = tmp('ki7-')
+  const k = createSqliteKernel({ dir, initialState: { count: 0 } })
+  const holder = await startLockHolder(dir, 'immediate')
+  try {
+    const t0 = Date.now()
+    await assert.rejects(() => k.tx(s => { s.count = 99 }), e => {
+      assert.equal(e.code, 'MEMORY_DB_BUSY', '写锁争用应得到 MEMORY_DB_BUSY')
+      assert.equal(e.info?.stage, 'begin', '失败必须发生在 begin 而不是 gate')
+      return true
+    })
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed >= 3500 && elapsed <= 6000, `begin 应在 op deadline(4096ms) 附近超时：${elapsed}ms`)
+    assert.equal(readBusyTimeout(k._raw), 5000, 'begin 失败后必须恢复契约 busy_timeout')
+  } finally {
+    await stopChild(holder)
+  }
+  await k.tx(s => { s.count = 7 })
+  assert.equal((await k.read()).count, 7, '释放锁后写入必须成功')
+  k.close()
+})
+
+await test('KI-8 checkpoint 争用：外部持锁时以 checkpoint stage 超时，恢复 5000，释放后可 checkpoint', async () => {
+  const dir = tmp('ki8-')
+  const k = createSqliteKernel({ dir, initialState: { count: 0 } })
+  await k.tx(s => { s.count = 1 })
+  const holder = await startLockHolder(dir, 'immediate')
+  try {
+    const t0 = Date.now()
+    await assert.rejects(() => k.checkpoint({ count: 2 }), e => {
+      assert.equal(e.code, 'MEMORY_DB_BUSY')
+      assert.equal(e.info?.stage, 'checkpoint', 'checkpoint 必须走自己的 deadline，而不是裸 BEGIN 立即失败')
+      return true
+    })
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed >= 3500 && elapsed <= 6000, `checkpoint 应在 op deadline 附近超时：${elapsed}ms`)
+    assert.equal(readBusyTimeout(k._raw), 5000, 'checkpoint 失败后必须恢复契约 busy_timeout')
+  } finally {
+    await stopChild(holder)
+  }
+  await k.checkpoint({ count: 9 })
+  assert.equal((await k.read()).count, 9, '释放锁后 checkpoint 必须成功')
+  k.close()
+})
+
+await test('KI-9 archiveWrite 争用：外部持锁时以 archive stage 超时，恢复 5000，释放后可归档', async () => {
+  const dir = tmp('ki9-')
+  const k = createSqliteKernel({ dir, initialState: { count: 0 } })
+  const holder = await startLockHolder(dir, 'immediate')
+  try {
+    const t0 = Date.now()
+    await assert.rejects(() => k.archiveWrite('a-lock', { events: [{ id: 1 }] }), e => {
+      assert.equal(e.code, 'MEMORY_DB_BUSY')
+      assert.equal(e.info?.stage, 'archive', 'archiveWrite 必须走自己的 deadline')
+      return true
+    })
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed >= 3500 && elapsed <= 6000, `archiveWrite 应在 op deadline 附近超时：${elapsed}ms`)
+    assert.equal(readBusyTimeout(k._raw), 5000, 'archiveWrite 失败后必须恢复契约 busy_timeout')
+    // 失败发生在 begin 之前已写文件，因此会留下孤儿文件；此处不断言文件不存在，只清理临时目录。
+  } finally {
+    await stopChild(holder)
+  }
+  const wrote = await k.archiveWrite('a-ok', { events: [{ id: 2 }] })
+  assert.equal(wrote.count, 1)
+  assert.equal((await k.archiveRead('a-ok')).events[0].id, 2, '释放锁后归档必须成功')
+  k.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+await test('KI-10 open 失败：momo.sqlite 为目录时 KERNEL_INIT_FAILED stage=open，cause 可观测', async () => {
+  const dir = tmp('ki10-')
+  fs.mkdirSync(path.join(dir, 'momo.sqlite'))
+  let err = null
+  try { createSqliteKernel({ dir }) } catch (e) { err = e }
+  assert.ok(err, '打开失败必须抛 KERNEL_INIT_FAILED')
+  assert.equal(err.code, 'KERNEL_INIT_FAILED')
+  assert.equal(err.info?.stage, 'open')
+  assert.equal(err.info?.causeCode, 'ERR_SQLITE_ERROR')
+  assert.equal(typeof err.info?.cause, 'string', 'info.cause 必须保留原始错误文本')
+  assert.ok(err.info.cause.length > 0, 'info.cause 不得为空')
+  assert.match(err.info.cause, /unable to open database file/i)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+console.log(`\nR6 Kernel 初始化契约全部通过：${results.length} 项`)
