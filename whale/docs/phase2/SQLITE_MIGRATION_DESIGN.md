@@ -108,25 +108,39 @@
 
 ### 4.4.1 归档状态机与崩溃恢复（`repair archives`）
 
-归档是「文件 + 库」两处写，必须可判定、可恢复。每次归档是一条 `archives` 记录，状态推进：
+归档是「文件 + 库」两处写，必须可判定、可恢复。每次归档是一条 `archives` 记录，**记录在 `prepared` 时就生成唯一文件名并写进 `path`**（`archive-<fp>-<yyyyMMddTHHmmss>-<6位随机>.json`），恢复时按 `path` 精确对应，不靠时间范围猜归属。
+
+状态推进（正常路径 = 恢复路径）：
+
+```
+prepared → file_written → indexed → [校验] → BEGIN IMMEDIATE{删热区 + completed} COMMIT
+```
 
 | 状态 | 含义 | 崩溃后恢复动作 |
 | --- | --- | --- |
-| `prepared` | 已登记任务，文件未写 | 无文件 → 直接删除该任务（热区事件没动，零损失） |
-| `file_written` | 归档文件已落盘并登记 digest，索引未写 | 校验文件 digest → 用文件内容重建 `archive_events` → 推进到 `completed` |
-| `indexed` | 索引已写，热区未删 | 校验索引与文件条目集合一致 → **同一事务内**删除热区事件 + 置 `completed` |
-| `completed` | 热区已删、索引齐全 | 校验 `archive_events` 条数 = `expected_count`；文件缺失/digest 不符 → 报 `ARCHIVE_PAYLOAD_MISSING` / `ARCHIVE_DIGEST_MISMATCH`，不删任何东西 |
-| `failed` | 归档失败 | 只报告；**绝不删除热区事件**；可重试 |
+| `prepared` | 任务已登记，文件可能尚未写或已写但未登记 | **先看 `path` 是否存在**：<br>① 无文件 → 删除任务（热区未动，零损失）；<br>② 有文件 → 读文件、校验结构、核对事件 ID 集合与逐条 hash、重算 digest，全部通过则补登 `file_written`（`digest`/`ids_digest`/`count`）后进入下一状态；对不上 → 不删热区、不建索引，置 `failed` 并报告，等人工 |
+| `file_written` | 文件已落盘且登记，索引未写 | 校验 digest + ID 集合 + 逐条 hash → 重建 `archive_events` → **只推进到 `indexed`**（不能直接 `completed`） |
+| `indexed` | 索引已写，热区未删 | 校验索引 ↔ 文件（条数 + ID 集合 + 逐条 hash + digest）→ **同一事务内**删除热区事件 + 置 `completed` |
+| `completed` | 热区已删、索引齐全 | 复核条数/ID 集合/hash/digest；文件缺失或不符 → 报 `ARCHIVE_PAYLOAD_MISSING` / `ARCHIVE_DIGEST_MISMATCH` / `ARCHIVE_IDS_MISMATCH`，不删任何东西 |
+| `failed` | 归档失败 | 只报告；**绝不删除热区事件**；可重试（重试从 `prepared` 分支重新判定） |
+
+校验一律四项齐全，**不允许只看条数**：
+
+1. 事件**数量**（`expected_count`）；
+2. 事件 **ID 集合**（排序后 sha256 → `ids_digest`，避免“数量相同但内容被替换”）；
+3. **逐条事件 hash**（`archive_events.hash` 对文件里每条事件的 hash）；
+4. **文件整体 digest**。
 
 不变式：
 
 1. **删除热区事件与置 `completed` 必须在同一个事务里**，不存在「删了但没标完成」的中间态；反之亦然。
-2. `repair archives` 可在任意状态安全重跑（幂等）：重复索引 `INSERT OR IGNORE archive_events`，重复删除 `DELETE ... WHERE id IN (...)` 本就幂等。
-3. **任何情况下都不能因为归档失败而丢弃热区原始事件**——归档把热区事件删掉的前提是「文件已落盘且 digest 已校验」。
-4. 孤立归档文件（有文件、无 `archives` 记录）→ 补一条 `file_written` 记录后走正常恢复，不静默删除。
-5. 索引缺失载荷（`archive_events` 有、文件无）→ 报错并保留索引，供人工/重导出处理；不假装成功。
+2. **`file_written` 的恢复终点只能是 `indexed`**；是否删热区一律由 `indexed` 状态按同一套校验决定，正常归档与异常恢复走同一条路径。
+3. `repair archives` 可在任意状态安全重跑（幂等）：`INSERT OR IGNORE archive_events`、`DELETE ... WHERE id IN (...)` 本就幂等。
+4. **任何情况下都不能因为归档失败而丢弃热区原始事件**——归档把热区事件删掉的前提是「文件已落盘、digest 与 ID 集合与逐条 hash 全部校验通过」。
+5. 孤立归档文件（有文件、无 `archives` 记录）→ 按文件名解析出 `fp` 建 `prepared` 记录（`path` 固定），立刻按上面 `prepared + 有文件` 分支处理；**不静默删除**。
+6. 索引缺失载荷（`archive_events` 有、文件无）→ 报错并保留索引，供人工/重导出处理；不假装成功。
 
-`repair archives` 输出四类清单：`recovered`（已恢复）、`still_pending`（未能恢复，附原因）、`orphan_files`（孤立文件）、`errors`（digest/载荷错误）。
+`repair archives` 输出四类清单：`recovered`（已恢复）、`still_pending`（未能恢复，附原因）、`orphan_files`（孤立文件）、`errors`（digest/ID 集合/hash/载荷错误）。
 
 ### 4.5 持久性（评审问题 5）
 
@@ -364,6 +378,10 @@ modelProvider, modelName, storage, transcribe, asrModel
 | P | 归档恢复幂等：同一 `repair archives` 连跑三次，`archive_events` 行数、热区行数、文件数均不增不减 |
 | Q | 短查询边界：>2000 行时 2 字查询返回 `truncated:true`（不静默）；缩小窗口后能找回；结果按 `at DESC, id DESC` 稳定排序 |
 | R | `growth/style.md` 分区：汇总重建后追加区逐行保留（含 `<!-- ev:… -->` 标记），重跑重建不产生重复行 |
+| S | `prepared` + 文件已存在（写完文件、未提交 `file_written` 就强杀）：重启后按 `path` 找到文件，四项校验通过 → 补登 `file_written` → 重建索引 → 走统一路径完成；文件内容与热区 ID 集合对不上 → 置 `failed`、热区一条不少、不建索引 |
+| T | `file_written` 恢复只到 `indexed`：强杀在索引写完后、删热区前，重启后恢复流程必须先落 `indexed`、再做「删热区 + completed」同事务；断言不会出现「未校验就 completed」 |
+| U | 校验不只看条数：把归档文件里两条事件互换内容（条数不变）→ 恢复必须报 `ARCHIVE_IDS_MISMATCH` 或逐条 hash 不符；伪造 ID 集合 → `ids_digest` 不符明确失败；缺一条 → 数量不符明确失败 |
+| V | 唯一文件名：同一秒内发起两个归档，文件名不同且各自 `path` 可精确对应；孤立文件按文件名解析归属，不靠时间猜 |
 
 ---
 
@@ -392,6 +410,6 @@ modelProvider, modelName, storage, transcribe, asrModel
 
 ## 13. 交付说明
 
-本文件 + `schema.sql` + `REVIEW-ROUND1.md` / `REVIEW-ROUND2.md` / `REVIEW-ROUND3.md` 是唯一产出：**无实现代码、无迁移脚本、无 adapter、无数据库文件、未改生产、未恢复桃桃**。
+本文件 + `schema.sql` + `REVIEW-ROUND1.md` / `REVIEW-ROUND2.md` / `REVIEW-ROUND3.md` / `REVIEW-ROUND4.md` 是唯一产出：**无实现代码、无迁移脚本、无 adapter、无数据库文件、未改生产、未恢复桃桃**。
 
-版本：v4（对应 `REVIEW-ROUND3.md`）。与 v3 的差异只有五处：§4.4.1 归档状态机与 `repair archives`、§7/§4.2 投影协议合并为单一定义（§7.1 定 `style.md` 分区）、§12 检索风险描述按两套 FTS 纠正、§12.1 短查询扫描边界与排序、§11 新增 O–R 四个归档/投影/短查询用例。
+版本：v5（对应 `REVIEW-ROUND4.md`）。v5 相对 v4 只改归档恢复的三件事：①`prepared` 增加「文件已存在」分支（按 `path` 精确对应、四项校验通过才补登 `file_written`）②`file_written` 的恢复终点固定为 `indexed`，删热区统一在 `indexed` 的同事务里做 ③校验从「条数」升级为「条数 + ID 集合（`ids_digest`）+ 逐条 hash + 文件 digest」；另加 S–V 四个崩溃窗口用例。

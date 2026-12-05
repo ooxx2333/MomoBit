@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS archives (
   from_at        INTEGER,
   to_at          INTEGER,
   digest         TEXT,
+  ids_digest     TEXT,             -- sha256(排序后的事件 id 列表)：用于校验「ID 集合」而不是只看条数
   path           TEXT,
   error          TEXT,
   created_at     INTEGER NOT NULL,
