@@ -27,7 +27,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalJson, eventHash, fileDigest, idsDigest, resolveEventHash } from './hash.mjs';
-import { readContract, assertContract, applyWritableContract, assertReadableContract } from './init.mjs';
+import { applyWritableContract, assertReadableContract } from './init.mjs';
 
 function storeError(code, message, extra = {}) {
   const err = new Error(message);

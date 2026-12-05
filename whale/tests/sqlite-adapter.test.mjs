@@ -7,8 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { openStore, tx } from '../tools/lib/sqlite/store.mjs';
 import { canonicalJson, eventHash, fileDigest, sha256Buffer } from '../tools/lib/sqlite/hash.mjs';
 
@@ -497,6 +499,55 @@ test('AE beginArchive 返回 committed=true，且 prepared 行确实已提交', 
   }
   const items = store.manifest ? store.manifest(arc.name) : null;
   if (items) assert.equal(items.length, 1);
+});
+
+// 初始化失败探针：openStore 抛错时不关闭句柄（既有遗留，本阶段暂缓修复），
+// Windows 下会锁住库文件所在目录，所以放到子进程里跑；进程退出后 OS 回收句柄，父进程可正常清理。
+function probeReadOnlyOpen(file) {
+  const storeUrl = pathToFileURL(path.join(here, '..', 'tools', 'lib', 'sqlite', 'store.mjs')).href;
+  const script =
+    'import { openStore } from ' + JSON.stringify(storeUrl) + ';' +
+    'try {' +
+    '  openStore({ file: ' + JSON.stringify(file) + ', fp: ' + JSON.stringify(FP) + ', readOnly: true });' +
+    '  console.log(JSON.stringify({ threw: false }));' +
+    '} catch (e) {' +
+    '  console.log(JSON.stringify({' +
+    '    threw: true,' +
+    '    code: e.code,' +
+    '    missing: e.missing || null,' +
+    '    pragma: e.pragma || null,' +
+    '    actual: e.actual === undefined ? null : e.actual,' +
+    '    expected: e.expected === undefined ? null : e.expected,' +
+    '  }));' +
+    '}';
+  const out = execFileSync(NODE, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  return JSON.parse(out.trim().split(/\r?\n/).pop());
+}
+
+test('AF 初始化失败：只读打开缺表库 → SCHEMA_MISSING 且 missing 含全部必需表', () => {
+  const bare = path.join(dir, 'bare-wal.sqlite');
+  const raw = new DatabaseSync(bare);
+  raw.exec('PRAGMA journal_mode = WAL');
+  raw.close();
+  const r = probeReadOnlyOpen(bare);
+  const REQUIRED = ['events', 'archive_events', 'archives', 'archive_items', 'mirrors', 'memories'];
+  assert.equal(r.threw, true, 'openStore 必须抛出初始化错误');
+  assert.equal(r.code, 'SCHEMA_MISSING');
+  assert.equal(r.missing.length, REQUIRED.length, 'missing 必须覆盖全部必需表');
+  assert.ok(REQUIRED.every((t) => r.missing.includes(t)));
+});
+
+test('AG 初始化失败：只读打开非 WAL 库 → PRAGMA_CONTRACT_FAILED 且 pragma=journal_mode', () => {
+  const plain = path.join(dir, 'plain-delete.sqlite');
+  const raw = new DatabaseSync(plain);
+  raw.exec('CREATE TABLE t (x)');
+  raw.close();
+  const r = probeReadOnlyOpen(plain);
+  assert.equal(r.threw, true, 'openStore 必须抛出初始化错误');
+  assert.equal(r.code, 'PRAGMA_CONTRACT_FAILED');
+  assert.equal(r.pragma, 'journal_mode');
+  assert.equal(r.actual, 'delete');
+  assert.equal(r.expected, 'wal');
 });
 store.close();
 const failed = results.filter((r) => !r.ok);
