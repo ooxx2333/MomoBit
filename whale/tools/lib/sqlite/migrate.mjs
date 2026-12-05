@@ -1,4 +1,4 @@
-﻿/**
+/**
  * JSON → SQLite 迁移工具（阶段 2.1）
  *
  * 设计约束（对应 SQLITE_MIGRATION_DESIGN.md v6）：
@@ -43,14 +43,25 @@ function sha256(bytes) {
 function upsertChecked(db, { table, key, values, label = table }) {
   const keyCols = Object.keys(key);
   const row = db.prepare(`SELECT * FROM ${table} WHERE ${keyCols.map((c) => `${c} = ?`).join(' AND ')}`).get(...keyCols.map((c) => key[c]));
-  const norm = (v) => (v === null || v === undefined ? '' : String(v));
+  // 类型敏感比较：NULL 只等于 NULL，数字按数值、JSON 按 canonical、其余按原样字符串。
+  // 以前把 NULL 和 '' 视为相同，会让「没记录」和「明确记录空值」互相顶掉。
+  const same = (a, b) => {
+    const aNull = a === null || a === undefined;
+    const bNull = b === null || b === undefined;
+    if (aNull || bNull) return aNull && bNull;
+    if (typeof a === 'number' && typeof b === 'number') return a === b;
+    const as = String(a); const bs = String(b);
+    if (as === bs) return true;
+    if (/^-?\d+(\.\d+)?$/.test(as) && /^-?\d+(\.\d+)?$/.test(bs)) return Number(as) === Number(bs);
+    return false;
+  };
   if (!row) {
     const all = { ...key, ...values };
     const cols = Object.keys(all);
     db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => all[c]));
     return 'inserted';
   }
-  const diff = Object.keys(values).filter((c) => norm(row[c]) !== norm(values[c]));
+  const diff = Object.keys(values).filter((c) => !same(row[c], values[c]));
   if (diff.length) {
     throw new MigrationError('MIGRATION_ROW_CONFLICT', `${label} 主键已存在但内容不同：${JSON.stringify(key)}（列 ${diff.join('/')}）`, { table, key, fields: diff });
   }
@@ -329,7 +340,7 @@ function normalizeLegacyEvent(ev, fp) {
 }
 /** 预检：只读，给出 blocked / warning 与将要迁移的数量。 */
 export function preflight(opts) {
-  const src = loadSources(opts);
+  const src = opts.src || loadSources(opts);
   const counts = {
     events: Array.isArray(src.state?.events) ? src.state.events.length : 0,
     archiveEvents: src.archives.reduce((n, a) => n + a.events.length, 0),
@@ -354,7 +365,11 @@ export function preflight(opts) {
 
 /** 备份：把预检列出的文件复制到 backupDir，写 manifest.json（路径 + sha256 + 大小）。 */
 export function backup(opts) {
-  const src = loadSources(opts);
+  const src = opts.src || loadSources(opts);
+  if (src.problems.length) {
+    // 单独执行 migrate backup 时也必须拒绝：坏的源备份出来只会是坏备份。
+    fail('SOURCE_INVALID', '源数据有问题，拒绝备份（先修源，或在 runMigration 里看 preflight 报告）', { problems: src.problems });
+  }
   const backupDir = opts.backupDir || path.join(opts.home, '.migration-backup');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const dir = path.join(backupDir, stamp);
@@ -369,9 +384,41 @@ export function backup(opts) {
     if (after !== f.sha256) fail('BACKUP_HASH_MISMATCH', `备份后校验失败：${f.path}`);
     entries.push({ path: f.path, size: f.size, sha256: f.sha256 });
   }
-  const manifest = { version: MIGRATION_VERSION, createdAt: new Date().toISOString(), fp: src.fp, count: entries.length, files: entries };
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  const manifest = { version: MIGRATION_VERSION, createdAt: new Date().toISOString(), fp: src.fp, sourceDigest: manifestDigestOf(src), count: entries.length, files: entries };
+  // 先写临时文件再原子改名：进程在写 manifest 时被杀，不会留下「看起来完整」的半份清单。
+  const tmp = path.join(dir, '.manifest.json.tmp');
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2));
+  fs.renameSync(tmp, path.join(dir, 'manifest.json'));
   return { dir, manifest };
+}
+
+/** 源快照摘要：排序后的 {path,size,sha256} 列表。 */
+function manifestDigestOf(src) {
+  return sha256(canonicalJson(src.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))));
+}
+
+/** 判断 --resume 目标是不是「上次被强杀留下的空库」。 */
+function probeCrashedDatabase(file) {
+  let head = '';
+  try {
+    head = fs.readFileSync(file).subarray(0, 16).toString('binary');
+  } catch {
+    return 'broken';
+  }
+  if (!head.startsWith('SQLite format 3')) return 'not-sqlite';
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  let db = null;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    const hasId = db.prepare("SELECT value FROM meta WHERE key = 'migration.id'").get();
+    if (hasId) return 'has-id';
+    const counts = db.prepare('SELECT (SELECT COUNT(*) FROM events) + (SELECT COUNT(*) FROM archives) + (SELECT COUNT(*) FROM memories) + (SELECT COUNT(*) FROM archive_events) c').get();
+    return Number(counts.c) === 0 ? 'empty' : 'has-id';
+  } catch {
+    return 'broken';
+  } finally {
+    try { db?.close(); } catch {}
+  }
 }
 
 function insertMeta(db, fp, key, value) {
@@ -381,16 +428,28 @@ function insertMeta(db, fp, key, value) {
 /**
  * 迁移：把 JSON 源写进新的 SQLite。重复执行幂等；--resume 允许在已有库上继续。
  */
-export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) {
-  const src = loadSources({ home, dshHome });
+export function migrate({ home, dshHome, dbPath, archivesDir, resume = false, src: lockedSrc = null, expectDigest = null }) {
+  // 允许上层把「同一个已锁定快照」传进来（runMigration 就是这么做的），
+  // 这样备份、迁移、校验用的都是同一份源，而不是各自重新读一遍。
+  const src = lockedSrc || loadSources({ home, dshHome });
   if (src.problems.length) {
     const err = new MigrationError('SOURCE_INVALID', '源数据有问题，拒绝迁移', { problems: src.problems });
     throw err;
   }
   if (!dbPath) fail('MIGRATE_NO_TARGET', '没有指定目标 .sqlite 路径');
-  const exists = fs.existsSync(dbPath);
+  let exists = fs.existsSync(dbPath);
   if (exists && !resume) {
     fail('MIGRATE_TARGET_EXISTS', `目标已存在：${dbPath}（确认要续跑请加 --resume）`);
+  }
+  // 进程在第一次事务提交前被强杀，会留下一个空库（schema 已建、meta 没写）。
+  // 这种库没有数据可丢，改名归档后重来；有数据的库仍然严格拒绝。
+  if (exists && resume) {
+    const probe = probeCrashedDatabase(dbPath);
+    if (probe === 'not-sqlite') fail('MIGRATE_TARGET_INVALID', '目标文件不是 SQLite 数据库：' + dbPath);
+    if (probe === 'empty' || probe === 'broken') {
+      fs.renameSync(dbPath, dbPath + '.broken-' + Date.now());
+      exists = false;
+    }
   }
   const store = openStore({ file: dbPath, fp: src.fp, archiveRoot: archivesDir });
   const db = store.db;
@@ -400,22 +459,30 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
   try {
     // 源清单摘要：把「这次迁移读到的所有源文件」钉成一个不可变身份。
     // --resume 时只要有一个字节变了，摘要就对不上，必须拒绝续跑。
-    const manifestDigest = sha256(Buffer.from(canonicalJson(
-      [...src.files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })),
-    )));
+    const manifestDigest = manifestDigestOf(src);
+    if (expectDigest && expectDigest !== manifestDigest) {
+      fail('SOURCE_CHANGED_MID_MIGRATION', '源数据在备份之后、迁移之前发生了变化（摘要不一致），已停止写入', {
+        expected: expectDigest,
+        actual: manifestDigest,
+      });
+    }
 
     if (exists && resume) {
       const kv = Object.fromEntries(
         db.prepare("SELECT key, value FROM meta WHERE fp = ? AND key IN ('migration.id','migration.source_manifest_digest','migration.version')").all(src.fp).map((r) => [r.key, r.value]),
       );
-      if (!kv['migration.id']) fail('MIGRATE_NOT_OWNED', '目标库不是迁移工具创建的（缺少 migration.id），拒绝 --resume');
-      if (kv['migration.source_manifest_digest'] && kv['migration.source_manifest_digest'] !== manifestDigest) {
+      // 严格模式：三个身份元数据缺一不可。历史库/手工改过的库不能靠「猜」续跑。
+      const missing = ['migration.id', 'migration.source_manifest_digest', 'migration.version'].filter((k) => !kv[k]);
+      if (missing.length) {
+        fail('MIGRATE_RESUME_META_INCOMPLETE', '目标库元数据不完整，拒绝 --resume（请人工确认后迁到新库）', { missing });
+      }
+      if (kv['migration.source_manifest_digest'] !== manifestDigest) {
         fail('MIGRATE_RESUME_MISMATCH', '源数据在首次迁移后发生了变化（源清单摘要不同），拒绝续跑；请迁到新库', {
           expected: kv['migration.source_manifest_digest'],
           actual: manifestDigest,
         });
       }
-      if (kv['migration.version'] && kv['migration.version'] !== String(MIGRATION_VERSION)) {
+      if (kv['migration.version'] !== String(MIGRATION_VERSION)) {
         fail('MIGRATE_VERSION_MISMATCH', '迁移版本与首次迁移不同，拒绝续跑', { expected: kv['migration.version'], actual: String(MIGRATION_VERSION) });
       }
     }
@@ -603,8 +670,8 @@ export function migrate({ home, dshHome, dbPath, archivesDir, resume = false }) 
 }
 
 /** 校验：数量 + 逐事件 hash 汇总（源与库两侧各自计算，必须相等）。 */
-export function verify({ home, dshHome, dbPath, archivesDir }) {
-  const src = loadSources({ home, dshHome });
+export function verify({ home, dshHome, dbPath, archivesDir, src: lockedSrc = null }) {
+  const src = lockedSrc || loadSources({ home, dshHome });
   const store = openStore({ file: dbPath, fp: src.fp, archiveRoot: archivesDir, readOnly: true });
   const db = store.db;
   const problems = [];
@@ -719,6 +786,29 @@ export function verify({ home, dshHome, dbPath, archivesDir }) {
         if (!dbHash.has(id)) problems.push({ code: 'ARCHIVE_EVENT_MISSING', archive: a.name, eventId: id });
         else if (dbHash.get(id) !== expectHash) problems.push({ code: 'ARCHIVE_HASH_MISMATCH', archive: a.name, eventId: id });
       }
+      // archive_items 是「这份归档由哪些事件组成」的固定清单，恢复要靠它，
+      // 所以它也必须逐项校验：归属、成员、hash、active 状态。
+      const items = db.prepare('SELECT event_id, event_hash, active FROM archive_items WHERE archive_name = ?').all(a.name);
+      const itemMap = new Map(items.map((it) => [String(it.event_id), it]));
+      if (items.length !== fileIds.length) {
+        problems.push({ code: 'ARCHIVE_ITEMS_COUNT_MISMATCH', archive: a.name, expect: fileIds.length, actual: items.length });
+      }
+      for (const ev of payload.events || []) {
+        const id = String(ev.id);
+        const it = itemMap.get(id);
+        if (!it) {
+          problems.push({ code: 'ARCHIVE_ITEMS_MISSING', archive: a.name, eventId: id });
+          continue;
+        }
+        if (it.event_hash !== eventHash(normalizeLegacyEvent(ev, src.fp))) {
+          problems.push({ code: 'ARCHIVE_ITEMS_HASH_MISMATCH', archive: a.name, eventId: id });
+        }
+        if (Number(it.active) !== 1) problems.push({ code: 'ARCHIVE_ITEMS_INACTIVE', archive: a.name, eventId: id });
+      }
+      // 清单里不能有文件里没有的成员（归属/残留）。
+      for (const id of itemMap.keys()) {
+        if (!fileIds.includes(id)) problems.push({ code: 'ARCHIVE_ITEMS_ORPHAN', archive: a.name, eventId: id });
+      }
     }
     const archFts = db.prepare('SELECT COUNT(*) c FROM archive_fts').get().c;
     if (archFts !== actual.archiveEvents) problems.push({ code: 'ARCHIVE_FTS_MISMATCH', expect: actual.archiveEvents, actual: archFts });
@@ -730,14 +820,18 @@ export function verify({ home, dshHome, dbPath, archivesDir }) {
 }
 
 /** 端到端：预检 → 备份 → 迁移 → 校验，写 JSON + Markdown 报告。 */
-export function runMigration({ home, dshHome, dbPath, archivesDir, backupDir, resume = false, reportDir }) {
+export function runMigration({ home, dshHome, dbPath, archivesDir, backupDir, resume = false, reportDir, hooks = {} }) {
   const started = Date.now();
   const report = { version: MIGRATION_VERSION, startedAt: new Date(started).toISOString(), steps: [] };
   let step = 'preflight';
   try {
-    const pre = preflight({ home, dshHome });
+    // 整次迁移只读一次源：preflight / backup / migrate / verify 全部基于这份内存快照，
+    // 中途再比对一次摘要，确保「备份的」和「迁进去的」是同一份数据。
+    const snapshot = loadSources({ home, dshHome });
+    const pre = preflight({ home, dshHome, src: snapshot });
     report.fp = pre.fp;
     report.preflight = pre;
+    report.sourceDigest = manifestDigestOf(snapshot);
     if (!pre.ok) {
       report.ok = false;
       report.steps.push({ step: 'preflight', status: 'blocked', problems: pre.blocked });
@@ -746,15 +840,29 @@ export function runMigration({ home, dshHome, dbPath, archivesDir, backupDir, re
     report.steps.push({ step: 'preflight', status: 'ok', counts: pre.counts });
 
     step = 'backup';
-    const bak = backup({ home, dshHome, backupDir });
+    const bak = backup({ home, dshHome, backupDir, src: snapshot });
+    if (bak.manifest.sourceDigest !== report.sourceDigest) {
+      fail('SOURCE_CHANGED_MID_MIGRATION', '备份清单摘要与本次快照不一致，已停止', { expect: report.sourceDigest, actual: bak.manifest.sourceDigest });
+    }
     report.steps.push({ step: 'backup', status: 'ok', dir: bak.dir, files: bak.manifest.count });
 
+    // 测试缝：只在 tests 里用，模拟「备份完成之后、迁移开始之前源被改了」。
+    if (typeof hooks.afterBackup === 'function') hooks.afterBackup({ snapshot });
+    // 备份之后重新读一遍源：摘要变了就说明备份不是本次要迁的那份数据，必须停。
+    const afterBackup = loadSources({ home, dshHome });
+    if (manifestDigestOf(afterBackup) !== report.sourceDigest) {
+      fail('SOURCE_CHANGED_MID_MIGRATION', '源数据在备份之后发生了变化（备份与迁移不是同一份快照），已停止写入', {
+        expect: report.sourceDigest,
+        actual: manifestDigestOf(afterBackup),
+      });
+    }
+
     step = 'migrate';
-    const mig = migrate({ home, dshHome, dbPath, archivesDir, resume });
+    const mig = migrate({ home, dshHome, dbPath, archivesDir, resume, src: snapshot, expectDigest: report.sourceDigest });
     report.steps.push({ step: 'migrate', status: 'ok', stats: mig.stats, warnings: mig.warnings });
 
     step = 'verify';
-    const ver = verify({ home, dshHome, dbPath, archivesDir });
+    const ver = verify({ home, dshHome, dbPath, archivesDir, src: snapshot });
     report.steps.push({ step: 'verify', status: ver.ok ? 'ok' : 'failed', problems: ver.problems, expect: ver.expect, actual: ver.actual });
     report.ok = ver.ok;
   } catch (e) {
@@ -829,5 +937,7 @@ function writeReport(report, reportDir) {
   fs.writeFileSync(mdFile, lines.join('\n'));
   return { ...report, jsonFile, mdFile };
 }
+
+
 
 

@@ -106,3 +106,18 @@ node tools/bili.mjs migrate verify --db <file.sqlite>
 测试：`tests/sqlite-migrate.test.mjs` 16 个用例，连续三轮 16/16；Adapter 回归全部通过；`node --check` 全 0。
 
 已知限制：`upsertChecked` 的比对是字符串级（NULL 与空串等价）；崩溃恢复靠「缺失行补写 + 幂等比对」，没有真正的事务崩溃注入测试。
+
+## 8. 第三轮修复（v3：可靠性收紧）
+
+针对审查指出的六项：
+
+1. **备份与迁移同一份快照**：`runMigration()` 只调用一次 `loadSources()`，把同一份内存快照传给 preflight / backup / migrate / verify；备份清单新增 `sourceDigest`，备份后重新读源比对摘要，不一致抛 `SOURCE_CHANGED_MID_MIGRATION`；`migrate()` 也接受 `expectDigest` 复核。
+2. **`--resume` 严格校验**：`migration.id` / `migration.source_manifest_digest` / `migration.version` 缺一即 `MIGRATE_RESUME_META_INCOMPLETE`（不再「没有摘要就放行」）。
+3. **类型敏感比较**：`upsertChecked()` 的 `same()` 改为 NULL 只等于 NULL、数字按数值、数字字符串按数值、其余按原样字符串；`NULL` 与 `''` 不再互相顶掉。
+4. **`verify()` 补 `archive_items`**：清单条数、成员、`event_hash`、`active=1`、以及清单里多出来的成员都会有独立错误码（`ARCHIVE_ITEMS_COUNT_MISMATCH` / `ARCHIVE_ITEMS_MISSING` / `ARCHIVE_ITEMS_HASH_MISMATCH` / `ARCHIVE_ITEMS_INACTIVE` / `ARCHIVE_ITEMS_ORPHAN`）。
+5. **独立 backup 拒绝坏源**：`backup()` 先看 `src.problems`，有就抛 `SOURCE_INVALID`；manifest 先写 `.tmp` 再 `rename` 原子落盘。
+6. **故障测试 Q–V**：备份后源被改（阻断）、缺 `source_manifest_digest`（拒绝续跑）、NULL vs `''`（冲突）、`archive_items` 被改（verify 失败）、独立 backup 遇坏源（失败）、**真实强杀子进程后续跑**（`tests/sqlite-migrate-child.mjs` + `SIGKILL`）。
+
+附带：`--resume` 遇到「上次强杀留下的空库」（schema 已建、meta 未写、零数据）会改名为 `<db>.broken-<ts>` 后重来；有数据的库仍严格拒绝。
+
+测试：`tests/sqlite-migrate.test.mjs` 22 个用例，连续三轮 22/22；Adapter 回归 36 项全过；`node --check` 全 0。

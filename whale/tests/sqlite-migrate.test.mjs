@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { loadSources, preflight, backup, migrate, verify, runMigration } from '../tools/lib/sqlite/migrate.mjs';
 import { canonicalJson, eventHash } from '../tools/lib/sqlite/hash.mjs';
 import { fingerprint } from '../tools/lib/life-store.mjs';
@@ -367,6 +368,119 @@ test('P 中途中断：续跑补回缺失事件并重新完成', () => {
   assert.equal(ver.actual.events, 8);
 });
 
+test('Q 备份后源被改：备份与迁移不是同一份数据，必须阻断', () => {
+  const h = makeHome({ eventCount: 6, archiveCount: 0 });
+  const out = runMigration({
+    home: h.home,
+    dshHome: h.dshHome,
+    dbPath: path.join(h.root, 'q.sqlite'),
+    archivesDir: path.join(h.root, 'qa'),
+    backupDir: path.join(h.root, 'qbackup'),
+    reportDir: path.join(h.root, 'qreports'),
+    hooks: {
+      afterBackup: () => {
+        const stateFile = path.join(h.dshHome, 'whale-life', h.fp, 'state.json');
+        const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+        state.events.push({ id: 'q-late', at: 1, kind: 'observed', text: '备份之后才出现的', seq: 99, data: {} });
+        fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+      },
+    },
+  });
+  assert.equal(out.ok, false);
+  const failedStep = out.steps.find((s) => s.status === 'failed');
+  assert.ok(failedStep);
+  assert.equal(failedStep.error.code, 'SOURCE_CHANGED_MID_MIGRATION');
+});
+
+test('R 元数据不完整：删掉 source_manifest_digest 后续跑必须拒绝', () => {
+  const h = makeHome({ eventCount: 4, archiveCount: 0 });
+  const tdb = path.join(h.root, 'r.sqlite');
+  const adir = path.join(h.root, 'ra');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  s.prepare("DELETE FROM meta WHERE key = 'migration.source_manifest_digest'").run();
+  s.close();
+  assert.throws(
+    () => migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true }),
+    (e) => e.code === 'MIGRATE_RESUME_META_INCOMPLETE' && e.detail.missing.includes('migration.source_manifest_digest'),
+  );
+});
+
+test('S 类型敏感冲突：NULL 与空字符串不是同一个值', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 0 });
+  const stateFile = path.join(h.dshHome, 'whale-life', h.fp, 'state.json');
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  state.events[0].text = '';
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  const tdb = path.join(h.root, 's.sqlite');
+  const adir = path.join(h.root, 'sa');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  // title 是可空列：源里是 NULL，库里改成 '' —— 旧实现会把两者当成同一个值。
+  s.prepare("UPDATE events SET title = '' WHERE id = 'e0'").run();
+  s.close();
+  assert.throws(
+    () => migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume: true }),
+    (e) => e.code === 'MIGRATION_ROW_CONFLICT',
+  );
+});
+
+test('T 清单被改：verify 必须发现 archive_items 与归档不一致', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 1, perArchive: 3 });
+  const tdb = path.join(h.root, 't.sqlite');
+  const adir = path.join(h.root, 'ta2');
+  migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  const s = awaitDb(tdb);
+  // 触发器禁止删除清单，这里改 hash —— 同样能让清单与文件对不上。
+  // 清单有不可改触发器（Adapter 故意装的）；测试里先摘掉触发器，再改 hash。
+  s.prepare('DROP TRIGGER IF EXISTS trg_archive_items_immutable').run();
+  s.prepare("UPDATE archive_items SET event_hash = 'deadbeef' WHERE archive_name = 'arc-0.json' AND event_id = 'a0-0'").run();
+  s.close();
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, false);
+  assert.ok(
+    ver.problems.some((p) => ['ARCHIVE_ITEMS_COUNT_MISMATCH', 'ARCHIVE_ITEMS_MISSING', 'ARCHIVE_ITEMS_HASH_MISMATCH'].includes(p.code)),
+    JSON.stringify(ver.problems),
+  );
+});
+
+test('U 单独备份：源有问题时必须拒绝，不能备份出半份数据', () => {
+  const h = makeHome({ eventCount: 3, archiveCount: 0 });
+  fs.writeFileSync(path.join(h.dshHome, 'whale-life', h.fp, 'state.json'), '{ broken');
+  assert.throws(
+    () => backup({ home: h.home, dshHome: h.dshHome, backupDir: path.join(h.root, 'ub') }),
+    (e) => e.code === 'SOURCE_INVALID',
+  );
+});
+
+test('V 真强杀：子进程迁移中途被杀，续跑后仍能完整迁移', () => {
+  const h = makeHome({ eventCount: 2500, archiveCount: 2, perArchive: 150 });
+  const tdb = path.join(h.root, 'v.sqlite');
+  const adir = path.join(h.root, 'va');
+  const child = spawn(process.execPath, [
+    path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'sqlite-migrate-child.mjs'),
+    h.home, h.dshHome, tdb, adir,
+  ], { stdio: 'ignore' });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);
+  child.kill('SIGKILL');
+  let lastErr = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const resume = fs.existsSync(tdb);
+      migrate({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir, resume });
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+    }
+  }
+  assert.equal(lastErr, null, lastErr && lastErr.message);
+  const ver = verify({ home: h.home, dshHome: h.dshHome, dbPath: tdb, archivesDir: adir });
+  assert.equal(ver.ok, true, JSON.stringify(ver.problems));
+  assert.equal(ver.actual.events, h.eventCount);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 fs.rmSync(H.root, { recursive: true, force: true });
@@ -374,3 +488,5 @@ if (failed.length) {
   console.error('失败：' + failed.map((f) => f.name).join('、'));
   process.exit(1);
 }
+
+
