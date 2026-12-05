@@ -1,8 +1,8 @@
-# R5/R6/R7：Kernel 共享初始化接入——实现报告
+# R5/R6/R7/R8：Kernel 共享初始化接入——实现报告
 
 - 日期：2026-12-06
 - 分支：`impl/archive-state-machine-a`
-- 提交：`69a7a8f`（R5 实现，父 `b88448d`）→ `863f3eb`（R6 补测，只改测试与本文档）→ R7 收口修正（只改本文档与测试）
+- 提交：`69a7a8f`（R5 实现，父 `b88448d`）→ `863f3eb`（R6 补测，只改测试与本文档）→ `09d6e8f`（R7 收口修正，只改本文档与测试）→ R8 证据边界修正（docs-only）
 - 授权来源：用户 R5 正式授权 + R4 裁决（Q1–Q7）；R6「先补测再验收」；R7 架构复审修正
 - 范围：**只接入初始化**。A 阶段（归档状态机 / `archive_id` 语义 / 归档 path 相对化）未触碰。
 
@@ -35,7 +35,7 @@
 1. **完整 schema 的 DDL 是 no-op**：当库已完整初始化、另一进程持写锁时，`db.exec(schema)` 仅耗时约 5ms 就成功——`CREATE TABLE IF NOT EXISTS` 对已存在表不取写锁。真正阻塞的是随后 `namespace` 的 `INSERT OR IGNORE`（等满 `busy_timeout=5000`）。因此「WAL 完整库 + 他进程 `BEGIN IMMEDIATE`」的预算耗尽路径落在 `stage='namespace'`，而不是 DDL。
 2. 只有**缺表**的 WAL 库才会在 schema 的 DDL 处 busy（探测中删表后，DDL `busy` 5.5s）。
 3. **预算不能中断在飞的 busy 等待**：`applyWritableContract` 内部固定 `busy_timeout=5000`，不可注入；一轮失败最长耗时约 5.5s，预算 10s 在第二轮失败后判定，实测总耗时约 11.2s（超出约 1.2s）。这是软上界，已写入 §7。
-4. **空闲持锁进程的锁稳定性来自强引用，不是 WAL/shm 竞态**（架构复审实测，R7 修正）：`hold-lock` 子进程里若 `DatabaseSync` 没有强引用，V8 GC 会回收并 finalize 连接，把它持有的 `BEGIN IMMEDIATE` 写锁释放掉——约 8s 后父进程就能写入，这不是跨进程锁异常。helper 稳定的真实来源是 `setInterval` 回调闭包**强引用了 `db`**；周期写 `hold.tick` 只是让事务有实际写入，并非锁存续的原因。控制实验（同一 9s 等待，`--expose-gc`）：不引用 `db` → 另一连接 `BEGIN IMMEDIATE` 成功（FREE）；强引用 `db` → 9s 后仍 HELD，且 Kernel 以 `stage='begin'` 阻塞约 4.1s（op deadline）。本次复现结果：`{"no-ref":"FREE","strong-ref":"HELD"}`；强引用进程存活期间 `fs.rmSync` 目录报 `EPERM`，反过来印证连接句柄仍持有目录。
+4. **空闲持锁进程的锁稳定性来自强引用，不是 WAL/shm 竞态**（架构复审实测，R7/R8 修正）：`hold-lock` 子进程里若 `DatabaseSync` 没有强引用，V8 GC 会回收并 finalize 连接，把它持有的 `BEGIN IMMEDIATE` 写锁释放掉——在一次 GC 发生时（本次观测约 8s）父进程就能写入，这不是跨进程锁异常；8s 只是观测到的时刻，GC 时机本身不确定。helper 稳定的真实来源是 `setInterval` 回调闭包**强引用了 `db`**；周期写 `hold.tick` 只是让事务有实际写入，并非锁存续的原因。控制实验（同一 9s 等待，**未使用 `--expose-gc`**，GC 由分配压力触发；本报告不声称带该 flag 复现）：不引用 `db` → 另一连接 `BEGIN IMMEDIATE` 成功（FREE）；强引用 `db` → 9s 后仍 HELD，且 Kernel 以 `stage='begin'` 阻塞约 4.1s（op deadline）。强引用进程存活期间 `fs.rmSync` 目录报 `EPERM`，说明目录仍被某句柄占用、与连接未关闭一致，但不能唯一定位到该连接。
 
 ## 4. 与 `b88448d` 方案的偏差
 
@@ -109,7 +109,7 @@ node tests/kernel-init-contract.test.mjs
 - **`begin()` 恢复 5000 的副作用**：`begin` 降级到 ≤100ms 只发生在等待写锁期间，`finally` 恢复；`TXN_UNKNOWN` 路径（`commitOrUnknown` 抛错）不经过 `begin`，因此恢复不受影响；`archiveWrite` 的 commit 失败同样在 `begin` 之外，恢复已先发生。
 - **A 阶段接口约束（本提交只留约束、不实现）**：归档 path 必须走 `init.mjs` 的 `archiveRootFor` / `archiveAbsPath` / `archiveRelPath`，与 Adapter 的 `dirname(file)/archive` 布局对齐；Kernel 现在仍写绝对 `file` 路径（`archiveWrite` 未改），A 阶段需改为相对路径并处理 `archives.path` 的 `UNIQUE(fp, path)` 语义（F12）。
 - **A 阶段硬约束（F5）**：`INSERT OR REPLACE INTO archive_items` 的 `event_id` 部分唯一索引会让跨归档 REPLACE 静默抢认领（探测已复现：a2 覆盖 a1 的 claim）。A 阶段必须改为显式 `active=0` + 受控 upsert，不得依赖 REPLACE 的隐式删除。
-- **同名 `archiveWrite` 重试的 digest 错配（P2；A 阶段接线前必修，否则升 P1）**：重试时 `fs.writeFileSync` 在 `begin`/INSERT 之前就覆盖了同名归档文件，随后撞 `UNIQUE(archives.fp, path)` 回滚——DB 里保留旧的 `archives.digest`，文件内容已是新的，`archiveRead` 会永久报 `ARCHIVE_DIGEST_MISMATCH`。KI-5 已固化该失败路径；修复方向：先写临时文件、事务成功后再 rename，或重试前比较/清理旧记录。
+- **同名 `archiveWrite` 重试的 digest 错配（P2；A 阶段接线前必修，否则升 P1）**：重试时 `fs.writeFileSync` 在 `begin`/INSERT 之前就覆盖了同名归档文件，随后撞 `UNIQUE(archives.fp, path)` 回滚——DB 里保留旧的 `archives.digest`，文件内容已是新的，`archiveRead` 会永久报 `ARCHIVE_DIGEST_MISMATCH`。KI-5 固化了该 `UNIQUE` 拒绝；digest 错配的后果由代码路径与复审推理确认（未单独跑 `archiveRead` 复现）。修复方向：先写临时文件、事务成功后再 rename，或重试前比较/清理旧记录。
 - **孤儿归档文件（P3）**：`begin` 超时/失败（如 KI-9）会在 `archives/` 留下没有 `archives` 行的文件；`repairArchives` 只扫描 DB 行、不扫描孤儿文件，故不会被自动清理。A 阶段的临时文件/rename 方案可一并解决。
 - **构造期边界（Q4 的范围声明）**：本次只包装 `new DatabaseSync` 失败（`stage='open'`）。`createSqliteKernel` 里两次 `fs.mkdirSync`（库目录与 `archives/`）失败仍抛原生 `EEXIST`/`EACCES`/`ENOSPC`，没有 `KERNEL_INIT_FAILED`；如需构造期统一错误形状，必须把 mkdir 也纳入 try/catch（属实现改动，本提交未做）。
 - **转后续（R7/A 阶段）的测试审查项**：F2 `project()` 无 deadline/无写锁（当前仅 gate）；F4 初始化失败不 close 句柄（Q2 暂缓）；F6 `causeErrcode` 字段命名（当前用 `causeCode`，与 `sqlite-adapter` 的 `errInfo` 约定待统一）；F11 非 ASCII 路径（`sqlite-migrate.test.mjs:462` 与 `sqlite-adapter.test.mjs:18` 的 `new URL(import.meta.url).pathname` 未 decode，中文 worktree 下已复现 exit 1，与 R5–R7 改动无关）。
@@ -122,3 +122,5 @@ node tests/kernel-init-contract.test.mjs
 R6 补测（不改实现行为）把证据补到 11 项：新增 begin / checkpoint / archiveWrite 三条 gate 空闲、真实外部进程持锁的 deadline 用例，以及 open 阶段失败用例；KI-6 强化为断言 `causeCode==='ERR_SQLITE_ERROR'` + `info.cause` 文本；KI-4b 钉住 `INIT_BUDGET_MS===10000`，KI-4a 增加 `elapsedMs≥3000` 下界。9 套回归在 ASCII 路径下全部通过，`git status` 干净，未 push、未合并。
 
 R7 收口（只改文档与测试断言）：修正持锁稳定性机理为 GC finalize（§3-4，附控制实验）；KI-9 失败态补 DB 零行 + 孤儿文件断言，KI-2 gate 补耗时下界，KI-6 cause 断言排除包装文本；报告补同名重试 digest 错配（P2）、孤儿文件（P3）、构造期 mkdir 边界，以及中文路径回归失败的环境前提。仍不宣布验收通过，等待架构审查与用户裁决。
+
+R8（docs-only）按架构复审修正证据边界：控制实验未使用 `--expose-gc`，GC 由分配压力触发；「约 8s」改为「一次 GC 发生时（本次观测约 8s）」，不把 GC 时机写成固定周期；`EPERM` 只说明目录被某句柄占用，不唯一定位到该连接；「KI-5 已固化 digest 错配」改为「KI-5 固化 UNIQUE 拒绝，错配后果由代码路径与复审推理确认」。
