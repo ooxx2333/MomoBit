@@ -89,7 +89,8 @@ await test('S2-8 与 JSON Kernel 逻辑状态一致', async () => {
     await sk.tx(st => { st.count = s })
   }
   const a = await jk.read(); const b = await sk.read()
-  assert.equal(a.count, b.count, 'count 应一致')\n  assert.equal(b.count, 3)
+  assert.equal(a.count, b.count, 'count 应一致')
+  assert.equal(b.count, 3)
   sk.close()
 })
 
