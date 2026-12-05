@@ -16,6 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { acquireProcessLock } from './process-lock.mjs'
+import {createJsonKernel} from './storage/json-kernel.mjs'
 import { DSH_HOME } from './paths.mjs'
 import { LIFE_DEFAULTS, lifeConfig } from './life-config.mjs'
 import {checkHard,hardMessage} from './expression-hard.mjs'
@@ -36,6 +37,8 @@ export function createLifeStore({dshHome=DSH_HOME,account='',owner='',ownerName=
   const checkpointFile=path.join(dir,'checkpoint.json')
   const validate=s=>{if(s.version!==1||!Number.isInteger(s.revision)||!['events','memories','proposals','drafts','agenda','leases','archives'].every(k=>Array.isArray(s[k]))||!s.threads||!s.pending||!s.settings)throw Error('schema');validateDynamicState(s);validateRelations(s);validateAffect(s.affect);validateDiary(s.settings.diary);return s}
   const {checkpoint,read}=createLifePersistence({account,owner,file,checkpointFile,validate,digest})
+  // S1：持久化原语委托 JSON Kernel；业务六步仍在本文件 tx 的 hooks 里
+  const kernel=createJsonKernel({dir,file,checkpointFile,readState:read,project:()=>{},checkpointMeta:{account,owner}})
   const event=(s,kind,data={})=>{
     const e={id:id(),at:now(),kind,...data};s.events.push(e);observeEvent(s,e);if(cfg.enabled&&!cfg.paused)observeRelations(s,e,cfg.dynamicMemory);return e
   }
@@ -46,14 +49,9 @@ export function createLifeStore({dshHome=DSH_HOME,account='',owner='',ownerName=
     if(!String(account).trim()||!String(owner).trim())throw Error('长期状态写入需要明确账号和主人')
     checkOperation()
     fs.mkdirSync(dir,{recursive:true})
-    let release
-    for(let i=0;i<80;i++){
-      checkOperation()
-      try{release=await acquireProcessLock(file);break}catch(e){if(i===79)throw e;await new Promise(r=>setTimeout(r,50))}
-    }
-    try{
-      checkOperation()
-      const s=read(),before=JSON.stringify(s),boundaryBefore=captureSessionBoundary(s),c=cognitiveState(s)
+    let boundaryBefore,c
+    return kernel.tx(s=>{
+      boundaryBefore=captureSessionBoundary(s);c=cognitiveState(s)
       if(s.settings.dynamicPolicyVersion!==1){
         if(s.events.length||s.memories.length||c.jobs.length){
           for(const j of c.jobs)if(['extract','review','review_pending','retry_pending'].includes(j.stage)){j.stage='cancelled';j.tokenHash=null;j.reason='dynamic-policy-upgrade'}
@@ -63,25 +61,20 @@ export function createLifeStore({dshHome=DSH_HOME,account='',owner='',ownerName=
       }
       for(const e of s.events)if(!e.seq)e.seq=++c.seq
       ensureAffect(s,now())
-      const value=await fn(s)
-      if(sessionBoundaryChanged(boundaryBefore,s))s.settings.sessionBoundaryVersion=(s.settings.sessionBoundaryVersion??0)+1
-      syncAffect(s,now(),cfg)
-      validateAffect(s.affect)
-      validateDiary(s.settings.diary)
-      checkOperation();archive(s);checkOperation()
-      if(JSON.stringify(s)===before&&fs.existsSync(checkpointFile)){
-        // No new commit, but repair a missing/behind compatibility projection.
-        let projectionRevision
-        try{projectionRevision=JSON.parse(fs.readFileSync(file,'utf8')).revision}catch(e){if(e.code!=='ENOENT')throw e}
-        if(projectionRevision!==s.revision){try{atomic(file,s)}catch(e){if(!projectionOptional)throw e}}
-        return afterCommit?afterCommit(value):value
-      }
-      s.revision++;s.settings.checkpointSchema=1
-      atomic(checkpointFile,{schema:1,account,owner,digest:digest(s),state:s})
-      try{atomic(file,s)}catch(e){if(!projectionOptional)throw e}
-      return afterCommit?afterCommit(value):value
-    }
-    finally{await release()}
+      return fn(s)
+    },{
+      checkOperation,
+      projectionOptional,
+      afterCommit,
+      afterMutate:s=>{
+        if(sessionBoundaryChanged(boundaryBefore,s))s.settings.sessionBoundaryVersion=(s.settings.sessionBoundaryVersion??0)+1
+        syncAffect(s,now(),cfg)
+        validateAffect(s.affect)
+        validateDiary(s.settings.diary)
+        checkOperation();archive(s);checkOperation()
+        s.settings.checkpointSchema=1
+      },
+    })
   }
   function sources(s,ids) {
     if(!Array.isArray(ids)||!ids.length||ids.length>20)throw Error('需要 1–20 条真实来源事件')

@@ -58,7 +58,7 @@ function readJson(file) {
  * @param {(state) => void} [opts.project] 写 state.md 投影
  */
 export function createJsonKernel(opts) {
-  const { dir, file, checkpointFile, readState, project } = opts
+  const { dir, file, checkpointFile, readState, project, checkpointMeta = {} } = opts
   if (!dir || !file || typeof readState !== 'function') throw new Error('JSON_KERNEL_CONFIG_INVALID')
 
   const kernel = {
@@ -97,7 +97,7 @@ export function createJsonKernel(opts) {
           return afterCommit ? afterCommit(value) : value
         }
         state.revision = (state.revision ?? 0) + 1
-        atomicJson(checkpointFile, { schema: 1, digest: digestOf(state), state })
+        atomicJson(checkpointFile, { schema: 1, ...checkpointMeta, digest: digestOf(state), state })
         try {
           atomicJson(file, state)
         } catch (e) {
