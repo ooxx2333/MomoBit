@@ -97,12 +97,16 @@ assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
 // S1-6 多进程锁：独立子进程持锁，父进程事务等待并在释放后提交
 {
   const { spawn } = await import('node:child_process')
-  const child = spawn(process.execPath, ['-e', `
-    const m = await import(process.env.LOCK_MODULE)
-    const release = await m.acquireProcessLock(process.env.LOCK_FILE)
-    console.log('locked')
-    setTimeout(release, 400)
-  `, ], { env: { ...process.env, LOCK_MODULE: pathToFileURL(path.join(process.cwd(), 'tools/lib/process-lock.mjs')).href, LOCK_FILE: file }, stdio: ['ignore', 'pipe', 'inherit'] })
+  // node -e 默认 CommonJS：用 async IIFE 包住顶层 await，并让子进程退出码可判断
+  const script = [
+    "(async () => {",
+    "  const m = await import(process.env.LOCK_MODULE)",
+    "  const release = await m.acquireProcessLock(process.env.LOCK_FILE)",
+    "  console.log('locked')",
+    "  setTimeout(() => { release(); process.exit(0) }, 400)",
+    "})().catch(e => { console.error(e); process.exitCode = 1 })",
+  ].join('\n')
+  const child = spawn(process.execPath, ['-e', script], { env: { ...process.env, LOCK_MODULE: pathToFileURL(path.join(process.cwd(), 'tools/lib/process-lock.mjs')).href, LOCK_FILE: file }, stdio: ['ignore', 'pipe', 'inherit'] })
   await new Promise((resolve, reject) => {
     child.stdout.on('data', d => { if (String(d).includes('locked')) resolve() })
     child.on('exit', () => reject(new Error('CHILD_EXITED_TOO_EARLY')))
@@ -112,6 +116,8 @@ assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
   const waited = Date.now() - started
   assert.ok(waited >= 250, 'S1-6 DID_NOT_WAIT_FOR_CHILD_LOCK: ' + waited)
   assert.equal(readAuthoritative().settings.crossProc, 1, 'S1-6 CHILD_LOCK_TX_LOST')
+  const childExit = await new Promise(r => child.on('exit', code => r(code)))
+  assert.equal(childExit, 0, 'S1-6 CHILD_EXIT_CODE')
 
   // 锁后预算检查（同进程，仅验证检查点位置）
   const release2 = await acquireProcessLock(file)
