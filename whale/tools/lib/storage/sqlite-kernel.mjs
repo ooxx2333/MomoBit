@@ -202,24 +202,43 @@ export function createSqliteKernel(opts = {}) {
     archiveWrite: async (name, payload) => {
       const release = await gate.acquire(clock() + OP_DEADLINE_MS)
       try {
+        const events = Array.isArray(payload?.events) ? payload.events : []
+        const at = Date.now()
         const file = path.join(archiveDir, `${name}.json`)
         fs.writeFileSync(file, JSON.stringify(payload) + '\n', { mode: 0o600 })
         const digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
-        const count = Array.isArray(payload?.events) ? payload.events.length : 0
-        const at = Date.now()
-        db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, count, digest, path, created_at, updated_at, completed_at)
-          VALUES(?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(name) DO UPDATE SET status = excluded.status, expected_count = excluded.expected_count,
-            indexed_count = excluded.indexed_count, count = excluded.count, digest = excluded.digest, path = excluded.path,
-            updated_at = excluded.updated_at, completed_at = excluded.completed_at`)
-          .run(name, fp, count, count, count, digest, file, at, at, at)
-        return { file, digest, count }
+        // 与 store.mjs 的正式归档协议对齐（同一组表、同一套状态），并保证崩溃后可 repair
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, created_at, updated_at)
+            VALUES(?, ?, 'prepared', ?, 0, ?, ?, ?)`)
+            .run(name, fp, events.length, file, at, at)
+          db.prepare("UPDATE archives SET status = 'file_written', digest = ?, updated_at = ? WHERE name = ? AND fp = ?")
+            .run(digest, at, name, fp)
+          for (const ev of events) {
+            const hash = crypto.createHash('sha256').update(JSON.stringify(ev)).digest('hex')
+            const eid = String(ev?.id ?? hash.slice(0, 32))
+            db.prepare('INSERT OR REPLACE INTO archive_items(archive_name, fp, event_id, event_hash, active) VALUES(?, ?, ?, ?, 1)')
+              .run(name, fp, eid, hash)
+            db.prepare('INSERT OR REPLACE INTO archive_events(id, fp, at, seq, kind, text, title, archive_name, hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(eid, fp, Number(ev?.at ?? at), ev?.seq ?? null, String(ev?.kind ?? 'unknown'), String(ev?.text ?? ''), ev?.title ?? null, name, hash)
+          }
+          db.prepare("UPDATE archives SET status = 'indexed', indexed_count = ?, updated_at = ? WHERE name = ?")
+            .run(events.length, at, name)
+          db.prepare("UPDATE archives SET status = 'completed', count = ?, completed_at = ?, updated_at = ? WHERE name = ?")
+            .run(events.length, at, at, name)
+          commitOrUnknown('archive')
+        } catch (e) {
+          if (e?.code !== 'TXN_UNKNOWN') rollbackQuiet()
+          throw e
+        }
+        return { file, digest, count: events.length }
       } finally { release() }
     },
     archiveRead: async name => {
       const release = await gate.acquire(clock() + OP_DEADLINE_MS)
       try {
-        const row = db.prepare('SELECT path, digest FROM archives WHERE name = ?').get(name)
+        const row = db.prepare('SELECT path, digest, status FROM archives WHERE name = ? AND fp = ?').get(name, fp)
         if (!row) throw new KernelError('ARCHIVE_NOT_FOUND', `归档不存在：${name}`)
         const bytes = fs.readFileSync(row.path)
         if (crypto.createHash('sha256').update(bytes).digest('hex') !== row.digest) {

@@ -43,9 +43,22 @@ await test('S2-3 六进程并发自增', async () => {
 
 await test('S2-4 SIGKILL 后不留半截状态', async () => {
   const dir = tmp('s2-kill-')
-  spawnSync(process.execPath, [childScript, 'kill', dir], { timeout: 20000 })
+  const r = spawnSync(process.execPath, [childScript, 'kill', dir], { encoding: 'utf8', timeout: 20000 })
+  // 超时不算崩溃
+  assert.equal(r.error, undefined, '子进程不应超时而失败')
+  // 真的走到了崩溃点
+  assert.match(r.stderr, /AFTER_MUTATE_ENTERED/, '必须进入 afterMutate')
+  assert.doesNotMatch(r.stderr, /TX_RETURNED/, '不得正常返回')
+  assert.doesNotMatch(r.stderr, /CHILD_ERROR/, '不得以普通异常退出')
+  if (process.platform === 'win32') {
+    // Windows 没有 POSIX 信号：TerminateProcess 表现为 status!==0、signal===null
+    assert.notEqual(r.status, 0, 'Windows 上应由 TerminateProcess 以非 0 退出码结束')
+    assert.equal(r.signal, null)
+  } else {
+    assert.equal(r.signal, 'SIGKILL')
+  }
   const k = createSqliteKernel({ dir })
-  assert.equal((await k.read()).count ?? 0, 0)
+  assert.equal((await k.read()).count ?? 0, 0, '未提交状态不得留下')
   k.close()
 })
 
