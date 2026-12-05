@@ -107,6 +107,8 @@ assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
     "})().catch(e => { console.error(e); process.exitCode = 1 })",
   ].join('\n')
   const child = spawn(process.execPath, ['-e', script], { env: { ...process.env, LOCK_MODULE: pathToFileURL(path.join(process.cwd(), 'tools/lib/process-lock.mjs')).href, LOCK_FILE: file }, stdio: ['ignore', 'pipe', 'inherit'] })
+  // 立即注册退出 Promise，避免子进程在事务返回前退出时错过 exit 事件
+  const exitPromise = new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', code => resolve(code)) })
   await new Promise((resolve, reject) => {
     child.stdout.on('data', d => { if (String(d).includes('locked')) resolve() })
     child.on('exit', () => reject(new Error('CHILD_EXITED_TOO_EARLY')))
@@ -116,7 +118,7 @@ assert.equal(cpAfter.state.settings.k, 4, 'S1-5 AUTHORITY_LOST')
   const waited = Date.now() - started
   assert.ok(waited >= 250, 'S1-6 DID_NOT_WAIT_FOR_CHILD_LOCK: ' + waited)
   assert.equal(readAuthoritative().settings.crossProc, 1, 'S1-6 CHILD_LOCK_TX_LOST')
-  const childExit = await new Promise(r => child.on('exit', code => r(code)))
+  const childExit = await exitPromise
   assert.equal(childExit, 0, 'S1-6 CHILD_EXIT_CODE')
 
   // 锁后预算检查（同进程，仅验证检查点位置）
