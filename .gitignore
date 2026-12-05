@@ -12,3 +12,15 @@ __pycache__/
 
 # 桌面快捷方式用的图标保留（很小）
 !*.ico
+
+# ---- MomoBit / whale（Node 侧） ----
+node_modules/
+dist/
+*.tgz
+.DS_Store
+*.tsbuildinfo
+whale/.env
+whale/bin/*.exe
+whale/test-*.mjs
+whale/*.json.tmp
+whale/.tmp/

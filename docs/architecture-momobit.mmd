@@ -1,0 +1,55 @@
+flowchart TB
+  subgraph HOST["DSH 桌面进程（Node）"]
+    IDX["lib/index.js<br/>插件入口 / 工具注册 / 设置 API"]
+    SCH["lib/scheduler.js<br/>tick 60s · dmTick 60s · listenTick 30min · morning/affect/formation"]
+    LLM["ctx.llm.stream（宿主 LLM）<br/>host-text-complete.js"]
+    REG["tools.register：bili / pool / ups / interest / memory / night ..."]
+  end
+
+  subgraph CLI["tools/bili.mjs（CLI，60+ 子命令）"]
+    FEED["feed / subtitles / debrief / watch-video"]
+    COMM["comments / comment / reply-draft"]
+    DMG["dm / dm-await / dm-batch"]
+    MEM["memory / interest / pool / ups / diary / life"]
+    RISK["traffic / quota / delivery-state / snapshots"]
+  end
+
+  subgraph STORE["持久化（磁盘）"]
+    CFG["$DSH_HOME/bili-whale.config.json"]
+    M1["~/.bili-ai/memory/<br/>identity · owner · state · diary · tasks"]
+    M2["~/.bili-ai/<br/>content-pool.json · up-pool.json · interest-profile.json"]
+    M3["~/.dsh/<br/>whale-night.json · whale-delivery.json · whale-work/rounds"]
+    M4["~/.bili-ai/traffic-state.json"]
+    NEW["（建议新增）events.jsonl · outbox.jsonl · tasks/*.json"]
+  end
+
+  subgraph EXT["外部"]
+    BILI["B站 API"]
+    TOAST["桌面弹窗（自绘 WinForms）"]
+    HOOK["webhook（飞书/钉钉/企微）"]
+  end
+
+  subgraph FEISHU["独立进程：momobit-feishu-bot（Python）"]
+    BR["bridge.py（lark_oapi 长连接）"]
+    FS["feishu_client / sessions / memory.md / jobs"]
+  end
+
+  IDX --> SCH
+  SCH --> LLM
+  SCH --> REG
+  REG --> CLI
+  LLM --> M1
+  CLI --> FEED & COMM & DMG & MEM & RISK
+  FEED --> BILI
+  COMM --> BILI
+  DMG --> BILI
+  MEM --> M1 & M2
+  RISK --> M4
+  SCH --> M3
+  SCH --> TOAST
+  SCH --> HOOK
+  M2 --> SCH
+  SCH -. "P0 队列/outbox" .-> NEW
+  BR --> FS
+  FS --> LLM
+  FEISHU -. "P5 共用事件总线" .-> NEW
