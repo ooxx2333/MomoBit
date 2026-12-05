@@ -41,6 +41,7 @@ const map = {
   pool: ['commands/pool.mjs', '三级养鱼池（她的存货）：add <BV> --tier fish|tasty|treasure / list / move / push / prune / stats'],
   ups: ['commands/ups.mjs', 'UP 候选名单（不碰账号关注）：add/list/touch/feed/prune —— feed 拉名单里 UP 的最新作品'],
   interest: ['commands/interest.mjs', '长期兴趣：feedback <BV> --like|--dislike|--treasure|--skip / like-up <mid> --name / from-dm --text / profile / weekly --save / reset --yes'],
+  migrate: ['commands/migrate.mjs', 'JSON→SQLite 迁移（阶段 2.1，只读源、不建生产库）：preflight / backup / run --db <file> [--resume] / verify --db <file>'],
   memory: ['commands/memory.mjs', '长期记忆：boot（苏醒先看）/ state --set k=v / remember --fact / correct --id / log --task --note / diary --note / recall <词> / index / owner'],
   quota: ['commands/quota.mjs', '限额闸（B 档「限额自主」的代码强制部分）：status / check --auto|--share / record / set --daily N / allow <范围>'],
   likes: ['commands/likes.mjs', '谁赞了她（「收到的赞」通知流，含点赞者 mid/昵称）：--hours 24 [--owner] [--json]'],

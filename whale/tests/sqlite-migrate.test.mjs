@@ -1,0 +1,229 @@
+/**
+ * 迁移工具测试（阶段 2.1）
+ * 全部使用临时目录 + 合成数据；不碰 ~/.bili-ai、不碰 ~/.dsh 的真实数据。
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { loadSources, preflight, backup, migrate, verify, runMigration } from '../tools/lib/sqlite/migrate.mjs';
+import { fingerprint } from '../tools/lib/life-store.mjs';
+
+const results = [];
+function test(name, fn) {
+  try {
+    fn();
+    results.push({ name, ok: true });
+    console.log('✓ ' + name);
+  } catch (e) {
+    results.push({ name, ok: false, error: e });
+    console.log('✗ ' + name + '\n   ' + String(e && e.stack ? e.stack : e).split('\n').slice(0, 6).join('\n   '));
+  }
+}
+
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+
+/** 造一份完整的合成 HOME。 */
+function makeHome({ eventCount = 120, archiveCount = 2, perArchive = 30 } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'migrate-'));
+  const home = path.join(root, 'bili-ai');
+  const dshHome = path.join(root, 'dsh');
+  const fp = fingerprint('1001|2002');
+  const lifeDir = path.join(dshHome, 'whale-life', fp);
+  fs.mkdirSync(lifeDir, { recursive: true });
+  fs.mkdirSync(path.join(home, 'memory', 'diary'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'memory', 'tasks'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'growth'), { recursive: true });
+
+  const writeJson = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(value, null, 2));
+  };
+
+  writeJson(path.join(dshHome, 'bili-whale.config.json'), { self: { mid: '1001' }, owner: { mid: '2002' } });
+
+  const base = 1_790_000_000_000;
+  const events = Array.from({ length: eventCount }, (_, i) => ({
+    id: 'e' + i,
+    at: base + i,
+    kind: 'observed',
+    text: '事件 ' + i,
+    seq: i,
+    data: { n: i },
+  }));
+  writeJson(path.join(lifeDir, 'state.json'), {
+    schema: 2,
+    events,
+    memories: [0, 1, 2, 3, 4].map((i) => ({ id: 'm' + i, kind: 'fact', text: '记忆 ' + i, at: base + i })),
+    checkpoint: { lastSeq: eventCount - 1 },
+    settings: { theme: 'dark' },
+    relations: { 2002: { name: '主人' } },
+    dynamic: { mood: 'ok' },
+  });
+
+  fs.writeFileSync(path.join(lifeDir, 'checkpoint.json'), JSON.stringify({ schema: 1, account: '1001', owner: '2002', digest: 'x', state: { events } }));
+  fs.writeFileSync(path.join(lifeDir, 'whale-diary.md'), '# 她的日记\n');
+  fs.mkdirSync(path.join(lifeDir, 'archive'), { recursive: true });
+  for (let a = 0; a < archiveCount; a++) {
+    const name = `arc-${a}.json`;
+    const evs = Array.from({ length: perArchive }, (_, i) => ({
+      id: `a${a}-${i}`,
+      at: base - 10_000 + i,
+      kind: 'observed',
+      text: `归档事件 ${a}-${i}`,
+      seq: i,
+      data: { a, i },
+    }));
+    fs.writeFileSync(path.join(lifeDir, 'archive', name), JSON.stringify({ at: base, events: evs }));
+  }
+
+  writeJson(path.join(home, 'memory', 'mirror-state.json'), {
+    schema: 1,
+    entries: {
+      e1: { status: 'completed', attempts: 1, createdAt: base, updatedAt: base },
+      e2: { status: 'failed', attempts: 2, error: 'disk full', createdAt: base, updatedAt: base },
+    },
+  });
+  writeJson(path.join(home, 'content-pool.json'), {
+    version: 1,
+    items: { BV1xx: { bvid: 'BV1xx', tier: 'tasty', score: 12, title: '标题', up: 'up', mid: 9, addedAt: base, updatedAt: base } },
+  });
+  writeJson(path.join(home, 'up-pool.json'), { version: 1, ups: { 9: { name: 'up9', good: 1, addedAt: base } } });
+  writeJson(path.join(home, 'interest-profile.json'), {
+    topics: { 萌宠: { weight: 1.5, updatedAt: base } },
+    events: [{ id: 'ie1', at: base, signal: 'like', topic: '萌宠', delta: 1 }],
+  });
+
+  fs.writeFileSync(path.join(home, 'memory', 'owner.md'), '# 主人档案\n\n- 喜欢猫\n');
+  fs.writeFileSync(path.join(home, 'memory', 'diary', '2026-12-01.md'), '今天看了猫猫视频。\n');
+  fs.writeFileSync(path.join(home, 'memory', 'tasks', 't1.md'), '任务：刷B站\n');
+  fs.writeFileSync(path.join(home, 'growth', 'style.md'), '- 说话短\n');
+  fs.writeFileSync(path.join(home, 'persona.md'), '# MomoBit\n');
+
+  return { root, home, dshHome, fp, base, archiveCount, perArchive, eventCount };
+}
+
+const H = makeHome();
+const dbPath = path.join(H.root, 'out', 'momo.sqlite');
+const archivesDir = path.join(H.root, 'out', 'archives');
+
+test('A 预检：读取全部源，数量正确', () => {
+  const pre = preflight({ home: H.home, dshHome: H.dshHome });
+  assert.equal(pre.ok, true, JSON.stringify(pre.blocked));
+  assert.equal(pre.fp, H.fp);
+  assert.equal(pre.counts.events, H.eventCount);
+  assert.equal(pre.counts.archiveEvents, H.archiveCount * H.perArchive);
+  assert.equal(pre.counts.archives, H.archiveCount);
+  assert.equal(pre.counts.memories, 5);
+  assert.equal(pre.counts.mirrors, 2);
+  assert.equal(pre.counts.pool, 1);
+  assert.equal(pre.counts.ups, 1);
+  assert.equal(pre.counts.interestTopics, 1);
+  assert.equal(pre.counts.interestEvents, 1);
+  assert.equal(pre.counts.diary, 1);
+  assert.equal(pre.counts.tasks, 1);
+  assert.ok(pre.counts.files >= 9, '文件数 = ' + pre.counts.files);
+});
+
+test('B 备份：manifest 完整、每个副本 SHA-256 与源一致', () => {
+  const bak = backup({ home: H.home, dshHome: H.dshHome, backupDir: path.join(H.root, 'backup') });
+  assert.ok(bak.manifest.count >= 9);
+  for (const f of bak.manifest.files) {
+    const copy = path.join(bak.dir, 'files', f.path);
+    assert.equal(sha(fs.readFileSync(copy)), f.sha256, '副本 hash 不符：' + f.path);
+    assert.equal(sha(fs.readFileSync(path.join(H.home, f.path))), f.sha256, '源 hash 不符：' + f.path);
+  }
+});
+
+test('C 迁移：写库、计数正确、verify 通过', () => {
+  const out = migrate({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir });
+  assert.equal(out.ok, true);
+  assert.equal(out.stats.events, H.eventCount);
+  assert.equal(out.stats.archiveEvents, H.archiveCount * H.perArchive);
+  const ver = verify({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir });
+  assert.equal(ver.ok, true, JSON.stringify(ver.problems));
+  assert.equal(ver.actual.events, H.eventCount);
+  assert.equal(ver.actual.archiveEvents, H.archiveCount * H.perArchive);
+  assert.equal(ver.actual.archives, H.archiveCount);
+  assert.equal(ver.actual.memories, 5);
+  assert.equal(ver.actual.mirrors, 2);
+  assert.equal(ver.actual.pool, 1);
+  assert.equal(ver.actual.ups, 1);
+  assert.equal(ver.actual.diary, 1);
+  assert.equal(ver.actual.tasks, 1);
+  assert.equal(ver.actual.style, 1);
+});
+
+test('D 幂等：--resume 重跑不产生重复', () => {
+  const before = verify({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir }).actual;
+  const out = migrate({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir, resume: true });
+  assert.equal(out.ok, true);
+  const after = verify({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir }).actual;
+  assert.deepEqual(after, before);
+  assert.equal(after.events, H.eventCount);
+});
+
+test('E 源损坏：预检 blocked、迁移拒绝执行', () => {
+  const broken = makeHome({ eventCount: 3, archiveCount: 0 });
+  fs.writeFileSync(path.join(broken.dshHome, 'whale-life', broken.fp, 'state.json'), '{ not json');
+  const pre = preflight({ home: broken.home, dshHome: broken.dshHome });
+  assert.equal(pre.ok, false);
+  assert.ok(pre.blocked.some((b) => b.code === 'SOURCE_INVALID'));
+  assert.throws(
+    () => migrate({ home: broken.home, dshHome: broken.dshHome, dbPath: path.join(broken.root, 'x.sqlite'), archivesDir: path.join(broken.root, 'xa') }),
+    (e) => e.code === 'SOURCE_INVALID',
+  );
+});
+
+test('F 目标已存在且没 --resume：拒绝覆盖', () => {
+  assert.throws(
+    () => migrate({ home: H.home, dshHome: H.dshHome, dbPath, archivesDir }),
+    (e) => e.code === 'MIGRATE_TARGET_EXISTS',
+  );
+});
+
+test('G 校验能发现被篡改：删事件后 verify 失败', () => {
+  const tamper = makeHome({ eventCount: 20, archiveCount: 0 });
+  const tdb = path.join(tamper.root, 't.sqlite');
+  migrate({ home: tamper.home, dshHome: tamper.dshHome, dbPath: tdb, archivesDir: path.join(tamper.root, 'ta') });
+  const s = (awaitDb(tdb));
+  s.prepare('DELETE FROM events WHERE id = ?').run('e0');
+  s.close();
+  const ver = verify({ home: tamper.home, dshHome: tamper.dshHome, dbPath: tdb, archivesDir: path.join(tamper.root, 'ta') });
+  assert.equal(ver.ok, false);
+  assert.ok(ver.problems.some((p) => p.code === 'EVENT_SET_MISMATCH' || p.code === 'COUNT_MISMATCH'));
+});
+
+function awaitDb(file) {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  return new DatabaseSync(file);
+}
+
+test('H 端到端：runMigration 生成 JSON + Markdown 报告', () => {
+  const e2e = makeHome({ eventCount: 10, archiveCount: 1, perArchive: 5 });
+  const out = runMigration({
+    home: e2e.home,
+    dshHome: e2e.dshHome,
+    dbPath: path.join(e2e.root, 'e2e.sqlite'),
+    archivesDir: path.join(e2e.root, 'e2e-archives'),
+    backupDir: path.join(e2e.root, 'backup'),
+    reportDir: path.join(e2e.root, 'reports'),
+  });
+  assert.equal(out.ok, true, JSON.stringify(out.steps));
+  assert.ok(fs.existsSync(out.jsonFile));
+  assert.ok(fs.existsSync(out.mdFile));
+  const md = fs.readFileSync(out.mdFile, 'utf8');
+  assert.match(md, /结果：\*\*通过\*\*/);
+  const parsed = JSON.parse(fs.readFileSync(out.jsonFile, 'utf8'));
+  assert.equal(parsed.steps.length, 3);
+  assert.equal(parsed.steps[0].step, 'backup');
+});
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} 通过`);
+fs.rmSync(H.root, { recursive: true, force: true });
+if (failed.length) {
+  console.error('失败：' + failed.map((f) => f.name).join('、'));
+  process.exit(1);
+}
