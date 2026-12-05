@@ -517,7 +517,7 @@ node whale/tests/sqlite-adapter.test.mjs
 | P0 | name/attempt 事务外 → 8 进程 flaky | 双审 §二-4 | §3.2 全部移入事务 |
 | P0 | completed 幂等与事件校验矛盾 | 双审 §二-6 | §2.4 items 判定、不读 events |
 | P1 | poisoned 连接复用/持锁 | 双审 §二-3 | §5.1 close + KERNEL_POISONED |
-| P1 | 旧 legacy claim 永久占用 | 旧 items active=1 实测 | TA-LEGACY-1，B 统一 |
+| P1 | 旧 legacy claim 永久占用 | 旧 `archiveWrite` 的 items 语义（`active=1`）；实现轮以 TA-LEGACY-1 固化 | TA-LEGACY-1，B 统一 |
 | P1 | repair 删除 prepared 无文件行 | `store.mjs:537-544` | A/B 间禁跑 repair；B 前白名单 |
 | P1 | 共享 helper 改四路行为 | 双审 §二-2 | detailed 独立实现 |
 | P2 | archiveRead prepared ENOENT | `:304` | B 映射 `ARCHIVE_NOT_WRITTEN` |
@@ -558,10 +558,10 @@ node whale/tests/sqlite-adapter.test.mjs
 | `recursive_triggers` / guard | 0；immutable 拦 UPDATE；REPLACE 绕过并改 hash |
 | WAL 可见性 | 未提交行对新连接不可见 |
 | `new DatabaseSync(缺失文件)` | 父目录存在 → 建 0 表空库 |
-| 迁移竞态 8 进程 | 事务外 table_info 5 轮 1 次 duplicate；事务内 0 次 |
+| 迁移竞态 8 进程 | **未在本轮复跑**；实现轮由 TA-MIG-5 验证（待验证假设：事务外并发 table_info 可能撞 `duplicate column name`，事务内串行化消除） |
 | 父杀子进程 | `code=null, signal='SIGTERM'`（非 null） |
 | `await new Promise(()=>{})` 保活 | TLA 61ms exit 13；async main 105ms exit 0 |
-| 旧 archiveWrite 行 | `archive_id/ids_digest=NULL`、events 0、items active=1、hash 不等于 `eventHash(ev)` |
+| 旧 archiveWrite 行 | `status=completed`、`ids_digest=NULL`、`path` 为绝对路径；`archive_id` 列在 ALTER 后为 NULL（旧行无清单/ID 语义） |
 | `path.join(root, 绝对路径)` | 拼出非法路径 |
 | `DatabaseSync` 实例 `exec` patch | 可遮蔽原型方法（测试 seam 依据） |
 
