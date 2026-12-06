@@ -10,6 +10,7 @@ import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { applyWritableContract, migrateArchiveId, archiveAbsPath, archiveRelPath, archiveRootFor } from '../sqlite/init.mjs'
+import { resolveEventHash } from '../sqlite/hash.mjs'
 
 export const OP_DEADLINE_MS = 4096
 // 初始化（打开 + 契约 + schema + guard + namespace）的总预算：所有重试共享，绝不在每次重试时重置。
@@ -173,9 +174,9 @@ export function createSqliteKernel(opts = {}) {
   const assertNotPoisoned = () => {
     if (poisoned) throw new KernelError('KERNEL_POISONED', '连接已污染：事务状态不确定，已关闭；请用新 kernel 对账/重试', { poisoned: true })
   }
-  // 返回 {ok, clean}：clean 只表示 SQLite 明确回答“当前没有活动事务”。
+  // 返回 {ok, clean}：ok 才表示回滚真正成功；clean 只表示 SQLite 明确回答“当前没有活动事务”。
   const rollbackOutcome = () => {
-    try { db.exec('ROLLBACK'); return { ok: true, clean: true } }
+    try { db.exec('ROLLBACK'); return { ok: true, clean: false } }
     catch (e) {
       return { ok: false, clean: /no transaction is active/i.test(String(e?.message ?? e)) }
     }
@@ -206,23 +207,23 @@ export function createSqliteKernel(opts = {}) {
   }
   /** 仅 archivePrepare 使用：COMMIT 失败时对账，而不是盲抛 TXN_UNKNOWN。 */
   const commitOrUnknownDetailed = (stage, archiveId) => {
-    try { db.exec('COMMIT'); return { committed: true, reconcile: 'committed' } }
+    try { db.exec('COMMIT'); return { committed: true, reconcile: 'committed', rolledBack: false, poisoned: false } }
     catch (e) {
       const rb = rollbackOutcome()
-      // “回滚干净”只说明没有未提交事务，不能证明 COMMIT 已落盘：必须始终对账。
-      if (!rb.clean) {
+      // 只有“回滚失败且不是 no transaction”才说明连接脏；成功的 ROLLBACK 是干净可重试的。
+      const poisonedNow = !rb.ok && !rb.clean
+      if (poisonedNow) {
         poisoned = true
         try { db.close() } catch { /* 已关闭 */ }
       }
+      // 无论回滚是否成功，都必须只读对账：COMMIT 可能已经落盘。
       const rec = reconcileArchive(archiveId)
-      if (rec.state === 'committed') return { committed: true, reconcile: 'committed' }
-      if (!poisoned) {
-        poisoned = true
-        try { db.close() } catch { /* 已关闭 */ }
+      if (rec.state === 'committed') {
+        return { committed: true, reconcile: 'committed', rolledBack: rb.ok, poisoned: poisonedNow }
       }
       throw new KernelError('TXN_UNKNOWN', '事务提交结果不确定（prepare）', {
         stage, cause: String(e?.message ?? e), reconcile: rec.state, reason: rec.reason ?? null,
-        archiveId, poisoned: true,
+        archiveId, rolledBack: rb.ok, poisoned: poisonedNow,
       })
     }
   }
@@ -456,7 +457,10 @@ export function createSqliteKernel(opts = {}) {
           db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(row.name)
         }
 
-        let finalName = explicitName
+        // 设计 Q3：同一 archive_id 只要存在 failed 行，显式 name 必须让位给新生成的 name；
+        // 否则会撞旧 failed 行的 name，failed 重试永远无法创建新 attempt。
+        const failedRows = rows.filter(r => r.status === 'failed')
+        let finalName = failedRows.length > 0 ? null : explicitName
         if (!finalName) {
           do { finalName = newArchiveName() } while (takenName(finalName, archiveRelPath(finalName)))
         } else if (takenName(finalName, archiveRelPath(finalName))) {
@@ -464,25 +468,63 @@ export function createSqliteKernel(opts = {}) {
         }
         const relPath = archiveRelPath(finalName)
         const attempt = rows.length + 1
-        db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, ids_digest, created_at, updated_at, archive_id)
-          VALUES(?, ?, 'prepared', ?, 0, ?, ?, ?, ?, ?)`)
-          .run(finalName, fp, normIds.length, relPath, idsDigest, at, at, aid)
-        const evStmt = db.prepare('SELECT hash FROM events WHERE fp = ? AND id = ?')
-        const insItem = db.prepare('INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active) VALUES(?, ?, ?, ?, 1)')
+        // 事件在事务内读取并逐条校验：stored hash 必须与内容一致，at 必须可用，事件不能被其它归档 claim。
+        const evStmt = db.prepare('SELECT * FROM events WHERE fp = ? AND id = ?')
+        const claimStmt = db.prepare('SELECT archive_name FROM archive_items WHERE event_id = ? AND active = 1 AND archive_name <> ?')
+        const events = []
         for (const id of normIds) {
           const ev = evStmt.get(fp, id)
           if (!ev) throw new KernelError('ARCHIVE_EVENT_MISSING', `事件不存在：${id}`, { eventId: id })
-          insItem.run(finalName, fp, id, ev.hash)
+          const eventAt = Number(ev.at)
+          if (ev.at == null || !Number.isFinite(eventAt)) {
+            throw new KernelError('EVENT_AT_INVALID', `事件时间不合法：${id}`, { eventId: id, stage: 'event' })
+          }
+          let resolved
+          try { resolved = resolveEventHash(ev) }
+          catch (err) {
+            if (err?.code === 'HASH_MISMATCH') {
+              throw new KernelError('ARCHIVE_HASH_MISMATCH', `事件 hash 与内容不一致：${id}`, {
+                eventId: id, stage: 'event', causeCode: 'HASH_MISMATCH',
+              })
+            }
+            throw new KernelError('ARCHIVE_EVENT_INVALID', `事件内容无法规范化：${id}`, {
+              eventId: id, stage: 'event', causeCode: err?.code ?? null, cause: String(err?.message ?? err),
+            })
+          }
+          const claimed = claimStmt.get(String(id), finalName)
+          if (claimed) {
+            throw new KernelError('ARCHIVE_EVENT_CLAIMED', `事件已被归档 ${claimed.archive_name} 认领：${id}`, {
+              eventId: String(id), archiveName: claimed.archive_name, stage: 'event',
+            })
+          }
+          events.push({ id: String(id), at: eventAt, hash: resolved.hash })
         }
+        const fromAt = Math.min(...events.map(e => e.at))
+        const toAt = Math.max(...events.map(e => e.at))
+        db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, ids_digest, from_at, to_at, created_at, updated_at, archive_id)
+          VALUES(?, ?, 'prepared', ?, 0, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(finalName, fp, normIds.length, relPath, idsDigest, fromAt, toAt, at, at, aid)
+        const insItem = db.prepare('INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active) VALUES(?, ?, ?, ?, 1)')
+        for (const ev of events) insItem.run(finalName, fp, ev.id, ev.hash)
         commitOrUnknownDetailed('prepare', aid)
         committed = true
         return {
           name: finalName, archiveId: aid, status: 'prepared', expectedCount: normIds.length,
-          indexedCount: 0, path: relPath, idsDigest, attempt, recovered: false,
+          indexedCount: 0, path: relPath, idsDigest, fromAt, toAt, attempt, recovered: false,
         }
       } catch (e) {
-        if (!committed && e?.code !== 'TXN_UNKNOWN' && !poisoned) rollbackQuiet()
-        throw e
+        if (!committed && e?.code !== 'TXN_UNKNOWN' && !poisoned) {
+          const rb = rollbackOutcome()
+          if (!rb.ok && !rb.clean) {
+            poisoned = true
+            try { db.close() } catch { /* 已关闭 */ }
+          }
+        }
+        if (e instanceof KernelError) throw e
+        throw new KernelError('ARCHIVE_TX_FAILED', '归档 prepare 事务失败', {
+          stage: 'prepare', causeCode: e?.code ?? null, errcode: e?.errcode ?? null,
+          cause: String(e?.message ?? e),
+        })
       } finally { release() }
     },
     archiveInspect: async name => {

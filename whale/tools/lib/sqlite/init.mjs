@@ -150,6 +150,47 @@ function assertArchiveIdIndexShape(db, entry) {
       index: ARCHIVE_ID_INDEX, sql,
     })
   }
+  if (!/archive_id\s+IS\s+NOT\s+NULL/i.test(sql)) {
+    throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引谓词不符：必须排除 archive_id IS NULL', {
+      index: ARCHIVE_ID_INDEX, sql,
+    })
+  }
+}
+
+/**
+ * 行为探针：文本形状正确不等于 SQLite 真按预期执行。
+ * 同一 (fp, archive_id)：prepared 第二条必须失败；failed 必须可与 prepared 共存；再 prepared 必须失败。
+ * 探针在 SAVEPOINT 内完成并回滚，不留下任何行。
+ */
+function assertArchiveIdIndexBehavior(db) {
+  const tag = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const aid = `arcid-00000000-0000-0000-0000-${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`
+  const insert = (n, status) => db.prepare(`INSERT INTO archives
+    (name, fp, status, expected_count, indexed_count, path, created_at, updated_at, archive_id)
+    VALUES(?, ?, ?, 0, 0, ?, 1, 1, ?)`).run(`__probe_${tag}_${n}`, '__probe__', status, `__probe_${tag}_${n}.json`, aid)
+  let secondPreparedFailed = false
+  let failedInserted = false
+  let fourthPreparedFailed = false
+  const conflict = why => storeError('ARCHIVE_ID_INDEX_CONFLICT', `archive_id 索引行为不符：${why}`, {
+    index: ARCHIVE_ID_INDEX, why,
+  })
+  db.exec('SAVEPOINT archive_id_index_probe')
+  try {
+    insert(1, 'prepared')
+    try { insert(2, 'prepared') } catch { secondPreparedFailed = true }
+    if (!secondPreparedFailed) throw conflict('两个 prepared 行可以共用同一 (fp, archive_id)')
+    insert(3, 'failed')
+    failedInserted = true
+    try { insert(4, 'prepared') } catch { fourthPreparedFailed = true }
+    if (!fourthPreparedFailed) throw conflict('failed 行没有让出 (fp, archive_id)')
+  } catch (e) {
+    if (e?.code === 'ARCHIVE_ID_INDEX_CONFLICT') throw e
+    throw conflict(`探针插入失败：${String(e?.message ?? e)}`)
+  } finally {
+    try { db.exec('ROLLBACK TO archive_id_index_probe') } catch { /* 已回滚 */ }
+    try { db.exec('RELEASE archive_id_index_probe') } catch { /* 已释放 */ }
+  }
+  if (!failedInserted) throw conflict('failed 行未能插入')
 }
 
 /**
@@ -174,14 +215,11 @@ export function migrateArchiveId(db) {
     if (!existing) {
       db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL AND status <> 'failed'`)
       indexCreated = true
-    } else if (!hasFailedExclusion(archiveIdIndexSql(db))) {
-      // 旧版索引漏了 failed 排除：failed 重试会撞 UNIQUE。事务内重建，不能静默接受。
-      db.exec(`DROP INDEX ${ARCHIVE_ID_INDEX}`)
-      db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL AND status <> 'failed'`)
-      indexCreated = true
     } else {
+      // 设计 §2.3/TA-MIG-3(d)：已有索引形状不符必须确定性失败，不能静默 DROP/重建。
       assertArchiveIdIndexShape(db, existing)
     }
+    assertArchiveIdIndexBehavior(db)
     db.exec('COMMIT')
     return { applied: columnAdded || indexCreated, columnAdded, indexCreated }
   } catch (e) {

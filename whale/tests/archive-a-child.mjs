@@ -1,7 +1,7 @@
 // A 阶段归档状态机：真实子进程辅助（并发首建 / SIGKILL）。
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
+import { eventHash } from '../tools/lib/sqlite/hash.mjs'
 import { createSqliteKernel } from '../tools/lib/storage/sqlite-kernel.mjs'
 
 const [mode, dir, ...rest] = process.argv.slice(2)
@@ -9,7 +9,8 @@ const fp = 'default'
 const seed = (db, ids) => {
   const now = 1700000000000
   for (const [i, id] of ids.entries()) {
-    const h = crypto.createHash('sha256').update(JSON.stringify({ id })).digest('hex')
+    const ev = { id, fp, at: now + i, kind: 'test', text: id }
+    const h = eventHash(ev)
     db.prepare('INSERT OR IGNORE INTO events(id, fp, at, kind, text, hash) VALUES(?,?,?,?,?,?)').run(id, fp, now + i, 'test', id, h)
   }
 }

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { createSqliteKernel } from '../tools/lib/storage/sqlite-kernel.mjs'
 import { ARCHIVE_ID_INDEX } from '../tools/lib/sqlite/init.mjs'
+import { eventHash } from '../tools/lib/sqlite/hash.mjs'
 
 const NODE = process.execPath
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -26,7 +27,8 @@ function tmp(prefix) {
 function seed(k, ids) {
   const at = 1700000000000
   for (const [i, id] of ids.entries()) {
-    const h = sha256(JSON.stringify({ id }))
+    const ev = { id, fp: 'default', at: at + i, kind: 'test', text: id }
+    const h = eventHash(ev)
     k._raw.prepare('INSERT INTO events(id, fp, at, kind, text, hash) VALUES(?,?,?,?,?,?)').run(id, 'default', at + i, 'test', id, h)
   }
 }
@@ -66,7 +68,11 @@ test('A-2 旧库升级：缺 archive_id 的老库幂等补列补索引，数据�
   raw.exec("INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, created_at, updated_at) VALUES('old', 'default', 'prepared', 0, 0, 'old.json', 1, 1)")
   raw.close()
   const k = createSqliteKernel({ dir })
-  assert.ok(rows(k, 'PRAGMA table_info(archives)').some(c => c.name === 'archive_id'))
+  const cols = rows(k, 'PRAGMA table_info(archives)')
+  assert.ok(cols.some(c => c.name === 'archive_id'))
+  assert.equal(cols.at(-1).name, 'archive_id')
+  const old = rows(k, 'SELECT * FROM archives WHERE name = ?', 'old')[0]
+  assert.equal(old.archive_id, null)
   assert.equal(rows(k, 'SELECT name FROM archives').length, 1)
   assert.equal(Number(rows(k, 'PRAGMA index_list(archives)').find(i => i.name === ARCHIVE_ID_INDEX).partial), 1)
   assert.match(rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql, /status\s*<>\s*'failed'/i)
@@ -86,9 +92,36 @@ test('A-3 prepare 原子写入：archives + 完整清单同事务，path 相对�
   const row = rows(k, 'SELECT * FROM archives WHERE name = ?', res.name)[0]
   assert.equal(row.status, 'prepared')
   assert.equal(row.expected_count, 2)
+  assert.equal(row.from_at, 1700000000000)
+  assert.equal(row.to_at, 1700000000001)
   assert.equal(row.ids_digest, sha256(['e1', 'e2'].sort().join('\n')))
-  assert.deepEqual(items(k, res.name).map(i => [i.event_id, i.active]), [['e1', 1], ['e2', 1]])
+  const expected = new Map([
+    ['e1', eventHash({ id: 'e1', fp: 'default', at: 1700000000000, kind: 'test', text: 'e1' })],
+    ['e2', eventHash({ id: 'e2', fp: 'default', at: 1700000000001, kind: 'test', text: 'e2' })],
+  ])
+  assert.deepEqual(items(k, res.name).map(i => [i.event_id, i.event_hash, i.active]), [
+    ['e1', expected.get('e1'), 1],
+    ['e2', expected.get('e2'), 1],
+  ])
   k.close()
+})
+
+test('A-3b 事件 hash 与 at 校验：坏 hash → ARCHIVE_HASH_MISMATCH；坏 at → EVENT_AT_INVALID，且零写入', async () => {
+  const dir1 = tmp('badhash')
+  const k1 = createSqliteKernel({ dir: dir1 })
+  seed(k1, ['e1'])
+  k1._raw.prepare("UPDATE events SET hash = ? WHERE id = 'e1'").run('0'.repeat(64))
+  await assert.rejects(k1.archivePrepare({ ids: ['e1'] }), e => e.code === 'ARCHIVE_HASH_MISMATCH' && e.info.stage === 'event')
+  assert.equal(countArchives(k1), 0)
+  k1.close()
+
+  const dir2 = tmp('badat')
+  const k2 = createSqliteKernel({ dir: dir2 })
+  seed(k2, ['e1'])
+  k2._raw.prepare("UPDATE events SET at = 'not-a-number' WHERE id = 'e1'").run()
+  await assert.rejects(k2.archivePrepare({ ids: ['e1'] }), e => e.code === 'EVENT_AT_INVALID' && e.info.stage === 'event')
+  assert.equal(countArchives(k2), 0)
+  k2.close()
 })
 
 test('A-4 幂等命中：同 ids 重排 recovered，不新增行/清单；recovered 后连接可再 BEGIN', async () => {
@@ -119,6 +152,7 @@ test('A-5 输入/冲突零写入：EMPTY/DUPLICATE/ID_INVALID/NAME_INVALID/NAME_
     [{ ids: ['e1'], name: '../x' }, 'ARCHIVE_NAME_INVALID'],
     [{ ids: ['e2'], name: 'taken' }, 'ARCHIVE_NAME_TAKEN'],
     [{ ids: ['nope'] }, 'ARCHIVE_EVENT_MISSING'],
+    [{ ids: ['e1'], archiveId: 'arcid-22222222-2222-2222-2222-222222222222', name: 'other' }, 'ARCHIVE_EVENT_CLAIMED'],
   ]
   for (const [args, code] of cases) {
     await assert.rejects(k.archivePrepare(args), e => e.code === code, `期望 ${code}`)
@@ -318,6 +352,17 @@ test('A-14 failed 重试：同 archiveId 插新 attempt 成功，旧 failed 行�
   assert.deepEqual(items(k, first.name).map(i => i.active), [0, 0])
   assert.equal(items(k, second.name).length, 2)
   assert.ok(items(k, second.name).every(i => i.active === 1))
+
+  // 两个 failed 后第三次必须是 attempt=3；显式 name 必须让位，不能撞旧 failed 行。
+  k._raw.prepare("UPDATE archives SET status = 'failed' WHERE archive_id = ?").run(first.archiveId)
+  const third = await k.archivePrepare({ archiveId: first.archiveId, ids: ['e1', 'e2'], name: first.name })
+  assert.equal(third.recovered, false)
+  assert.equal(third.attempt, 3)
+  assert.notEqual(third.name, first.name)
+  assert.notEqual(third.name, second.name)
+  const all3 = rows(k, 'SELECT name, status, archive_id FROM archives WHERE archive_id = ? ORDER BY created_at', first.archiveId)
+  assert.deepEqual(all3.map(r => r.status), ['failed', 'failed', 'prepared'])
+  assert.deepEqual(all3.map(r => r.name), [first.name, second.name, third.name])
   assert.match(rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql, /status\s*<>\s*'failed'/i)
   k.close()
 })
@@ -373,15 +418,17 @@ test('A-16 提交未知三态：clean+committed 不 poison；clean+absent TXN_UN
     db.exec = function (sql) {
       const s = String(sql).trim()
       if (/^COMMIT/i.test(s)) throw new Error('commit never happened')
-      if (/^ROLLBACK/i.test(s)) throw new Error('cannot rollback - no transaction is active')
       return orig(sql)
     }
     await assert.rejects(k.archivePrepare({ ids: ['e1'] }), e => {
       assert.equal(e.code, 'TXN_UNKNOWN')
       assert.equal(e.info.reconcile, 'absent')
+      assert.equal(e.info.poisoned, false)
       return true
     })
     db.exec = orig
+    await k.tx(state => { state.count = 1 })
+    k.close()
   }
   // c) 旧 failed + 新 prepared 同 archiveId：对账必须看到新行 committed，不能被 failed 遮挡
   {
@@ -404,6 +451,9 @@ test('A-16 提交未知三态：clean+committed 不 poison；clean+absent TXN_UN
     assert.equal(third.recovered, true)
     assert.equal(third.name, second.name)
     db.exec = orig
+    // 回滚脏连接必须 poison；成功对账不等于连接仍可写。
+    await assert.rejects(k.tx(state => { state.count = 1 }), e => e.code === 'KERNEL_POISONED')
+    k.close()
   }
 })
 
@@ -431,7 +481,7 @@ test('A-18 JSON 无状态记录：archiveInspect 返回 status:null + 文件证�
   assert.equal(miss.fileExists, false)
 })
 
-test('A-19 旧错误索引（缺 failed 谓词）：迁移期 DROP 后重建，不静默接受', () => {
+test('A-19 旧错误索引（缺 failed 谓词）：迁移确定性失败 ARCHIVE_ID_INDEX_CONFLICT，不静默重建', () => {
   const dir = tmp('idx-old')
   const file = legacyDbPath(dir)
   const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
@@ -439,9 +489,23 @@ test('A-19 旧错误索引（缺 failed 谓词）：迁移期 DROP 后重建，�
   raw.exec(schema)
   raw.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL`)
   raw.close()
-  const k = createSqliteKernel({ dir })
-  const sql = rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql
-  assert.match(sql, /status\s*<>\s*'failed'/i)
-  assert.equal(Number(rows(k, 'PRAGMA index_list(archives)').find(i => i.name === ARCHIVE_ID_INDEX).partial), 1)
-  k.close()
+  assert.throws(
+    () => createSqliteKernel({ dir }),
+    e => e.code === 'KERNEL_INIT_FAILED' && e.info.stage === 'migration' && e.info.causeCode === 'ARCHIVE_ID_INDEX_CONFLICT',
+  )
+})
+
+test('A-20 索引文本正确但行为错误（AND 1=0）：行为探针确定性失败，不静默接受', () => {
+  const dir = tmp('idx-behavior')
+  const file = legacyDbPath(dir)
+  const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
+  const raw = new DatabaseSync(file)
+  raw.exec(schema)
+  raw.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id)
+    WHERE archive_id IS NOT NULL AND status <> 'failed' AND 1 = 0`)
+  raw.close()
+  assert.throws(
+    () => createSqliteKernel({ dir }),
+    e => e.code === 'KERNEL_INIT_FAILED' && e.info.stage === 'migration' && e.info.causeCode === 'ARCHIVE_ID_INDEX_CONFLICT',
+  )
 })
