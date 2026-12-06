@@ -1,9 +1,10 @@
-# A 阶段归档状态机设计（第三轮双审修订）
+# A 阶段归档状态机设计（第四轮双审修订）
 
-> 状态：设计修订 R-A4（docs-only）。基线 `7a89587`（第三轮双审报告 `whale/docs/phase22/reviews/A_DESIGN_REVIEW_FULL_75663a8.md`，审查对象 `75663a8` 的本文 587 行）。
-> 本轮只改本文件：不改 `.mjs/.sql`、不建库、不实现 A/B/C/D、不跑 TA、不碰 `repairArchives`。`schema.sql` / `init.mjs` 的实现 diff 仍需单独审查。
+> 状态：设计修订 R-A5（docs-only）。基线 `5396a89`（第四轮审查对象）。审查报告：`C:\Users\123\Desktop\哔鱼\review-arch-5396a89-report.md`（架构，CONDITIONAL）、`C:\Users\123\Desktop\哔鱼\review-test-5396a89-report.md`（测试，CONDITIONAL）。两份报告均判定“不允许按 `5396a89` 直接实现 A”。
+> 本轮只改本文件：不改 `.mjs/.sql`、不建库、不实现 A/B/C/D、不跑 TA。`schema.sql` / `init.mjs` 的实现 diff 仍需单独审查。
 > 方向不变：`archive_id` 与 `name` 分离；A 只写 `prepared` + 完整清单（单事务）；禁 `INSERT OR REPLACE`；COMMIT 未知禁止盲目重放。
 > 上游硬约束：`R5_ACCEPTANCE_RECORD.md` §2（六条）与 `R5_REVIEW_RECORD.md` §6（A 阶段五条）。
+> 证据分级：附录 A 标注“实测/静态推理/未复跑”。本轮新增实测来自两份审查报告的独立探针（Node 24.21.0/Windows），未在仓库内复跑；TA 测试仍以实现轮真实执行为准。
 
 ## 0. 用户已定死的决定（本文不再作为开放问题）
 
@@ -16,12 +17,15 @@
 7. **Q6（repair）**：A 不改 `repairArchives`；A/B 之间受控环境禁止运行现有 repair；B 前必须解决 prepared 无文件行的白名单。
 8. **Q7（对账连接）**：COMMIT 对账用只读新连接；缺失数据库、无法打开、缺表一律 `unknown`，不得创建空库。
 9. **Q8（deadline）**：不扩大生产 `OP_DEADLINE_MS`；并发测试固定规模、起跑屏障、种子数据，验证现有值下行为。
-10. **Q9（A 的 diff）**：§9.3 给出精确文件/函数/行清单：`:97/:267/:276/:304` 全部归 **B**，A 不改 `archiveWrite`/`archiveRead`/`meta()`。
+10. **Q9（A 的 diff）**：§9.3 给出精确文件/函数/行清单：`:97/:267/:276` 归 **B**，A 不改 `archiveWrite`/`meta()`；**`archiveRead` 是 A-05 例外**：A 修改它支持非 completed 元数据与相对 path 解析，completed payload 语义保留（§3.1.1）。
 11. **TA-9 移到 B**：A 验收写“R5 约束 6 由 B 的 TB-1 证明，A 不宣称”。
 12. **`archiveAbandon` 本轮不实现**：文档标记“未实现功能”，不为补状态机扩范围。
 13. **旧 `commitOrUnknown` 签名/行为完全不变**：COMMIT 失败仍抛 `TXN_UNKNOWN`；`commitOrUnknownDetailed` 只给 `archivePrepare`。
 14. **不导出 `reconcile`**（用户 R-A4 裁决）：TA-TXN-4 用“patch COMMIT 先真提交、再删 1 条 item、再抛错”让同一 `commitOrUnknownDetailed` 路径对账到 `corrupt`；不加生产导出/test-only seam。
-15. **`KERNEL_POISONED` 覆盖所有公开方法入口**（用户 R-A4 裁决）：`tx/lock/checkpoint/archiveWrite/archiveRead/meta/archivePrepare` 首行各加 `assertNotPoisoned()`；§9.3 把“入口 guard”列为允许改动，不改这些方法的其它逻辑。
+15. **`KERNEL_POISONED` 覆盖 9 个公开方法入口**（A-04 修正）：`read/tx/lock/checkpoint/project/archiveWrite/archiveRead/meta/archivePrepare` 首行各加 `assertNotPoisoned()`（`close/_raw` 不算公开业务入口）；§9.3 把“入口 guard”列为允许改动，不改这些方法的其它逻辑。
+16. **`causeCode` 形状（T02 定死）**：`info.causeCode` 保留 SQLite 原始 `code` 字符串，并新增 `info.errcode`（原始数字）与 `info.errstr`。trigger `RAISE(ABORT)` 实测 `code='ERR_SQLITE_ERROR'`、`errcode=1811`、`errstr='constraint failed'`、`message=<RAISE 文案>`；TA-2/TA-10 一律断言 `causeCode==='ERR_SQLITE_ERROR'` 且 `errcode===1811`，**不再写 `SQLITE_CONSTRAINT*`**。
+17. **absent 的重放计数（T01/A-01 定死）**：用 patch `_raw.exec` 数 `BEGIN IMMEDIATE`（首调 + 显式重试 = 2）；`AFTER INSERT ON archives` trigger 计数**只用于 unknown/corrupt**（已真提交，=1）；absent 场景 trigger 计数会随首调 ROLLBACK 消失（实测事务内 1、回滚后 0），不得用它断言 2。最终断言 `archives` 1 行、`attempt=1`。
+18. **`assertIndexShape` 必须硬校验 `PRAGMA index_list.partial===1`**（A-02）：否则全量 `UNIQUE(fp,archive_id)` 索引也能通过“两 prepared 被拒”探针，却会让 failed 重试永久撞约束。行为探针必须同时证明“两条 prepared 同键 → UNIQUE 拒”与“failed + prepared 同键 → 成功”。
 
 ## 1. 已核实事实
 
@@ -50,11 +54,11 @@
 - `trg_archive_items_no_delete`：BEFORE DELETE WHEN 所属 archives.status ∈ `file_written/indexed/completed` → ABORT；**`prepared` 项可被裸 DELETE**。
 - `PRAGMA recursive_triggers` 默认 0；`INSERT OR REPLACE` 在默认下绕过 immutable 静默改 `event_hash`/抢 `archive_name`（R5 实测）；`UPDATE active=0` 放行。
 
-### 1.4 Kernel 现状（`whale/tools/lib/storage/sqlite-kernel.mjs`，A 不改的既有路径）
+### 1.4 Kernel 现状（`whale/tools/lib/storage/sqlite-kernel.mjs`，A 修改 `archiveRead`、其余为既有路径）
 
 - `:97` `archiveDir = dir/archives`；`:104` `DatabaseSync`；`:110-140` 初始化（契约 + DDL 重试 + namespace）；`:127` `applyWritableContract(db)`。
 - `archiveWrite`（`:261-298`）：写最终文件（`:268`）→ `begin(deadline,'archive')`（`:272`）→ `INSERT archives`（`:274-276`，`path`=绝对路径）→ `file_written` → `INSERT OR REPLACE` 清单（`:282-283`）/`archive_events`（`:284-285`）→ `indexed` → `completed` → COMMIT（`:291`）。
-- `archiveRead`（`:299-310`）：`readFileSync(row.path)`（`:304`），绝对/相对都不处理，prepared 行会 `ENOENT`（P2，A 不改，B 处理）。
+- `archiveRead`（`:299-310`；**A-05 修改，A 轮**）：现状 `readFileSync(row.path)`（`:304`）不处理相对/绝对，prepared 行 `ENOENT`。A 改为：**非 completed**（prepared/file_written/indexed/failed）不读文件，返回可观察元数据 `{status,name,path,expectedCount,indexedCount,attempt,idsDigest,completed:false}`，绝不伪造 digest；**completed** 保留现有 payload 语义（读文件 + digest 校验）；读取路径：`path.isAbsolute(row.path)` 原样，否则 `path.join(archiveRootFor(dbPath), row.path)`，**不按 cwd**。B 仍负责文件写入/写入后 payload 的完整语义（§3.1.1/§9.3）。
 - `meta().archiveDir`（`:311`）= `dir/archives`。
 
 ### 1.5 Adapter 与 repair（`whale/tools/lib/sqlite/store.mjs`）
@@ -114,9 +118,10 @@ migrateArchiveId(db):                        // 调用方保证无打开事务
     // 索引：先查 sqlite_master；存在则校验，不存在才创建；不用 IF NOT EXISTS 静默接受
     idx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='ux_archives_fp_archive_id'").get()
     if idx:
-        assertIndexShape(idx.sql)             // unique + (fp, archive_id) + 两个 WHERE 谓词；不符抛 ARCHIVE_ID_INDEX_CONFLICT
+        assertIndexShape(db, idx.sql)         // unique + partial + 列 + 两个 WHERE 谓词 + 行为探针；不符抛 ARCHIVE_ID_INDEX_CONFLICT
     else:
         db.exec(CREATE_UNIQUE_INDEX_SQL)      // §2.2-3，无 IF NOT EXISTS
+        assertIndexShape(db, CREATE_UNIQUE_INDEX_SQL)  // 新建分支同样过行为探针（T23）
     db.exec('COMMIT')
   catch e:
     rollbackQuiet();
@@ -125,11 +130,15 @@ migrateArchiveId(db):                        // 调用方保证无打开事务
     throw e                                   // 由 initWithRetry 包成 KERNEL_INIT_FAILED(stage='migration')
 ```
 
-- `assertIndexShape`：`PRAGMA index_list(archives)` 的该索引 `unique===1`；`PRAGMA index_info(ux_archives_fp_archive_id)` 列依次为 `fp`、`archive_id`；`sqlite_master.sql` 含 `UNIQUE`、`archive_id IS NOT NULL`、`status <> 'failed'`（文本匹配只作辅助）。随后做**行为探针**：`SAVEPOINT idx_probe` → 插一条**填满所有 NOT NULL** 的探测行：`name`（唯一探测名）、`path`（唯一探测 path）、`fp`、`archive_id`（固定探测值）、`status='prepared'`、`expected_count=1`、`created_at`、`updated_at`（`digest/ids_digest/count/from_at/to_at/error/completed_at` 可 NULL）→ 再插第二条：只换 `name`/`path`，其余同 `(fp,archive_id)`，**必须被 UNIQUE 拒绝**（错误含 `UNIQUE constraint failed`）→ `ROLLBACK TO SAVEPOINT idx_probe; RELEASE`（不落库；探测名/path 加随机后缀，避免撞已有行）。若第二条因 NOT NULL/CHECK 先失败，测试本身报错（不允许把“插不进去”当索引有效）。若第二条未失败（如索引被写成 `... AND 1=0`）或结构不符 → 确定性失败 `causeCode='ARCHIVE_ID_INDEX_CONFLICT'`，不静默重建、不覆盖（P2-I）。
+- `assertIndexShape`：`PRAGMA index_list(archives)` 的该索引 `unique===1` **且 `partial===1`**（A-02；缺 `partial` 检查时，全量 `UNIQUE(fp,archive_id)` 也能通过“两 prepared 被拒”的探针，但会让 failed 重试永久撞约束）；`PRAGMA index_info(ux_archives_fp_archive_id)` 列依次为 `fp`、`archive_id`；`sqlite_master.sql` 含 `UNIQUE`、`archive_id IS NOT NULL`、`status <> 'failed'`（文本匹配只作辅助）。随后做**行为探针**（`SAVEPOINT idx_probe`；探测名/path 加随机后缀；行填满所有 NOT NULL：`name/path/fp/archive_id/status='prepared'/expected_count=1/created_at/updated_at`）：
+  1. 插 prepared 行 #1 → 再插 prepared 行 #2（只换 `name`/`path`，同 `(fp,archive_id)`）→ **必须被 UNIQUE 拒绝**（错误含 `UNIQUE constraint failed`）。
+  2. 插 **failed 行 #3**（同 `(fp,archive_id)`，不同 name/path，`status='failed'`）→ **必须成功**（证明 `status <> 'failed'` 谓词生效）；再插 prepared 行 #4（同键、再换 name/path）→ **必须被 UNIQUE 拒绝**（证明 failed 被排除、prepared 仍受限）。
+  3. `ROLLBACK TO SAVEPOINT idx_probe; RELEASE`（不落库）。
+  若任一探针不符合预期（全量索引时 #3 失败；或索引含 `... AND 1=0` 时 #2/#4 成功）→ 确定性失败 `causeCode='ARCHIVE_ID_INDEX_CONFLICT'`，不静默重建、不覆盖。若 #1/#2 先因 NOT NULL/CHECK 失败，视为测试自身错误（不允许把“插不进去”当索引有效）。
 - `table_info` 必须在 `BEGIN IMMEDIATE` **之内**：`BEGIN IMMEDIATE` 把 8 进程迁移串行化，消除“先查后改”窗口；事务外并发 `table_info` 后再 `ALTER` 存在 `duplicate column name` 窗口（本轮不复跑，由 TA-MIG-5 验证；结论不依赖事务外竞态观测）。不允许吞 duplicate 后不复查。
 - `schema.sql` 必须在事务外：`schema.sql:12-15` 含 `PRAGMA synchronous = FULL`，事务内报 `Safety level may not be changed inside a transaction`（实测）；`journal_mode` 事务内静默 no-op。
 - **busy 时不 close**、按 `INIT_BUDGET_MS` 重试；确定性失败 `db.close()` 后抛，库可立即重开（TA-MIG-4）。
-- **stage/causeCode**：namespace 之后的迁移失败 → `stage='migration'`；预算/重试耗尽沿用既有 `INIT_BUDGET_EXCEEDED`/`INIT_RETRY_EXHAUSTED`（`attempts`/`elapsedMs` 可观测）；确定性失败 `causeCode` 为原始码（如 `ERR_SQLITE_ERROR`）。KI-4b 场景在 namespace 处就耗尽，`stage` 仍是 `namespace`。
+- **stage/causeCode**：namespace 之后的迁移失败 → `stage='migration'`；预算/重试耗尽沿用既有 `INIT_BUDGET_EXCEEDED`/`INIT_RETRY_EXHAUSTED`（`attempts`/`elapsedMs` 可观测）；确定性失败 `causeCode` 为原始码（如 `ERR_SQLITE_ERROR`）。`assertIndexShape` 抛出的 `ARCHIVE_ID_INDEX_CONFLICT` 由 `initWithRetry` 包成顶层 `KERNEL_INIT_FAILED`，`info.causeCode='ARCHIVE_ID_INDEX_CONFLICT'`（T19：不得原样逃逸成顶层 `ARCHIVE_ID_INDEX_CONFLICT`）；`KERNEL_INIT_FAILED` 原样重抛、不二次包装。KI-4b 场景在 namespace 处就耗尽，`stage` 仍是 `namespace`。
 - 半迁移：失败回滚后库应无新列/无索引（或均已存在），重开成功；TA-MIG-4 覆盖。
 - 迁移放最后意味着失败时 namespace 行可能已提交：无害（`INSERT OR IGNORE` 幂等，下次 open 继续迁移）。
 
@@ -150,13 +159,14 @@ LIMIT 1
 - 命中判定：
   - `completed`：只比对 `expected_count`、`ids_digest`、`archive_items` **全部行**（不加 active 过滤，D 会置 0）的行数、event_id 集合（Q4）；一致 → 幂等返回 `recovered:true, committed:true, status:row.status`；不一致 → `ARCHIVE_ID_CONFLICT`。**不读 `events`、不重算 hash**。
   - `prepared/file_written/indexed`：比对上一条相同集合（items 取 `active=1`）；不读 `events`（事件可能已被 B/C 处理）；一致 → 返回 `recovered:true, status:row.status`；不一致 → `ARCHIVE_ID_CONFLICT`。
-  - 只有 failed 行：进入新 attempt（§3.2）。
+  - 只有 failed 行：先校验**全部** failed 行的 `ids_digest`/`expected_count` 与本次一致；不一致 → `ARCHIVE_ID_CONFLICT`（A-06，零写入，**不得换 ids 复用同一 ID**；A 当前无 failed 创建路径，但设计写死）。一致 → 进入新 attempt（§3.2）。
 - **指纹恢复（无 ID）**：`WHERE fp=? AND ids_digest=? AND expected_count=? AND status<>'failed' AND archive_id IS NOT NULL`（Q2）。0 行 → 生成新 ID；1 行 → 复用（`recovered:true`）；>1 → `ARCHIVE_ID_AMBIGUOUS`，零写入。
+- **recovered 返回值（T17）**：命中行直接返回 `name/status/path/attempt`（attempt 由 name 后缀派生），**不重新生成 name、不改 path**；`archiveId` 仍是入参/命中行的 ID。
 - **attempt 派生**：
   - 新 attempt：`attempt = (SELECT count(*) FROM archives WHERE fp=? AND archive_id=?)+1`（含 failed 行）。
   - recovered：从命中行 name 后缀派生 `/^arc-[0-9a-f]{8}-[0-9a-f]{16}-a([1-9]\d*)$/`；不匹配则回退 `count(fp, archive_id)+1`。写死为 `attempt = recovered ? parseNameSuffix(row.name) ?? rowCount+1 : rowCount+1`（P2-2）。
 - **name 规则**（Q3）：默认 `arc-<sha256(fp)[:8]>-<sha256(fp+'\0'+archiveId)[:16]>-a<attempt>`。显式 name 仅在**首次**（该 ID 无任何行）生效；已存在 failed 行时**忽略**显式 name，用新生成名（避免撞 `archives.name` PK）。
-- **name 冲突检查包含 legacy**：`SELECT 1 FROM archives WHERE name=?`（不限 fp、不加 `archive_id IS NOT NULL`）；命中 → `ARCHIVE_NAME_TAKEN`。legacy 行占全局 PK，必须参与（P1-15）。
+- **name 冲突检查（含 legacy 与派生 path，A-03）**：先 `archiveRelPath(name)` 归一化（自动补 `.json`），同时查 `SELECT 1 FROM archives WHERE name=?`（不限 fp、含 `archive_id IS NULL`）与 `SELECT 1 FROM archives WHERE fp=? AND path=?`（派生 path 撞 `UNIQUE(fp,path)`，例如 name `foo` 与已有 `foo.json` 派生同一 path）→ 任一命中 `ARCHIVE_NAME_TAKEN`（零写入；不得落到原始 `UNIQUE(fp,path)` 再被包成 `ARCHIVE_TX_FAILED`）。归档写前必须先 name→path 归一化再比较。
 - **legacy（`archive_id IS NULL`）**：不进入上述任何分支；A 的 prepare 不按 name 回退命中、不补写 ID。
 
 ## 3. A 事务：prepared + 完整清单
@@ -167,6 +177,11 @@ LIMIT 1
 archivePrepare({ archiveId?, ids, name? })
   → { archiveId, name, path, status, attempt, expectedCount, idsDigest,
       recovered:boolean, committed:boolean, legacy:false }
+
+archiveRead(name)                            // A-05 新增语义（A 轮，签名不变）
+  → completed 行：原 payload（读文件 + digest 校验，路径见 §1.4）
+  → 非 completed 行：{ status, name, path, expectedCount, indexedCount,
+      attempt, idsDigest, completed:false }   // 不读文件、不伪造 digest
 ```
 
 - `ids` 必填、非空、无重复（否则 `ARCHIVE_EMPTY` / `ARCHIVE_IDS_DUPLICATE`）；`archiveId` 缺省时进入指纹恢复/新生成。
@@ -176,17 +191,38 @@ archivePrepare({ archiveId?, ids, name? })
 - A 不写文件、不删热区、不写 `archive_events`；`path = archiveRelPath(name)`（相对名）。**A 不建目录**，`dir/archive` 由 B 创建（§9.2）。
 - 幂等：`archivePrepare` 自身**不自动重试**；`TXN_UNKNOWN` 的 `absent` 重试由调用方显式发起（§5.3）。
 
+### 3.1.1 `archiveRead`（A-05，A 轮修改）
+
+```text
+archiveRead(name):                            // 保持既有签名与 ARCHIVE_NOT_FOUND 语义
+  row = SELECT path,digest,status FROM archives WHERE name=? AND fp=?
+  if !row → ARCHIVE_NOT_FOUND
+  if row.status !== 'completed':
+      return { status, name, path, expectedCount: row.expected_count,
+               indexedCount: row.indexed_count, attempt: deriveAttempt(row.name),
+               idsDigest: row.ids_digest, completed: false }
+  else:
+      file = path.isAbsolute(row.path) ? row.path
+                                       : path.join(archiveRootFor(dbPath), row.path)
+      return { ...原 payload 语义, completed: true }   // 读文件 + digest 校验
+```
+
+- 非 completed 行**绝不** `readFileSync`、绝不伪造 `digest`；`failed` 行同样可读元数据（`status='failed'`）。
+- completed 行保留现有 payload 语义；文件缺失/摘要不符仍按现有错误（`ENOENT`/`ARCHIVE_DIGEST_MISMATCH`），B 轮再统一。
+- 路径解析：绝对 path 原样（legacy）；相对 path 拼 `archiveRootFor(dbPath)`（`dirname(db)/archive`），**不按 cwd**（TA-READ-1 切 cwd 验证）。
+- 这是 A 阶段唯一允许的 `archiveRead` 改动；`archiveWrite`/`meta` 仍不动（§9.3）。
+
 ### 3.2 事务步骤（顺序固定）
 
-1. `deadline = clock() + OP_DEADLINE_MS`（不扩大，Q8）；`gate.acquire(deadline)`；`begin(deadline,'archive-prepare')`。
-2. **只校验 ids 形状**：空、重复。事件存在性/hash 留到第 8 步（新建 attempt 才做）。
+1. `deadline = clock() + OP_DEADLINE_MS`（不扩大，Q8）；`gate.acquire(deadline)`（**必须配 `try/finally { gate.release() }`**，A-12：任何抛错/超时都释放，避免进程内死锁）；`begin(deadline,'archive-prepare')`。
+2. **只校验 ids 形状**：先把每个 id `String(id)` 归一化（A-09：`[1,'1']` 在 SQLite affinity 下命中同一事件，但 JS `Set` 不判重），再判空、重复；事件存在性/hash 留到第 7 步（新建 attempt 才做）。
 3. 确定 `archiveId`：有 ID 用之；无 ID → 事务内指纹查询（§2.4），0 命中 → 生成新 ID，1 命中 → 复用，>1 → `ARCHIVE_ID_AMBIGUOUS`。
 4. 事务内按 ID 二次查询（防并发窗口）；命中非 failed → 按 §2.4 校验集合并返回（committed 的 `committed:true`）。
 4b. 有 ID 但 0 行（或刚生成的新 ID）→ 新 attempt，`attempt=1`，继续步骤 6。
-5. **failed 重试**：`attempt = count(fp, archive_id)+1`；name 用生成名（忽略显式）；把**所有**旧 failed 行的 items 置 `active=0`（同一 `UPDATE ... WHERE archive_name IN (SELECT name FROM archives WHERE fp=? AND archive_id=? AND status='failed')`），旧行本身不动。
-6. **name 校验**（新 attempt/新 ID）：`SELECT 1 FROM archives WHERE name=?`（含 legacy、跨 fp）→ 命中 `ARCHIVE_NAME_TAKEN`。
-7. **新建 attempt 专用**：`SELECT * FROM events WHERE id=? AND fp=?` 逐条重新 SELECT（N=20 测试上限，事务内完成）；缺 → `ARCHIVE_EVENT_MISSING`；`event_hash = resolveEventHash(ev).hash`：`HASH_MISMATCH` → `ARCHIVE_HASH_MISMATCH`，`CANONICAL_JSON_INVALID`（`at`/字段不可确定性序列化）→ `ARCHIVE_EVENT_INVALID`（`causeCode='CANONICAL_JSON_INVALID'`）；预查 claim：`SELECT archive_name FROM archive_items WHERE event_id=? AND active=1` → 命中 `ARCHIVE_EVENT_CLAIMED(eventId)`（零写入，不靠原始 UNIQUE 错误）。
-8. `from_at=min(at)`、`to_at=max(at)`（第 7 步已保证 `at` 是有限数字，无单独 `at` 校验分支）。
+5. **failed 重试**：先校验该 ID 全部 failed 行的 `ids_digest`/`expected_count`（不一致 → `ARCHIVE_ID_CONFLICT`，A-06）；`attempt = count(fp, archive_id)+1`；name 用生成名（忽略显式）；把**所有**旧 failed 行的 items 置 `active=0`（同一 `UPDATE ... WHERE archive_name IN (SELECT name FROM archives WHERE fp=? AND archive_id=? AND status='failed')`），旧行本身不动。
+6. **name 校验**（新 attempt/新 ID）：`archiveRelPath(name)` 归一化后，同时查 `archives.name`（含 legacy、跨 fp）与 `(fp, path)`（派生 path 撞 `UNIQUE(fp,path)`）→ 任一命中 `ARCHIVE_NAME_TAKEN`（A-03）。
+7. **新建 attempt 专用**：`SELECT * FROM events WHERE id=? AND fp=?` 逐条重新 SELECT（N=20 测试上限，事务内完成）；缺 → `ARCHIVE_EVENT_MISSING`；`at` 不是有限数字 → `ARCHIVE_EVENT_INVALID(causeCode='EVENT_AT_INVALID')`（A-08：避免绑定 NULL 污染 `from_at/to_at`）；`event_hash = resolveEventHash(ev).hash`：`HASH_MISMATCH` → `ARCHIVE_HASH_MISMATCH`，`CANONICAL_JSON_INVALID` → `ARCHIVE_EVENT_INVALID(causeCode='CANONICAL_JSON_INVALID')`；预查 claim：`SELECT archive_name FROM archive_items WHERE event_id=? AND active=1` → 命中 `ARCHIVE_EVENT_CLAIMED(eventId)`（零写入，不靠原始 UNIQUE 错误）。**本步骤任一失败的错误 `info.stage='event'`**（T08 定义），与事务级 `stage='archive-prepare'` 区分。
+8. `from_at=min(at)`、`to_at=max(at)`（第 7 步已保证 `at` 是有限数字）。
 9. `INSERT INTO archives(name, fp, status='prepared', expected_count=N, indexed_count=0, from_at, to_at, ids_digest, path, archive_id, created_at, updated_at)`（不含 `attempt`）；随后 N 条 `INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active=1)`。
 10. `commitOrUnknownDetailed()`（§5.1）：`committed:true` → 返回；否则按 §5 对账/抛 `TXN_UNKNOWN`。
 
@@ -209,11 +245,13 @@ archivePrepare({ archiveId?, ids, name? })
 | name 非法（`/`、空格、非 ASCII、空） | `ARCHIVE_NAME_INVALID` |
 | 迁移发现同名索引定义不符 | `KERNEL_INIT_FAILED` + `causeCode='ARCHIVE_ID_INDEX_CONFLICT'` |
 | 锁/截止时间 | `MEMORY_DB_BUSY`（`stage='gate'|'begin'|'archive-prepare'`） |
-| 事务内未映射的 SQLite 错误（trigger ABORT、约束、IO） | `ARCHIVE_TX_FAILED`（`info.causeCode`=原始码/errcode，`cause`=原始 message） |
+| 事务内未映射的 SQLite 错误（trigger ABORT、约束、IO） | `ARCHIVE_TX_FAILED`（`info.causeCode`=原始 `code`、`info.errcode`=原始数字、`cause`=原始 message；trigger RAISE 实测 `ERR_SQLITE_ERROR`/1811/`constraint failed`） |
 | COMMIT 未知 | `TXN_UNKNOWN`（`info.reconcile`，§5） |
 | poisoned 后的任何调用 | `KERNEL_POISONED`（§5.1） |
 
 失败后必须零残留：重开库后 `archives`/`archive_items` 无本次行、无文件、`events`/`archive_events` 不变、别的归档 digest 不变。
+
+**零写入输入错误（T06/A-09）**：`ARCHIVE_EMPTY`、`ARCHIVE_IDS_DUPLICATE`、`ARCHIVE_ID_INVALID`、`ARCHIVE_EVENT_MISSING`、`ARCHIVE_EVENT_INVALID`（含 `EVENT_AT_INVALID`/`CANONICAL_JSON_INVALID`）五类都必须在 `BEGIN IMMEDIATE` 之后尽早失败、零行零文件（TA-INPUT-1…5）。
 
 **已知边界**：同一 `archive_id` 同 ids 但事件正文变化时，指纹/幂等只比较 ids 集合与计数，A 不检测内容变化（hash 校验只用于新建 attempt）；该变化由 B/C 的 `event_hash` 校验暴露，A 不宣称覆盖。
 
@@ -264,7 +302,7 @@ archivePrepare({ archiveId?, ids, name? })
   - `committed` → 不抛 `TXN_UNKNOWN`，`archivePrepare` 返回成功（`committed:true, recovered:true, status`），**不重放**；
   - `absent` → 抛 `TXN_UNKNOWN(info.reconcile='absent', poisoned:true)`；调用方**新建 kernel** 并用 `info.archiveId` 安全重试（同一逻辑操作复用 ID，不算“同一调用自动重放”，见 §5.3）；
   - `unknown`/`corrupt` → 抛 `TXN_UNKNOWN`（对应 `info.reconcile`），人工处理，禁止重试。
-  - 后续任何公开方法调用（`tx/lock/checkpoint/archiveWrite/archiveRead/meta/archivePrepare`）首行 `assertNotPoisoned()` → `KERNEL_POISONED`（不静默复用脏连接；§9.3 把入口 guard 列为允许改动）。
+  - 后续任何公开方法调用（`read/tx/lock/checkpoint/project/archiveWrite/archiveRead/meta/archivePrepare`，共 9 个）首行 `assertNotPoisoned()` → `KERNEL_POISONED`（不静默复用脏连接；§9.3 把入口 guard 列为允许改动）。
 - 旧 wrapper 不共享内部实现，避免“改一处影响四路”的静默丢写风险。旧 `rollbackQuiet()`（`sqlite-kernel.mjs:165`，返回 `undefined`）**保持签名/行为不变**；新增内部 `rollbackOutcome()`：执行 ROLLBACK，返回 `{ok, clean}`（`clean` 仅当错误匹配 `/no transaction is active/i`），供 detailed 判定 poisoned。
 
 ### 5.2 对账（只读新连接，Q7）
@@ -298,7 +336,8 @@ reconcile(archiveId):
 - **TXN 注入**：测试拿到 kernel 后 patch 实例 `k._raw.exec`（附录 A 实测：实例属性可遮蔽原型 `exec`），按场景注入；`finally` 还原。`corrupt` 走同一 `commitOrUnknownDetailed`：patch 的 `COMMIT` 先调用**原始 COMMIT**（真提交）→ 删 1 条 `archive_items`（`status='prepared'` 允许裸 DELETE）→ 再 `throw`；`txn` 的 `ROLLBACK` 报 no-transaction → 视为干净 → 对账看到 items 不完整 → `corrupt`（TA-TXN-4，不需要导出 reconcile）。
 - **unknown 注入**：patch `COMMIT` 先真提交 → `DELETE FROM archive_items` → `DELETE FROM archive_events`（无 FK，但清掉避免残留）→ `DROP TABLE archives` → 再 `throw`；对账缺 `archives` 表 → `unknown`（TA-TXN-3；`DROP TABLE archives` 前必须先清 `archive_items`，否则 FK 拒绝；`archive_events` 只是非 FK 残留）。
 - **迁移注入**：patch `DatabaseSync.prototype.exec`，且**只匹配索引名 `ux_archives_fp_archive_id`**（不能泛匹配 `CREATE UNIQUE INDEX`：`schema.sql` 还有 `ux_events_dedupe`/`ux_archives_fp_path`，泛匹配会在 `stage='contract'` 提前失败）；命中才抛；`finally` 还原（TA-MIG-4）。
-- **重放观测（P0-B）**：不要用 `_raw.exec` 数 `INSERT INTO archives`（实际走 `prepare().run()`）。测试库建计数表 + `AFTER INSERT ON archives` trigger 写计数；先做**正控**：未注入时一次 prepare 计数 ≥1；再断言 unknown/corrupt 恰 1 次、absent 首调 1 次 + 显式重试 1 次（TA-TXN-6）。`BEGIN IMMEDIATE` 仍由 `_raw.exec` patch 计数。
+- **重放观测（T01/A-01）**：`BEGIN IMMEDIATE` 由 patch `_raw.exec` 计数（absent 首调 + 显式重试 = 2，TA-TXN-2 已断言总数）；`AFTER INSERT ON archives` trigger 计数**只用于 unknown/corrupt**（都已真提交，恰 1），**不得用于 absent**——实测首调事务内计数 1、ROLLBACK 后 0，断言 2 不可实现。不要用 `_raw.exec` 数 `INSERT INTO archives`（实际走 `prepare().run()`）；trigger 计数表仍要做正控（未注入一次 prepare 计数 ≥1）。
+- **poisoned close 观测（T16）**：close 后 `k._raw.prepare('SELECT 1')` 必须抛错（证明连接已关）；该行为未在仓库实测，属静态推理，实现轮先做 3 行探针再写断言。
 - 不导出 `reconcile`、不加 test-only 生产参数（本轮用户裁决）。
 - 注入只证明应用层分支，不证明真实磁盘故障；真实 COMMIT 失败由 SQLite 保证。
 
@@ -316,14 +355,14 @@ reconcile(archiveId):
 
 1. 父建临时目录、建库、种 events（N=20）、`close()`。
 2. 子进程（`whale/tests/archive-a-child.mjs`）：`createSqliteKernel` → `archivePrepare` → `fs.writeSync(1,'PREPARED <id>\n')` → **keepalive**：`setInterval(()=>{},1000)` 且**不** `.unref()`；不能只用 `await new Promise(()=>{})`（实测 TLA 61ms exit 13）。
-3. 父等 stdout `PREPARED` → **等 300–500ms** → 断言 `child.exitCode===null` 且未收到 `exit` 事件 → `child.kill()` 返回 `true`。
+3. 父等 stdout `PREPARED` → **轮询** `child.exitCode===null` 至多 2s（T21：不固定 sleep；期间收到 `exit` 即测试失败）→ 断言未收到 `exit` 事件 → `child.kill()` 返回 `true`。
 4. 父在 `'exit'` 后断言：`code===null`（Windows）且 `signal='SIGTERM'`（或 `signal` 非空）；记录原值，不假设 `signal===null`。
 5. 子 exit 后父才 `createSqliteKernel` 新连接：`archives` 1 行 prepared、items N、`expected_count/ids_digest/event_hash` 正确、路径相对、无文件。
 6. 独立目录连跑 3 轮；父 `finally` 清理 child（超时 kill）。
 
 ### 7.2 A-KILL-2：COMMIT 前被杀
 
-同 7.1；子进程 patch `_raw.exec` 拦 `COMMIT`：打印 `MID` 后**不调用原始 COMMIT**，在 `Atomics.wait` 或 `process.stdin.once('data')` 上阻塞（保持进程存活），父确认仍存活后 kill；重开：两表 0 行、无文件。明确标注：**只证明 SQLite 事务原子性 + WAL 未提交回滚**，不证明 `archivePrepare` 代码路径（主证明是 TA-TXN 与 TA-2）。
+同 7.1；子进程 patch `_raw.exec` 拦 `COMMIT`：用 `fs.writeSync(1,'MID\n')` 立即落 stdout（T15：避免管道未 flush 导致父等不到），然后**不调用原始 COMMIT**，在 `Atomics.wait` 或 `process.stdin.once('data')` 上阻塞（保持进程存活），父确认仍存活后 kill；重开：两表 0 行、无文件。明确标注：**只证明 SQLite 事务原子性 + WAL 未提交回滚**，不证明 `archivePrepare` 代码路径（主证明是 TA-TXN 与 TA-2）。
 
 ### 7.3 Windows 差异与防假阳性
 
@@ -347,8 +386,9 @@ reconcile(archiveId):
 
 ### 8.4 legacy 冻结（Q5/Q6）
 
-- `archive_id IS NULL` 的行：只能被旧 `archiveWrite` 继续使用，或只读（`archiveRead`）——不进入 B/C/D；A 的 prepare 不命中、不补写 ID，但**参与 name 冲突与 claim 检查**。
-- A **不修** `archiveWrite`（file-first/REPLACE）、**不改** `:97/:267/:276/:304`。
+- `archive_id IS NULL` 的行：只能被旧 `archiveWrite` 继续使用，或只读（`archiveRead`）——不进入 B/C/D；A 的 prepare 不命中、不补写 ID，但**参与 name 冲突与 claim 检查**。legacy completed 行 `archiveRead` 仍返回 payload；legacy 行的 `event_hash` 是旧 `archiveWrite` 的 `sha256(JSON.stringify(ev))`，与 `hash.mjs` 不同，**只读、不重算**（T18）。
+- A **不修** `archiveWrite`（file-first/REPLACE）；`archiveRead` 按 A-05 修改（非 completed 元数据 + 相对 path 解析），`:97/:267/:276` 仍归 B。
+- **A-07 混用窗口**：旧 `archiveWrite` 无 claim 预查且 file-first；A 的 prepared 行占 claim 后，旧 writer 对同一事件会先写文件、再在插入 items 时撞 claim 回滚，留下孤儿文件。A/B 之间禁止新归档同时走两条路径（A 期间只跑 `archivePrepare`；旧 `archiveWrite` 仅用于 legacy 只读/回归）；B 接管并统一后消除。A 不宣称孤儿文件语义。
 - `repairArchives` 在 A/B 之间禁止运行（会把 prepared 无文件行当孤儿删除，`store.mjs:537-544`）；B 前必须加白名单或等价保护。
 - TA-9 删除，归 B 的 TB-1；A 验收注明“R5 约束 6 由 B 证明”。
 
@@ -356,7 +396,7 @@ reconcile(archiveId):
 
 ### 9.1 旧绝对 path
 
-`archiveRead`（`:304`，A 不改）对绝对 path 原样 `readFileSync`，旧行可读；新 prepare 写相对名（`archiveRelPath`），`UNIQUE(fp,path)` 字符串不互撞。A **不宣称** repair 对旧 path 兼容（已知缺陷 `store.mjs:537`，Q6 冻结）。
+`archiveRead` 对绝对 path 原样 `readFileSync`，旧行可读；A 修改后对相对 path 按 `archiveRootFor(dbPath)` 解析（不按 cwd），非 completed 行只返回元数据（§1.4）。新 prepare 写相对名（`archiveRelPath`），`UNIQUE(fp,path)` 字符串不互撞。A **不宣称** repair 对旧 path 兼容（已知缺陷 `store.mjs:537`，Q6 冻结）。
 
 ### 9.2 根目录共存
 
@@ -370,24 +410,24 @@ reconcile(archiveId):
 |---|---|---|
 | `whale/docs/phase2/schema.sql` | `archives` 末尾加 `archive_id TEXT` | 新行；需单独 diff 审查 |
 | `whale/tools/lib/sqlite/init.mjs` | 新增导出 `migrateArchiveId(db)`（不改变 `applyWritableContract` 语义） | 新增函数；需单独审查 |
-| `whale/tools/lib/storage/sqlite-kernel.mjs` | 初始化序列加 `migrateArchiveId` 调用（namespace 之后）、新增 `archivePrepare`、`commitOrUnknownDetailed`/内部 `reconcile`/`rollbackOutcome`；`tx/lock/checkpoint/archiveWrite/archiveRead/meta/archivePrepare` 首行各加 `assertNotPoisoned()`（入口 guard，不改这些方法其它逻辑）；旧 `commitOrUnknown` 不动；不改 `archiveWrite/archiveRead/meta` 业务逻辑 | 新增 + 初始化段 + 入口 guard |
+| `whale/tools/lib/storage/sqlite-kernel.mjs` | 初始化序列加 `migrateArchiveId` 调用（namespace 之后）、新增 `archivePrepare`、`commitOrUnknownDetailed`/内部 `reconcile`/`rollbackOutcome`；**修改 `archiveRead`：非 completed 行返回元数据、相对 path 按 `archiveRootFor` 解析、completed 保留 payload**；9 个公开方法（`read/tx/lock/checkpoint/project/archiveWrite/archiveRead/meta/archivePrepare`）首行各加 `assertNotPoisoned()`（入口 guard，不改其它逻辑）；旧 `commitOrUnknown` 不动；不改 `archiveWrite`/`meta` 业务逻辑 | 新增 + 初始化段 + `archiveRead` + 入口 guard |
 | `whale/tests/archive-a.test.mjs` | 新增 TA 测试 | 新文件 |
 | `whale/tests/archive-a-child.mjs` | 子进程 helper（keepalive/kill/mid/prepare/barrier） | 新文件 |
 
-**B 归属（A 不改）**：`:97`（archiveDir）、`:267-268`（文件名/写文件）、`:272-276`（path 绝对/事务内插行）、`:282-283`（REPLACE）、`:304`（裸读）、`meta().archiveDir`、`repairArchives`。
+**B 归属（A 不改）**：`:97`（archiveDir）、`:267-268`（文件名/写文件）、`:272-276`（path 绝对/事务内插行）、`:282-283`（REPLACE）、`meta().archiveDir`、`repairArchives`。`archiveRead` 的 `:304` 归 A（A-05）。
 
 ### 9.4 既有测试影响（A 轮）
 
 - `kernel-init-contract.test.mjs:173`（KI-4b `stage='namespace'`）**不需要改**：迁移在 namespace 之后。
 - `kernel-init-contract.test.mjs:312`（`dir/archives/a-lock.json`）**不需要改**：A 不改根目录。
 - `kernel-sqlite.test.mjs:65-73`（S2-5）与 KI-5（`:194-203`）**A 轮不改**；B 的 TB-1 才改断言。
-- A 新增列对既有 15+11 项应无行为影响（回归验证）。
+- A 新增列、`archiveRead` 非 completed 元数据分支对既有 15+11 项应无行为影响（既有测试用 completed 行；A 轮回归验证）。
 
 ## 10. A/B/C/D 职责
 
 | 阶段 | 职责 | A 的接口/不变量 |
 |---|---|---|
-| **A** | `prepared` + 完整清单（单事务）；Kernel 生成 `archive_id`；幂等/指纹恢复；TXN 对账 | 不写文件、不删热区、不写 `archive_events`；path 相对；失败零残留 |
+| **A** | `prepared` + 完整清单（单事务）；Kernel 生成 `archive_id`；幂等/指纹恢复；TXN 对账；`archiveRead` 非 completed 元数据 | 不写文件、不删热区、不写 `archive_events`；path 相对；失败零残留 |
 | B | 写文件（tmp+fsync+rename）、登记 digest/count、`file_written`；接管 `archiveWrite` 重写与根统一 | 输入只有 `archiveId`；不得覆盖已完成 path；修复 digest 错配 |
 | C | 写 `archive_events`、`indexed` | 逐条 hash 等于清单 |
 | D | 校验 → 删热区 → `archive_items.active=0` → `completed` | 删除与 completed 同事务 |
@@ -407,24 +447,28 @@ reconcile(archiveId):
 
 | ID | 用例（前置 → 执行 → 断言） | 证明 | 子进程 |
 |---|---|---|---|
-| TA-1 | 空库+种 20 events → prepare → 重开：archives 1 行 prepared、items 恰 20 且集合==ids、`fp` 正确、`active=1`、`event_hash === resolveEventHash(ev).hash`、`expected_count=20`、`ids_digest=idsDigest(ids)`、path 相对、`digest/count/completed_at/error` 为 NULL、返回 `status='prepared'`、`attempt=1`、`recovered=false/committed=true`、ID `arcid-`；events 全行快照不变、`archive_events` 0、两个根目录均无文件 | A 写集正确 | 否 |
+| TA-1 | 空库+种 20 events → prepare → 重开：archives 1 行 prepared、items 恰 20 且集合==ids、`fp` 正确、`active=1`、`event_hash === resolveEventHash(ev).hash`、`expected_count=20`、`indexed_count=0`、`count` 为 NULL、`from_at=min(at)`、`to_at=max(at)`、`ids_digest=idsDigest(ids)`、path 相对、`created_at/updated_at` 非 NULL、`digest/completed_at/error` 为 NULL、返回 `status='prepared'`、`attempt=1`、`recovered=false/committed=true`、ID `arcid-`；events 全行快照不变、`archive_events` 0、两个根目录均无文件 | A 写集正确 | 否 |
 | TA-1b | raw 造 prepared 行 name `arc-<8hex>-<16hex>-a7` → 再 prepare 同 ID/同集 → 返回 `attempt=7`（name 后缀派生） | attempt 公式 | 否 |
 | TA-1c | raw 把一行 `events.hash` 改成不匹配值 → prepare 同 ids → `ARCHIVE_HASH_MISMATCH`、`info.stage='event'`、零残留（两表/events/archive_events 不变、无文件）、不重试（BEGIN 计数 1） | hash 校验（M4） | 否 |
-| TA-2 | 安装测试 trigger：第 2 条 `archive_items` INSERT 时 `RAISE(ABORT)`（事务中段失败）→ 顶层 `code='ARCHIVE_TX_FAILED'`、`info.causeCode` 非空（实现轮按真实 errcode 断言 `SQLITE_CONSTRAINT*`）、`cause` 含 trigger 文案（**不是** `ERR_SQLITE_ERROR`）→ 原连接 `BEGIN IMMEDIATE` 成功（无打开事务）→ ROLLBACK；再 close+reopen：两表 0 行、events/archive_events 不变、无文件、别的归档 digest 不变、`busy_timeout=5000`、`integrity_check=ok`、`foreign_key_check` 空 | 部分 INSERT 后回滚 + 错误码 | 否 |
-| TA-3 | 同 ID：同内容 → recovered、行数/attempt 不变；ids 集合变 → `ARCHIVE_ID_CONFLICT`；乱序 ids → 同 digest、recovered；raw 篡改 `expected_count`/`ids_digest` → `ARCHIVE_ID_CONFLICT`；同 ids 文本变（hash-only）→ recovered（已知边界，文档记录） | 幂等/冲突轴 | 否 |
+| TA-2 | 安装测试 trigger：第 2 条 `archive_items` INSERT 时 `RAISE(ABORT)`（事务中段失败）→ 顶层 `code='ARCHIVE_TX_FAILED'`、`info.causeCode==='ERR_SQLITE_ERROR'`、`info.errcode===1811`、`info.errstr==='constraint failed'`、`cause` 含 trigger 文案 → 原连接 `BEGIN IMMEDIATE` 成功（无打开事务）→ ROLLBACK；再 close+reopen：两表 0 行、events/archive_events 不变、无文件、别的归档 digest 不变、`busy_timeout=5000`、`integrity_check=ok`、`foreign_key_check` 空 | 部分 INSERT 后回滚 + 错误码形状 | 否 |
+| TA-3 | 同 ID：同内容 → recovered、行数/attempt 不变；ids 集合变 → `ARCHIVE_ID_CONFLICT`；乱序 ids → 同 digest、recovered；同 ids 文本变（hash-only）→ recovered（已知边界，文档记录） | 幂等/冲突轴 | 否 |
+| TA-3b | completed 行三用例（T05/M6/M10）：(a) raw 改 `expected_count`；(b) raw 改 `ids_digest`；(c) raw 删 1 条 item 或置 `active=0`（completed 校验不加 active 过滤，仍算缺行）→ 三者均 `ARCHIVE_ID_CONFLICT`、零写入、行/items 不变；另 prepared 行改 `ids_digest` → 同样冲突 | completed/prepared 完整性 | 否 |
+| TA-INPUT-1…5 | 五类零写入输入错误各一用例：`ARCHIVE_EMPTY`（ids=[]）、`ARCHIVE_IDS_DUPLICATE`（含 `[1,'1']` 归一化后重复，A-09）、`ARCHIVE_ID_INVALID`（`arcid-x`/number）→ 这三类 `info.stage='prepare'`；`ARCHIVE_EVENT_MISSING`（ids 含不存在 id）、`ARCHIVE_EVENT_INVALID`（`at` 为字符串/NaN → `EVENT_AT_INVALID`；字段含 undefined → `CANONICAL_JSON_INVALID`）→ 这两类 `info.stage='event'`；全部零行零文件、`BEGIN` 计数 1、不重试 | 输入错误零写入 | 否 |
 | TA-4 | 父用 A schema 预建库、种 20 disjoint events → 8 子进程同 ID 同 ids，stdin barrier 同时 prepare → 库 1 行、items 恰 20（集合==ids）、8 个子进程都返回同一 name/同一 ID 且 `recovered` 至少 7 个为 true、无 `ARCHIVE_NAME_TAKEN`/原始 UNIQUE（不比较 attempt，因为并发顺序不可控） | 并发幂等 | 是 |
 | TA-5 | 8 子进程不同 ID、同一组 20 events、barrier → 恰 1 成功，7 个 `ARCHIVE_EVENT_CLAIMED`（eventId 正确）、各自两表 0 行、成功者 20 items、失败者未改成功者 active | claim 唯一 | 是 |
 | TA-6 | A-KILL-1（§7.1）3 轮独立目录 | COMMIT 后持久性 | 是 |
 | TA-7 | A-KILL-2（§7.2：子进程 patch `_raw.exec` 拦 COMMIT、打印 MID 后 `Atomics.wait` 阻塞）3 轮 | COMMIT 前零残留 | 是 |
-| TA-8 | 两种 fixture 分开：(a) Adapter 式旧 completed 行（绝对 path、`archive_id=NULL`、`ids_digest` **非 NULL**、items active=1）；(b) kernel `archiveWrite` 旧行（`archive_id/ids_digest` 均 NULL、绝对 path）。两者 `archiveRead` 均成功；新 prepare 写相对 path；legacy 行/items 不变 | 旧 path 只读 | 否 |
+| TA-8 | 两种 fixture 分开：(a) Adapter 式旧 completed 行（绝对 path、`archive_id=NULL`、`ids_digest` **非 NULL**、items active=1）；(b) kernel `archiveWrite` 旧行（`archive_id/ids_digest` 均 NULL、绝对 path、`event_hash=sha256(JSON.stringify(ev))`——legacy 只读、不按 `hash.mjs` 重算，T18）。两者 `archiveRead` 均成功；新 prepare 写相对 path；legacy 行/items 不变 | 旧 path 只读 | 否 |
+| TA-READ-1 | A 的 prepared 行（相对 path、无文件）：切 cwd 到无关目录后 `archiveRead` → 返回元数据 `{status:'prepared', name, path, expectedCount, indexedCount, attempt, idsDigest, completed:false}`，**不抛 ENOENT**、不伪造 digest、不读文件；file_written/indexed 行同形态 | A-05 元数据 | 否 |
+| TA-READ-2 | completed 行（相对 path，文件在 `archiveRootFor` 根下）：`archiveRead` 返回 payload 且 digest 校验通过；文件缺失 → `ARCHIVE_DIGEST_MISMATCH`/`ENOENT` 语义与现状一致；legacy 绝对 path 行仍可读 | A-05 兼容 | 否 |
 | ~~TA-9~~ | 移到 B 的 TB-1（不同 payload、旧文件/旧 digest 不变） | R5 约束 6（B 证明） | 是 |
-| TA-10 | raw 造 **两个** failed 行（各带 2 items，不同 name/path）→ 同 ID 再 prepare：两旧行仍 failed（name/path 不变）、两组 items 均 `active=0`、返回 `attempt=3`、新 name/path、无文件；再测 prepared+failed 共存（非 failed 优先、不新建） | failed 重试前向兼容/排序 | 否 |
+| TA-10 | raw 造 **两个** failed 行（各带 2 items，不同 name/path）→ 同 ID 再 prepare：两旧行仍 failed（name/path 不变）、两组 items 均 `active=0`、返回 `attempt=3`、新 name/path、无文件；再测 prepared+failed 共存（非 failed 优先、不新建）；再测 raw 改任一 failed 行 `ids_digest` → `ARCHIVE_ID_CONFLICT`、零写入（A-06） | failed 重试前向兼容/排序/ids 校验 | 否 |
 | TA-TXN-1 | patch `COMMIT` 使“实际已提交后抛错” → `rollbackQuiet` 报 no transaction → 视为干净；`info.reconcile='committed'` → 返回成功、不重放；`archives` 的 INSERT trigger 计数恰 1；kernel 仍可用 | committed 态/poison 判据 | 否 |
 | TA-TXN-2 | COMMIT 抛错且实际未提交 → reconcile absent、`rolledBack:true`、抛 `TXN_UNKNOWN(info.reconcile='absent', info.archiveId)`；首调 BEGIN=1；调用方用 `info.archiveId` 重试一次成功；最终 `archives` 恰 1 行、items 20、`attempt=1`、总 BEGIN=2 | absent 才可重试 + 复用 ID | 否 |
 | TA-TXN-3 | patch `COMMIT` 先真提交 → `DELETE FROM archive_items` → `DELETE FROM archive_events`（`archive_events.archive_name` 无 FK，见 `schema.sql:87-97`；清掉避免残留/FTS 干扰）→ `DROP TABLE archives` → 抛错；对账缺表 → `unknown`；不创建空库（文件仍在）、不重试（`BEGIN`=1、`INSERT` 计数恰 1，不得出现第二次 INSERT） | unknown 安全 | 否 |
 | TA-TXN-4 | patch `COMMIT` 先调用原始 COMMIT（真提交）→ 删 1 条 item → 抛错；`rollbackQuiet` 报 no-transaction → 干净；对账 items≠expected_count → `corrupt`、抛 `TXN_UNKNOWN(reconcile='corrupt')`、不重放（INSERT 计数 1） | corrupt 可达 | 否 |
-| TA-TXN-5 | patch `COMMIT` 抛错 + patch `ROLLBACK` 抛真实 IO 错误（非 no-transaction）→ `poisoned:true`、连接已 close、`info.reconcile` ∈ {committed,absent,unknown}（按真实状态）；committed 返回成功、否则抛 `TXN_UNKNOWN`；随后 `k.meta()` → `KERNEL_POISONED`；新 kernel 打开数据不重复 | poisoned 收尾 + 对账 | 否 |
-| TA-TXN-6 | 计数（测试库 trigger 计数表）：先正控“未注入一次 prepare 计数≥1”；再断言 unknown/corrupt 的 `INSERT INTO archives` 恰 1 次；absent 首调 1 次 + 显式重试 1 次（总 2）；`info.reconcile` 精确匹配 | 禁止盲目重放 | 否 |
+| TA-TXN-5 | patch `COMMIT` 抛错 + patch `ROLLBACK` 抛真实 IO 错误（非 no-transaction）→ `poisoned:true`；`k._raw.prepare('SELECT 1')` 抛错（close 观测，T16；未实测，先探针）；`info.reconcile` ∈ {committed,absent,unknown}；committed 返回成功、否则抛 `TXN_UNKNOWN`；随后循环 `read/tx/lock/checkpoint/project/archiveWrite/archiveRead/meta/archivePrepare` 9 个入口全部 `KERNEL_POISONED`（T04）；新 kernel 打开数据不重复 | poisoned 收尾 + 9 入口 | 否 |
+| TA-TXN-6 | 重放观测（T01）：`BEGIN IMMEDIATE` 由 `_raw.exec` patch 计数——absent 首调+显式重试 = 2；trigger 计数表只用于 unknown/corrupt（正控未注入一次 prepare 计数 ≥1；两者各恰 1）。absent 场景记录实测事实“首调事务内 1、ROLLBACK 后 0”，**不**据此断言 2；最终 unknown/corrupt 时 `archives` 1 行、`attempt=1` | 禁止盲目重放 | 否 |
 | TA-TXN-OLD-1 | patch COMMIT 抛错 → 旧 `k.tx` 与 `k.archiveWrite` 均抛 `TXN_UNKNOWN`（不得静默成功）；`tx` 无行变化；archiveWrite 文件残留记为已知 B 缺陷 | 旧 wrapper 契约 | 否 |
 | TA-FP-1 | 无 ID 首次 → 生成 `arcid-` 并写库 | 生成 | 否 |
 | TA-FP-2 | 无 ID、同 ids 再次 → 指纹复用同 ID、recovered、行数不变 | 复用 | 否 |
@@ -432,15 +476,17 @@ reconcile(archiveId):
 | TA-FP-4 | raw 造 **post-D** completed 行（items `active=0`、`events` 已删）→ 无 ID 同 ids 指纹命中 → recovered committed、不读 events | completed 幂等真实场景 | 否 |
 | TA-FP-5 | 两组独立 fixture：(a) 两条**不同 archive_id** 的有 ID 行同指纹（同 ids_digest/expected_count）+ 一条 legacy NULL 同指纹 → `ARCHIVE_ID_AMBIGUOUS`（证明 NULL 过滤、不与 legacy 混合）；(b) 1 条有 ID + 1 条 legacy NULL → 命中有 ID 行、不 ambiguous。legacy NULL 行分别用 Adapter 式（ids_digest 非 NULL）与 kernel 式（ids_digest NULL） | 指纹 NULL 过滤 | 否 |
 | TA-FP-6 | ids 乱序 → 同 `ids_digest`、复用 | 顺序无关 | 否 |
+| TA-FP-7 | recovered / completed 幂等命中前后：全表快照（`archives`/`archive_items` 的 `updated_at`、行数、ids 集合）+ `BEGIN` 计数 1，证明**零写入**（T07） | 幂等不写 | 否 |
 | TA-MIG-1 | 用**冻结的 pre-A DDL fixture**（raw DatabaseSync 建库，无 archive_id、有数据/旧行）→ 打开 kernel：`archive_id` 为最后一列、索引 unique 且 `(fp,archive_id)`、guards 在、PRAGMA 四项不变、旧行全等且 `archive_id IS NULL`、不 backfill、全表快照、`integrity_check=ok`、`foreign_key_check` 空 | 旧库迁移 | 否 |
-| TA-MIG-2 | 新库（`schema.sql` 已含 `archive_id`）：在 `createSqliteKernel` 前后各取 `PRAGMA schema_version` 快照 → 差值恰 `+1`（只 CREATE INDEX）；列在末尾、索引在、可 prepare。旧 pre-A 库补测：无列 fixture → ALTER+CREATE INDEX → 差值 `+2`（两 DDL 各 +1，实测） | 新库路径 / DDL 次数 | 否 |
-| TA-MIG-3 | (a) 有列无索引 → 打开补索引；(b) 索引存在但非 unique/列不对（`CREATE INDEX ux_archives_fp_archive_id ON archives(fp)`）→ `KERNEL_INIT_FAILED` + `causeCode='ARCHIVE_ID_INDEX_CONFLICT'`、不静默接受；(c) 正确索引 → no-op | 索引校验 | 否 |
-| TA-MIG-4 | patch `DatabaseSync.prototype.exec`，**仅当 SQL 含索引名 `ux_archives_fp_archive_id` 且以 `CREATE UNIQUE INDEX` 开头**时抛错（不得泛匹配 `CREATE UNIQUE INDEX`，否则 `schema.sql` 的 `ux_events_dedupe` 会提前失败）→ ROLLBACK、close、`KERNEL_INIT_FAILED(stage='migration')`；raw 查无列/无索引；目录可 rename/delete（证明句柄已释放）；立即重开成功 | 失败收尾 | 否 |
+| TA-MIG-2 | 新库路径（T03）：raw 建“post-A schema（含 `archive_id`）但**无** `ux_archives_fp_archive_id`”的 fixture → 开 kernel，前后 `PRAGMA schema_version` 差值恰 `+1`（或 patch `exec` 在索引 SQL 前后取快照）。全新库跑完整 `schema.sql` 实测 0→51，**不得**用“全新库 +1”。pre-A 无列 fixture：ALTER+索引 → 差值 `+2`（实测同事务两 DDL 仍 +2） | 新库路径 / DDL 次数 | 否 |
+| TA-MIG-3 | (a) 有列无索引 → 打开补索引；(b) 索引存在但非 unique/列不对（`CREATE INDEX ux_archives_fp_archive_id ON archives(fp)`）→ INDEX_CONFLICT、不静默接受；(c) 正确索引 → no-op；(d) 索引唯一、列对，但缺 `status <> 'failed'` 谓词（`WHERE archive_id IS NOT NULL`）→ 行为探针 #3（failed+prepared）失败 → `ARCHIVE_ID_INDEX_CONFLICT`（T10） | 索引校验（含 partial 谓词） | 否 |
+| TA-MIG-4 | patch `DatabaseSync.prototype.exec`，**仅当 SQL 含索引名 `ux_archives_fp_archive_id` 且以 `CREATE UNIQUE INDEX` 开头**时抛错（不得泛匹配，否则 `ux_events_dedupe` 提前失败）→ ROLLBACK、close、`KERNEL_INIT_FAILED(stage='migration')`；**重开（新连接）后**查无列/无索引；目录可 rename/delete（证明句柄已释放）；立即重开成功。M8 的变异信号：目录 rename/delete 失败，或重开后仍见半迁移/锁 | 失败收尾 | 否 |
 | TA-MIG-5 | pre-A fixture + 8 子进程（各自 disjoint 20 events、文件 barrier）→ 全部 init 成功且各 prepare 一次；结束后列/索引/triggers 在、无 duplicate 残留、8 行 | 并发迁移 | 是 |
 | TA-NAME-1 | legacy 同名（同 fp）→ `ARCHIVE_NAME_TAKEN`、零写入；跨 fp legacy 同名 → 同样 `ARCHIVE_NAME_TAKEN` | name 全局 PK/legacy | 否 |
 | TA-NAME-2 | 显式 name 含 `../`、`\`、`/`、空格、非 ASCII、空 → `ARCHIVE_NAME_INVALID`、零残留 | path 校验 | 否 |
 | TA-NAME-3 | failed 重试显式带旧 name → 忽略、新 name、不撞 PK | Q3 | 否 |
 | TA-NAME-4 | 两进程不同 ID、同一显式 name、barrier → 1 成功、1 `ARCHIVE_NAME_TAKEN`（不是原始 UNIQUE） | 并发同名 | 是 |
+| TA-NAME-5 | 已有 `foo.json`（同 fp）→ prepare 显式 name `foo`（`archiveRelPath` 归一化为 `foo.json`）→ `ARCHIVE_NAME_TAKEN`、零写入、不落到 `UNIQUE(fp,path)` 的 `ARCHIVE_TX_FAILED`（A-03） | name→path 归一化 | 否 |
 | TA-LEGACY-1 | legacy completed 行 items active=1 + 新 ID 同事件 → `ARCHIVE_EVENT_CLAIMED`（带 eventId）；legacy 行/items/文件不变；新归档零行 | legacy claim | 否 |
 | TA-BUDGET-1 | 外部进程 `BEGIN IMMEDIATE` 持锁 > `OP_DEADLINE_MS` → `MEMORY_DB_BUSY` 且 `stage='archive-prepare'`（精确）、零残留、`busy_timeout` 恢复 5000、耗时在 `[OP_DEADLINE_MS-500, OP_DEADLINE_MS+1500]` | deadline/busy | 是 |
 | TA-GATE-1 | 同进程两 prepare 同 ID 并发 → 无死锁、库 1 行、两结果一致 | Gate 串行 | 否 |
@@ -455,15 +501,20 @@ reconcile(archiveId):
 | M3 清单用 `INSERT OR REPLACE` | A 路径不可达（步骤 5 的 claim 预查 + 步骤 2 的 name 检查已挡住），删除本变异并注明 |
 | M4 只 INSERT 不校验 `event_hash` | TA-1c（hash 不符仍成功） |
 | M5 failed 重试复用旧 name | TA-NAME-3 |
-| M6 completed 不查 event_id 集合/ids_digest/expected_count | TA-3（raw 篡改）、TA-FP-4 |
+| M6 completed 不查 event_id 集合/ids_digest/expected_count | TA-3b（completed 三用例）、TA-FP-4（post-D） |
 | M7 迁移把 schema exec 放进事务 | TA-MIG-1/2（必挂） |
-| M8 迁移失败不 ROLLBACK/close | TA-MIG-4（重开/目录删除失败） |
+| M8 迁移失败不 ROLLBACK/close | TA-MIG-4（目录 rename/delete 失败、重开仍半迁移） |
 | M9 指纹 SQL 去掉 `archive_id IS NOT NULL` | TA-FP-5（混合 legacy NULL 会 ambiguous） |
-| M10 幂等命中不比较 expected_count | TA-3（raw 篡改） |
+| M10 幂等命中不比较 expected_count | TA-3b（completed/prepared raw 篡改） |
 | M11 name 检查移到事务外 | TA-NAME-4（两进程不同 ID、同一显式 name 并发，1 成功 1 NAME_TAKEN） |
 | M12 COMMIT 错误被吞、不抛 `TXN_UNKNOWN` | TA-TXN-OLD-1 |
 | M13 completed 分支读 events/重算 hash | TA-FP-4（post-D 无 events） |
 | M14 recovered attempt 不用 name 后缀 | TA-1b |
+| M15 部分索引删掉 `status <> 'failed'` 谓词 | TA-MIG-3(d)、TA-10（failed 重试撞约束） |
+| M16 name 检查只查 `archives.name`、不查派生 path | TA-NAME-5 |
+| M17 ids 不 `String()` 归一化 | TA-INPUT-2（`[1,'1']` 静默重复） |
+| M18 `archiveRead` 非 completed 仍 `readFileSync` | TA-READ-1（ENOENT） |
+| M19 `assertIndexShape` 不查 `partial===1` | TA-MIG-3(d)（全量 UNIQUE 索引误过探针 #1/#2） |
 
 ### 11.4 审查问题 → 章节 → 测试追溯
 
@@ -533,7 +584,12 @@ node whale/tests/sqlite-adapter.test.mjs
 | P1 | `corrupt` 态在公共 API 不可达 → 对账分支未测 | 第三轮审查 P0-A | TA-TXN-4 真提交后删 item；`info.reconcile='corrupt'` |
 | P1 | `INSERT` 走 prepare，`exec` 计数抓不到重放 | 第三轮审查 P0-B | 测试库 trigger 计数表 + 正控；TA-TXN-6 |
 | P1 | poisoned 后无对账 → 调用方不知 committed/absent | 第三轮审查 P1-G | §5.1 close 后只读对账，`info.reconcile` 必填 |
-| P2 | archiveRead prepared ENOENT | `:304` | B 映射 `ARCHIVE_NOT_WRITTEN` |
+| P2 | `archiveRead` prepared ENOENT（A-05 已设计修复） | `:304` | A 返回元数据 + 相对 path 解析；TA-READ-1/2 |
+| P1 | `causeCode` 形状写错 → TA-2 假红/假绿 | 第四轮 T02 实测 RAISE 1811 | §0-16 定死原始 `code`+`errcode` |
+| P1 | 索引缺 `status <> 'failed'` 谓词 → failed 重试永久撞约束 | 第四轮 A-02 实测 | `partial===1` + 探针 #3；TA-MIG-3(d) |
+| P2 | name→path 归一化缺失 → 原始 UNIQUE 错误 | 第四轮 A-03 | §2.4/§3.2-6；TA-NAME-5 |
+| P2 | A 的 claim 与旧 `archiveWrite` 混用 → 孤儿文件 | 第四轮 A-07 | §8.4 禁止混用窗口；B 接管 |
+| P3 | Windows 大小写不敏感 vs name PK 敏感 | 第四轮 A-14 | B 评估；A 不扩 |
 | P2 | 双根目录（dir/archive vs dir/archives） | §9.2 | B 统一；migrate.mjs P3 |
 | P3 | name 非 ASCII/空格 legacy | `init.mjs:115-121` | `ARCHIVE_NAME_INVALID`，不静默改写 |
 | P3 | 测试依赖 10s 预算/4096ms deadline 抖动 | 既有实测 | 固定 N=20 + barrier + 区间断言 |
@@ -541,12 +597,12 @@ node whale/tests/sqlite-adapter.test.mjs
 ## 13. 不做清单
 
 - 不实现 A/B/C/D；本轮只写设计。
-- 不改 `archiveWrite`/`archiveRead`/`meta`、`:97/:267/:276/:304`（B）。
+- 不改 `archiveWrite`/`meta`、`:97/:267/:276`（B）；`archiveRead` 仅按 A-05 改（非 completed 元数据 + 相对 path），不改 completed payload 语义。
 - 不改 `repairArchives`（Q6）；不迁移旧绝对 path。
 - 不修 R5 约束 6 / TB-1（B）。
 - 不实现 `archiveAbandon`（Q11）。
 - 不改 `archives.name` PK、不建库/不跑 TA、不导出 `reconcile`。
-- 不扩大 `OP_DEADLINE_MS`、不改 `INIT_BUDGET_MS`。
+- 不扩大 `OP_DEADLINE_MS`、不改 `INIT_BUDGET_MS`；不改 `recursive_triggers` 默认。
 
 ## 14. 待裁决 / 实现前门槛
 
@@ -555,11 +611,20 @@ node whale/tests/sqlite-adapter.test.mjs
 1. 用户/ChatGPT 批准 `schema.sql`、`init.mjs`、`sqlite-kernel.mjs` 的最小 diff（§9.3）。
 2. A 实现轮的分支/基线（当前 `impl/archive-state-machine-a`）。
 
-已裁决、不再作为开放问题：**不导出 `reconcile`**（用 patch `_raw.exec` 构造）；**`KERNEL_POISONED` 覆盖 7 个公开方法入口**；`ARCHIVE_ID_INVALID` 采用 `arcid-` 前缀正则；迁移竞态只依赖 `BEGIN IMMEDIATE` 串行化（不再声称事务外竞态观测）。若实现轮发现某条测试在 Node/SQLite 上确实不可构造（例如实例 `exec` 不可 patch、trigger 计数不可用），不写假测试，退回本清单并说明原因。
+已裁决、不再作为开放问题：**不导出 `reconcile`**（用 patch `_raw.exec` 构造）；**`KERNEL_POISONED` 覆盖 9 个公开方法入口**（`read/tx/lock/checkpoint/project/archiveWrite/archiveRead/meta/archivePrepare`）；`ARCHIVE_ID_INVALID` 采用 `arcid-` 前缀正则；迁移竞态只依赖 `BEGIN IMMEDIATE` 串行化；`causeCode` 形状按 §0-16（原始 `code` + `errcode`）；absent 重放计数按 §0-17（BEGIN 计数）。若实现轮发现某条测试在 Node/SQLite 上确实不可构造（例如实例 `exec` 不可 patch、trigger 计数不可用），不写假测试，退回本清单并说明原因。
+
+仍需裁决/知悉（P3，不阻塞 A 设计）：
+1. **A-05 是公开 API 行为变化**：`archiveRead` 对非 completed 行从“读文件”改为“返回元数据”，需架构/用户确认是否接受（本设计已按用户“必须能看到 prepared 证据”的要求改，优先按用户原话）。
+2. **A-10**：`meta().archiveDir` 仍是 `dir/archives`，与 A 相对根 `dir/archive` 不一致；A 不改 `meta()`，B 统一时处理。
+3. **A-11**：`migrate --verify` 会把 prepared 无文件行报 `ARCHIVE_FILE_MISSING`；A/B 之间该命令不可作为验收闸。
+4. **A-14**：Windows 文件名大小写不敏感 vs `name` PK 大小写敏感，B 阶段评估。
+5. **T22**：8 进程迁移竞态未在本轮复跑，TA-MIG-5 为实现轮真实验证点。
 
 设计层面用户已定死 Q1-Q9、TA-9→B、abandon 不做；本轮不新增状态机语义。
 
 ## 附录 A：实测证据（Node v24.21.0 / Windows）
+
+> 标注“实测”的行来自 R3–R5 仓库内探针或第四轮审查报告；标注“静态推理/未复跑”的行未在仓库内执行，实现轮以对应 TA 为准。
 
 | 实验 | 结果 |
 |---|---|
@@ -577,7 +642,15 @@ node whale/tests/sqlite-adapter.test.mjs
 | 旧 archiveWrite 行 | `status=completed`、`ids_digest=NULL`、`path` 为绝对路径；`archive_id` 列在 ALTER 后为 NULL（旧行无清单/ID 语义） |
 | `path.join(root, 绝对路径)` | 拼出非法路径 |
 | `DatabaseSync` 实例 `exec` patch | 可遮蔽原型方法（测试 seam 依据） |
-| 测试库 trigger 计数 `AFTER INSERT ON archives` | **待验证**：实现轮先做一个 5 行自测（prepare 一次 → 计数=1；再 patch COMMIT 抛错 → 计数仍=1），确认能观测 `prepare().run()` 的 INSERT；不可用时退回 `_raw` 代理包装 |
+| `DatabaseSync` 实例 `prepare` patch | 可行（第四轮 T01 探针，prepCount=1）；trigger 计数表需先做正控 |
+| `schema_version`（第四轮实测） | 全新库跑完整 `schema.sql`：0→**51**；同事务 `ALTER`+`CREATE INDEX`：+2；ROLLBACK 归零；单语句各 +1 |
+| trigger `RAISE(ABORT)` 错误形状（第四轮实测） | `{code:'ERR_SQLITE_ERROR', errcode:1811, errstr:'constraint failed', message:'<RAISE 文案>'}` |
+| `PRAGMA index_list` 部分索引（第四轮实测） | `unique=1, partial=1`；全量 `UNIQUE(fp,archive_id)` 下 failed+prepared 同键直接失败 |
+| absent 场景 `AFTER INSERT ON archives` 计数（第四轮实测） | 首调事务内 1、ROLLBACK 后 **0** → 不能断言“首调+重试=2”（T01/A-01） |
+| `new DatabaseSync(缺失, {readOnly:true})` | 抛 `unable to open database file`，不建文件（第四轮实测） |
+| `DROP TABLE archives`（FK ON，先清 items） | 成功；`archive_events.archive_name` 无 FK（T03 清理顺序依据） |
+| Windows 文件名大小写（第四轮静态推理） | 不敏感，但 `archives.name` PK 大小写敏感 → B 风险（A-14，未实测） |
+| `archiveRead` prepared 相对 path | 静态推理：现实现按 cwd 解析 → ENOENT；A-05 改为 `archiveRootFor`（实现轮 TA-READ-1 验证） |
 
 ## 附录 B：相对 `75663a8` 的 R-A4 修订点
 
@@ -592,9 +665,52 @@ node whale/tests/sqlite-adapter.test.mjs
 | P1-G poisoned 无对账 | §5.1 close 后只读对账，`info.reconcile` 写 committed/absent/unknown/corrupt；committed 成功、absent 允许新 kernel 用 `info.archiveId` 重试；TA-TXN-5 |
 | P2-H 列序 | §2.2 改为 `completed_at` 之后（`schema.sql:133`） |
 | P2-I 索引文本匹配 | §2.3 `assertIndexShape` 加 SAVEPOINT 行为探针，文本匹配降为辅助 |
-| P2-J 入口 guard | §0-15 与 §9.3：7 个公开方法首行 `assertNotPoisoned()`，不改其它逻辑 |
+| P2-J 入口 guard | §0-15 与 §9.3：9 个公开方法首行 `assertNotPoisoned()`，不改其它逻辑 |
 | P2-K TA-TXN-2 | 写明用 `info.archiveId` 重试、最终 1 行、attempt=1、总 BEGIN=2 |
 | P2-L legacy fixture | TA-8 拆 Adapter 式（ids_digest 非 NULL）与 kernel 式（ids_digest NULL）；TA-FP-5 两 fixture |
 | P2-M TA-7 停点 | §7.2 子进程 patch `_raw.exec` 拦 COMMIT、打印 MID、`Atomics.wait` 阻塞 |
 | P2-N hash 用例 | 新增 TA-1c：raw 改 `events.hash` → `ARCHIVE_HASH_MISMATCH`、零残留、不重试 |
 | P3 | TA-1b 完整 name `arc-<8hex>-<16hex>-a7`；TA-4 改 `recovered` 断言；TA-MIG-2 用 `PRAGMA schema_version`；§3.1 增 `archiveId` String/前缀校验；删“`:289` 待验证”；迁移竞态只依赖 `BEGIN IMMEDIATE` 串行化；`ARCHIVE_EVENT_INVALID` 明确由 `CANONICAL_JSON_INVALID` 到达（不再标不可达） |
+
+## 附录 C：第四轮问题 → 修订落点（T01–T23、A-01–A-07 全覆盖）
+
+| 问题 | 级别 | 修订落点 | 测试/证据 |
+|---|---|---|---|
+| T01 absent INSERT 计数随 ROLLBACK 消失 | P0 | §0-17、§5.4 | TA-TXN-6（BEGIN=2；trigger 仅 unknown/corrupt） |
+| T02 `causeCode` 写 `SQLITE_CONSTRAINT*` 不符实测 | P0 | §0-16、§3.3 表 | TA-2（`ERR_SQLITE_ERROR`+`errcode=1811`） |
+| T03 全新库 schema_version 0→51 | P0 | §2.3、TA-MIG-2 | raw post-A 无索引 fixture Δ=+1；pre-A Δ=+2 |
+| T04 公开入口是 9 个 | P1 | §0-15、§5.1、§9.3 | TA-TXN-5 循环 9 入口 |
+| T05 M6/M10 只落 TA-3、未写 prepared/completed | P1 | §11.2 TA-3b | completed 三用例 + prepared ids_digest |
+| T06 五类输入错误零写入用例缺失 | P1 | §3.3、TA-INPUT-1…5 | 五个用例 |
+| T07 recovered/幂等零写入未断言 | P1 | TA-FP-7 | 全表快照 + BEGIN=1 |
+| T08 `stage='event'` 未定义 | P1 | §3.2-7 | TA-INPUT（事件类） |
+| T09 TA-1 缺 from_at/to_at/indexed_count | P1 | TA-1 | 字段断言 |
+| T10 缺 `status <> 'failed'` 谓词负例 | P1 | §2.3 探针 #3、TA-MIG-3(d) | 行为探针 |
+| T11 无 prepared `archiveRead` 用例 | P1 | §1.4、§3.1、TA-READ-1/2 | 元数据+payload |
+| T12 gate stage 未钉死 | P2 | TA-GATE-2 | `stage='gate'` |
+| T13 跨 fp legacy 同名构造 | P2 | TA-NAME-1（显式 name） | 无 |
+| T14 TA-MIG-4 观测对 M8 不敏感 | P2 | §5.4、TA-MIG-4 | 重开后查 + rename/delete |
+| T15 MID 未 flush | P2 | §7.2 | `fs.writeSync(1)` |
+| T16 close 未观测 | P2 | §5.4、TA-TXN-5 | `_raw.prepare` 抛错（未实测） |
+| T17 recovered 返回行 name | P2 | §2.4 attempt/返回 | TA-1b |
+| T18 legacy event_hash 语义 | P2 | §8.4、TA-8 | 只读不重算 |
+| T19 迁移错误映射 | P2 | §2.3 | TA-MIG-4（KERNEL_INIT_FAILED 包装） |
+| T20 absent 计数与 TA-TXN-2 重复 | P3 | TA-TXN-6（BEGIN 单一来源） | — |
+| T21 TA-6 固定 sleep | P3 | §7.1-3 | 轮询 2s |
+| T22 8 进程迁移未实测 | P3 | §14-5、TA-MIG-5 | 实现轮真实执行 |
+| T23 新建索引分支未复用探针 | P3 | §2.3 探针覆盖 else 分支 | 同 TA-MIG-3 |
+| A-01 absent 计数 | P1 | §0-17 | 同 T01 |
+| A-02 索引缺 partial 校验 | P1 | §0-18、§2.3 | TA-MIG-3(d)、TA-10 |
+| A-03 name/path 归一化冲突 | P2 | §2.4、§3.2-6 | TA-NAME-5 |
+| A-04 入口数量 7→9 | P2 | §0-15、§9.3 | TA-TXN-5 |
+| A-05 `archiveRead` prepared 冲突 | P2 | §1.4、§3.1、§9.3 | TA-READ-1/2 |
+| A-06 failed 重试未校验 ids_digest | P2 | §2.4、§3.2-5 | TA-10 |
+| A-07 与旧 archiveWrite 混用孤儿文件 | P2 | §8.4 | 禁止混用窗口（B 接管） |
+| A-08 event at 非有限数 | P3 | §3.2-7 | TA-INPUT-5 |
+| A-09 ids 未 String 归一化 | P3 | §3.2-2 | TA-INPUT-2 |
+| A-10 meta archiveDir 双根 | P3 | §14-2 | 记录 |
+| A-11 migrate --verify / repair | P3 | §14-3 | 记录 |
+| A-12 gate 未 finally release | P3 | §3.2-1 | TA-GATE-1 |
+| A-13 索引文本匹配过严/过松 | P3 | §2.3（文本仅辅助） | TA-MIG-3 |
+| A-14 Windows 大小写 | P3 | §12、§14-4 | B 评估 |
+| A-15 步骤编号错位 | P3 | §3.2（按 1–10 重写） | — |
