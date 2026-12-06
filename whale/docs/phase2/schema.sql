@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS archives (
   error          TEXT,
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
-  completed_at   INTEGER
+  completed_at   INTEGER,
+  archive_id     TEXT             -- A：Kernel 首次 prepare 生成 arcid-<uuid>；NULL 表示 legacy/Adapter 行
 );
 CREATE INDEX IF NOT EXISTS ix_archives_fp_status ON archives(fp, status);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_archives_fp_path ON archives(fp, path);

@@ -1,4 +1,4 @@
-﻿// S2：SQLite Kernel —— 与 JSON Kernel 同一套原语契约（docs/phase22/S2_SQLITE_KERNEL_PLAN.md v4）
+// S2：SQLite Kernel —— 与 JSON Kernel 同一套原语契约（docs/phase22/S2_SQLITE_KERNEL_PLAN.md v4）
 // 第二轮修复：复用 docs/phase2/schema.sql 的正式结构（meta/runtime_state/archives 带 fp）、
 // COMMIT 失败统一 TXN_UNKNOWN、BEGIN 退避用 Atomics.wait 有界等待。
 // R5：初始化改为复用 tools/lib/sqlite/init.mjs 的共享契约（四项 PRAGMA + 正式 schema + guard 触发器），
@@ -9,7 +9,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { DatabaseSync } from 'node:sqlite'
-import { applyWritableContract } from '../sqlite/init.mjs'
+import { applyWritableContract, migrateArchiveId, archiveAbsPath, archiveRelPath, archiveRootFor } from '../sqlite/init.mjs'
 
 export const OP_DEADLINE_MS = 4096
 // 初始化（打开 + 契约 + schema + guard + namespace）的总预算：所有重试共享，绝不在每次重试时重置。
@@ -128,10 +128,16 @@ export function createSqliteKernel(opts = {}) {
         stage = 'namespace'
         db.prepare('INSERT OR IGNORE INTO namespace(fp, account, owner, created_at) VALUES(?, ?, ?, ?)')
           .run(fp, String(opts.account ?? ''), String(opts.owner ?? ''), Date.now())
+        stage = 'migration'
+        migrateArchiveId(db)
         return attempts
       } catch (e) {
         lastErr = e
-        if (!isRetryableInitError(e)) throw initFailure(stage, e, { attempts, elapsedMs: initElapsedMs() })
+        if (!isRetryableInitError(e)) {
+          // 确定性失败：migration 的 §6 承诺是 ROLLBACK + close；contract/namespace 的句柄泄漏是已知遗留（L-A1）。
+          if (stage === 'migration') { try { db.close() } catch { /* 已关闭 */ } }
+          throw initFailure(stage, e, { attempts, elapsedMs: initElapsedMs(), causeCode: e.code ?? null })
+        }
         const rem = INIT_BUDGET_MS - initElapsedMs()
         if (rem > 0 && attempts < INIT_ATTEMPTS) sleepSync(Math.max(1, Math.min(INIT_RETRY_MS, Math.floor(rem))))
       }
@@ -163,6 +169,53 @@ export function createSqliteKernel(opts = {}) {
     }
   }
   const rollbackQuiet = () => { try { db.exec('ROLLBACK') } catch { /* 无活动事务 */ } }
+  let poisoned = false
+  const assertNotPoisoned = () => {
+    if (poisoned) throw new KernelError('KERNEL_POISONED', '连接已污染：事务状态不确定，已关闭；请用新 kernel 对账/重试', { poisoned: true })
+  }
+  // 返回 {ok, clean}：clean 只表示 SQLite 明确回答“当前没有活动事务”。
+  const rollbackOutcome = () => {
+    try { db.exec('ROLLBACK'); return { ok: true, clean: true } }
+    catch (e) {
+      return { ok: false, clean: /no transaction is active/i.test(String(e?.message ?? e)) }
+    }
+  }
+  /** 只读新连接对账；绝不修复、绝不写。archiveId 缺失或读不了 → unknown。 */
+  const reconcileArchive = archiveId => {
+    if (!archiveId) return { state: 'unknown', reason: 'no_archive_id' }
+    let ro = null
+    try {
+      ro = new DatabaseSync(dbPath, { readOnly: true })
+      const row = ro.prepare('SELECT name, status, expected_count, ids_digest FROM archives WHERE fp = ? AND archive_id = ?').get(fp, archiveId)
+      if (!row) return { state: 'absent' }
+      if (row.status === 'failed') return { state: 'absent', reason: 'failed' }
+      const ids = ro.prepare('SELECT event_id FROM archive_items WHERE archive_name = ?').all(row.name).map(r => r.event_id)
+      const sorted = ids.map(String).sort()
+      const digest = crypto.createHash('sha256').update(sorted.join('\n')).digest('hex')
+      if (row.expected_count === sorted.length && row.ids_digest === digest) {
+        return { state: 'committed', name: row.name, status: row.status }
+      }
+      return { state: 'corrupt', reason: 'digest_or_count_mismatch' }
+    } catch (e) {
+      return { state: 'unknown', reason: String(e?.message ?? e) }
+    } finally { try { ro?.close() } catch { /* 已关闭 */ } }
+  }
+  /** 仅 archivePrepare 使用：COMMIT 失败时对账，而不是盲抛 TXN_UNKNOWN。 */
+  const commitOrUnknownDetailed = (stage, archiveId) => {
+    try { db.exec('COMMIT'); return { committed: true, reconcile: 'committed' } }
+    catch (e) {
+      const rb = rollbackOutcome()
+      if (rb.clean) return { committed: true, reconcile: 'committed' }
+      poisoned = true
+      try { db.close() } catch { /* 已关闭 */ }
+      const rec = reconcileArchive(archiveId)
+      if (rec.state === 'committed') return { committed: true, reconcile: 'committed' }
+      throw new KernelError('TXN_UNKNOWN', '事务提交结果不确定（prepare）', {
+        stage, cause: String(e?.message ?? e), reconcile: rec.state, reason: rec.reason ?? null,
+        archiveId, poisoned: true,
+      })
+    }
+  }
   const commitOrUnknown = stage => {
     try { db.exec('COMMIT') }
     catch (e) {
@@ -194,12 +247,39 @@ export function createSqliteKernel(opts = {}) {
     }
   }
 
+  const inspectFile = absPath => {
+    let st
+    try { st = fs.statSync(absPath) } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return { fileExists: false, fileBytes: null, fileDigest: null }
+      return { error: e.code ?? 'STAT_FAILED', message: String(e?.message ?? e) }
+    }
+    if (st.isDirectory()) return { error: 'EISDIR', message: `是目录而不是归档文件：${absPath}` }
+    if (!st.isFile()) return { error: 'ENOTFILE', message: `不是普通文件：${absPath}` }
+    try {
+      const bytes = fs.readFileSync(absPath)
+      return { fileExists: true, fileBytes: bytes.length, fileDigest: crypto.createHash('sha256').update(bytes).digest('hex') }
+    } catch (e) { return { error: e.code ?? 'READ_FAILED', message: String(e?.message ?? e) } }
+  }
+  const idsDigestOf = ids => crypto.createHash('sha256').update([...ids].map(String).sort().join('\n')).digest('hex')
+  const archiveRowsFor = archiveId => db.prepare("SELECT * FROM archives WHERE fp = ? AND archive_id = ? ORDER BY CASE status WHEN 'failed' THEN 2 ELSE 1 END, created_at").all(fp, archiveId)
+  const itemsOf = name => db.prepare('SELECT event_id, event_hash, active FROM archive_items WHERE archive_name = ?').all(name)
+  const attemptOf = archiveId => archiveId
+    ? Number(db.prepare('SELECT count(*) AS n FROM archives WHERE fp = ? AND archive_id = ?').get(fp, archiveId).n)
+    : 1
+  const newArchiveName = () => `arc-${crypto.randomBytes(4).toString('hex')}-${crypto.randomBytes(8).toString('hex')}`
+  const takenName = (name, relPath) => Boolean(
+    db.prepare('SELECT 1 AS ok FROM archives WHERE name = ?').get(name)
+    || db.prepare('SELECT 1 AS ok FROM archives WHERE fp = ? AND path = ?').get(fp, relPath),
+  )
+
   return {
     read: async () => {
+      assertNotPoisoned()
       const release = await gate.acquire(clock() + OP_DEADLINE_MS, 'gate')
       try { const cp = readCheckpoint(); return cp ? cp.state : initial() } finally { release() }
     },
     tx: async (mutator, hooks = {}) => {
+      assertNotPoisoned()
       const deadline = clock() + OP_DEADLINE_MS
       const release = await gate.acquire(deadline)
       let committed = false
@@ -225,6 +305,7 @@ export function createSqliteKernel(opts = {}) {
       } finally { release() }
     },
     lock: async () => {
+      assertNotPoisoned()
       const deadline = clock() + OP_DEADLINE_MS
       const ctx = als.getStore()
       if (ctx && ctx.fp === fp) return { acquired: true, release: async () => {} }
@@ -242,6 +323,7 @@ export function createSqliteKernel(opts = {}) {
       }
     },
     checkpoint: async state => {
+      assertNotPoisoned()
       const deadline = clock() + OP_DEADLINE_MS
       const release = await gate.acquire(deadline)
       try {
@@ -255,10 +337,12 @@ export function createSqliteKernel(opts = {}) {
       } finally { release() }
     },
     project: async state => {
+      assertNotPoisoned()
       const release = await gate.acquire(clock() + OP_DEADLINE_MS)
       try { writeProjection(state) } finally { release() }
     },
     archiveWrite: async (name, payload) => {
+      assertNotPoisoned()
       const deadline = clock() + OP_DEADLINE_MS
       const release = await gate.acquire(deadline)
       try {
@@ -296,6 +380,127 @@ export function createSqliteKernel(opts = {}) {
         return { file, digest, count: events.length }
       } finally { release() }
     },
+    archivePrepare: async ({ name, archiveId, ids, now } = {}) => {
+      assertNotPoisoned()
+      if (!Array.isArray(ids) || ids.length === 0) throw new KernelError('ARCHIVE_EMPTY', '归档必须包含至少 1 个事件')
+      const normIds = ids.map(String)
+      if (new Set(normIds).size !== normIds.length) throw new KernelError('ARCHIVE_IDS_DUPLICATE', '归档 ids 有重复', { ids: normIds })
+      if (archiveId != null && !/^arcid-[0-9a-f-]{36}$/.test(String(archiveId))) {
+        throw new KernelError('ARCHIVE_ID_INVALID', `archiveId 不合法：${archiveId}`, { archiveId: String(archiveId) })
+      }
+      let explicitName = null
+      if (name != null) {
+        explicitName = String(name).replace(/\.json$/, '')
+        try { archiveRelPath(explicitName) } catch (e) { throw new KernelError('ARCHIVE_NAME_INVALID', e.message, { name: String(name) }) }
+      }
+      const at = Number.isFinite(Number(now)) ? Number(now) : Date.now()
+      const idsDigest = idsDigestOf(normIds)
+      const deadline = clock() + OP_DEADLINE_MS
+      const release = await gate.acquire(deadline, 'gate')
+      let committed = false
+      try {
+        begin(deadline, 'archive-prepare')
+        let aid = archiveId ? String(archiveId) : null
+        let rows = []
+        if (!aid) {
+          const fpRows = db.prepare("SELECT * FROM archives WHERE fp = ? AND archive_id IS NOT NULL AND status <> 'failed' AND ids_digest = ? AND expected_count = ?")
+            .all(fp, idsDigest, normIds.length)
+          if (fpRows.length > 1) throw new KernelError('ARCHIVE_ID_AMBIGUOUS', '指纹命中多条未失败归档', { count: fpRows.length })
+          if (fpRows.length === 1) { aid = fpRows[0].archive_id; rows = archiveRowsFor(aid) }
+        } else rows = archiveRowsFor(aid)
+        aid = aid ?? `arcid-${crypto.randomUUID()}`
+
+        const active = rows.filter(r => r.status !== 'failed')
+        if (active.length > 0) {
+          if (active.length > 1) throw new KernelError('ARCHIVE_ID_AMBIGUOUS', '同一 archiveId 有多条未失败归档', { archiveId: aid, count: active.length })
+          const row = active[0]
+          if (explicitName !== null && row.name !== explicitName) {
+            throw new KernelError('ARCHIVE_ID_CONFLICT', 'archiveId 已属于其它 name', { archiveId: aid, existing: row.name, incoming: explicitName })
+          }
+          const items = itemsOf(row.name)
+          const visible = row.status === 'completed' ? items : items.filter(i => i.active === 1)
+          const set = new Set(visible.map(i => String(i.event_id)))
+          const same = set.size === normIds.length && normIds.every(id => set.has(id))
+          if (!same || row.expected_count !== normIds.length || row.ids_digest !== idsDigest) {
+            throw new KernelError('ARCHIVE_ID_CONFLICT', 'archiveId 命中但清单/计数/digest 不一致', { archiveId: aid, name: row.name })
+          }
+          db.exec('COMMIT')
+          committed = true
+          return {
+            name: row.name, archiveId: aid, status: row.status, expectedCount: row.expected_count,
+            indexedCount: row.indexed_count, path: row.path, idsDigest: row.ids_digest,
+            attempt: attemptOf(aid), recovered: true,
+          }
+        }
+
+        for (const row of rows) {
+          if (row.status !== 'failed') continue
+          if (row.ids_digest && row.ids_digest !== idsDigest) {
+            throw new KernelError('ARCHIVE_ID_CONFLICT', 'failed 旧行 ids_digest 不一致', { archiveId: aid, name: row.name })
+          }
+          if (row.expected_count !== normIds.length) {
+            throw new KernelError('ARCHIVE_ID_CONFLICT', 'failed 旧行 expected_count 不一致', { archiveId: aid, name: row.name })
+          }
+        }
+
+        let finalName = explicitName
+        if (!finalName) {
+          do { finalName = newArchiveName() } while (takenName(finalName, archiveRelPath(finalName)))
+        } else if (takenName(finalName, archiveRelPath(finalName))) {
+          throw new KernelError('ARCHIVE_NAME_TAKEN', `归档名已被占用：${finalName}`, { name: finalName })
+        }
+        const relPath = archiveRelPath(finalName)
+        const attempt = rows.length + 1
+        db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, ids_digest, created_at, updated_at, archive_id)
+          VALUES(?, ?, 'prepared', ?, 0, ?, ?, ?, ?, ?)`)
+          .run(finalName, fp, normIds.length, relPath, idsDigest, at, at, aid)
+        const evStmt = db.prepare('SELECT hash FROM events WHERE fp = ? AND id = ?')
+        const insItem = db.prepare('INSERT INTO archive_items(archive_name, fp, event_id, event_hash, active) VALUES(?, ?, ?, ?, 1)')
+        for (const id of normIds) {
+          const ev = evStmt.get(fp, id)
+          if (!ev) throw new KernelError('ARCHIVE_EVENT_MISSING', `事件不存在：${id}`, { eventId: id })
+          insItem.run(finalName, fp, id, ev.hash)
+        }
+        commitOrUnknownDetailed('prepare', aid)
+        committed = true
+        return {
+          name: finalName, archiveId: aid, status: 'prepared', expectedCount: normIds.length,
+          indexedCount: 0, path: relPath, idsDigest, attempt, recovered: false,
+        }
+      } catch (e) {
+        if (!committed && e?.code !== 'TXN_UNKNOWN' && !poisoned) rollbackQuiet()
+        throw e
+      } finally { release() }
+    },
+    archiveInspect: async name => {
+      assertNotPoisoned()
+      const key = String(name ?? '').replace(/\.json$/, '')
+      const row = db.prepare('SELECT * FROM archives WHERE name = ? AND fp = ?').get(key, fp)
+      if (!row) throw new KernelError('ARCHIVE_NOT_FOUND', `归档不存在：${key}`, { name: key })
+      const absPath = archiveAbsPath(archiveRootFor(dbPath), row.path)
+      const f = inspectFile(absPath)
+      if (f.error) {
+        throw new KernelError('ARCHIVE_READ_FAILED', `归档文件不可读（${f.error}）：${absPath}`, {
+          name: key, absPath, causeCode: f.error, cause: f.message,
+        })
+      }
+      return {
+        status: row.status,
+        archiveId: row.archive_id ?? null,
+        name: row.name,
+        path: row.path,
+        absPath,
+        fileExists: f.fileExists,
+        fileBytes: f.fileBytes,
+        fileDigest: f.fileDigest,
+        expectedCount: row.expected_count,
+        indexedCount: row.indexed_count,
+        attempt: row.archive_id ? attemptOf(row.archive_id) : 1,
+        idsDigest: row.ids_digest ?? null,
+        completed: row.status === 'completed',
+        legacy: row.archive_id === null,
+      }
+    },
     archiveRead: async name => {
       const release = await gate.acquire(clock() + OP_DEADLINE_MS)
       try {
@@ -308,7 +513,7 @@ export function createSqliteKernel(opts = {}) {
         return JSON.parse(bytes.toString('utf8'))
       } finally { release() }
     },
-    meta: () => ({ dir, db: dbPath, archiveDir, fp }),
+    meta: () => { assertNotPoisoned(); return { dir, db: dbPath, archiveDir, fp } },
     close: () => { try { db.close() } catch { /* 已关闭 */ } },
     _raw: db,
   }

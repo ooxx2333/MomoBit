@@ -119,3 +119,52 @@ export function archiveRelPath(name) {
   }
   return safe.endsWith('.json') ? safe : `${safe}.json`
 }
+
+export const ARCHIVE_ID_INDEX = 'ux_archives_fp_archive_id'
+
+function assertArchiveIdIndexShape(db, entry) {
+  if (Number(entry.unique) !== 1 || Number(entry.partial) !== 1) {
+    throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引形状不符：必须是 UNIQUE + PARTIAL', {
+      index: ARCHIVE_ID_INDEX, unique: entry.unique, partial: entry.partial,
+    })
+  }
+  const cols = db.prepare(`PRAGMA index_info(${ARCHIVE_ID_INDEX})`).all().map(c => c.name)
+  if (cols.length !== 2 || cols[0] !== 'fp' || cols[1] !== 'archive_id') {
+    throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引列不符：期望 (fp, archive_id)', {
+      index: ARCHIVE_ID_INDEX, columns: cols,
+    })
+  }
+}
+
+/**
+ * A：幂等迁移 archives.archive_id。
+ * 顺序：BEGIN IMMEDIATE → table_info/ALTER → 部分唯一索引（存在则硬校验形状）→ COMMIT。
+ * 索引不写进 schema.sql：旧库（含 Adapter 旧库）走 ensureSchema 时不能引用尚不存在的列。
+ * 失败一律 ROLLBACK 后抛出；调用方负责 busy 重试与确定性失败时的 close。
+ */
+export function migrateArchiveId(db) {
+  const hasArchives = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'archives'").get()
+  if (!hasArchives) return { applied: false, columnAdded: false, indexCreated: false }
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const cols = db.prepare('PRAGMA table_info(archives)').all()
+    let columnAdded = false
+    if (!cols.some(c => c.name === 'archive_id')) {
+      db.exec('ALTER TABLE archives ADD COLUMN archive_id TEXT')
+      columnAdded = true
+    }
+    const existing = db.prepare('PRAGMA index_list(archives)').all().find(i => i.name === ARCHIVE_ID_INDEX)
+    let indexCreated = false
+    if (!existing) {
+      db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL`)
+      indexCreated = true
+    } else {
+      assertArchiveIdIndexShape(db, existing)
+    }
+    db.exec('COMMIT')
+    return { applied: columnAdded || indexCreated, columnAdded, indexCreated }
+  } catch (e) {
+    try { db.exec('ROLLBACK') } catch { /* 已无活动事务 */ }
+    throw e
+  }
+}

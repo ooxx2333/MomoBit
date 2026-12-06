@@ -16,7 +16,7 @@ import { createJsonStorage } from './json.mjs'
 
 // 完整接口清单（严格对齐设计 §4.5）。新增方法必须先改设计文档再改这里。
 export const PORT_METHODS = {
-  events: ['record', 'search', 'allEvents', 'sources', 'archive', 'rebuildIndex'],
+  events: ['record', 'search', 'allEvents', 'sources', 'archive', 'archiveInspect', 'rebuildIndex'],
   context: ['captureContext', 'compileSnapshot', 'contextSnapshot', 'context', 'reader'],
   memory: ['remember', 'runtimeContext', 'context', 'propose', 'review', 'revoke', 'suppress',
     'consolidate', 'preferences', 'status', 'repair'],

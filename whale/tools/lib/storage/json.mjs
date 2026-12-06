@@ -8,12 +8,60 @@
 
 import { createLifeStore } from '../life-store.mjs'
 import { StorageError } from './errors.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
 import {
   remember as rememberApi,
   context as contextApi,
   runtimeContext as runtimeContextApi,
   memoryStatus as memoryStatusApi,
 } from '../memory-api.mjs'
+
+// A-05（方案 2）：JSON 侧只新增 archiveInspect；JSON 从来没有 archiveRead，不借此添加。
+function inspectJsonArchive(store, name) {
+  const dir = store?.dir ?? store?.api?.dir
+  if (!dir) throw new StorageError('ARCHIVE_READ_FAILED', 'JSON 存储缺少 dir，无法观察归档文件', { name: String(name), causeCode: 'NO_DIR' })
+  const key = String(name ?? '')
+  const state = store.read()
+  const row = (state.archives ?? []).find(a => String(a.name) === key)
+  if (!row) throw new StorageError('ARCHIVE_NOT_FOUND', `归档不存在：${key}`, { name: key })
+  const absPath = path.join(dir, 'archive', `${path.basename(key).replace(/\.json$/, '')}.json`)
+  let fileExists = false
+  let fileBytes = null
+  let fileDigest = null
+  try {
+    const st = fs.statSync(absPath)
+    if (st.isDirectory()) throw Object.assign(new Error(`是目录：${absPath}`), { code: 'EISDIR' })
+    if (!st.isFile()) throw Object.assign(new Error(`不是普通文件：${absPath}`), { code: 'ENOTFILE' })
+    const bytes = fs.readFileSync(absPath)
+    fileExists = true
+    fileBytes = bytes.length
+    fileDigest = crypto.createHash('sha256').update(bytes).digest('hex')
+  } catch (e) {
+    if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') {
+      throw new StorageError('ARCHIVE_READ_FAILED', `归档文件不可读（${e.code ?? 'READ_FAILED'}）：${absPath}`, {
+        name: key, absPath, causeCode: e.code ?? 'READ_FAILED', cause: String(e?.message ?? e),
+      })
+    }
+  }
+  return {
+    status: null,
+    archiveId: null,
+    name: key,
+    path: key,
+    absPath,
+    fileExists,
+    fileBytes,
+    fileDigest,
+    expectedCount: row.count ?? row.expectedCount ?? null,
+    indexedCount: null,
+    attempt: 1,
+    idsDigest: null,
+    completed: null,
+    legacy: true,
+  }
+}
 
 const notImplemented = name => async () => {
   throw new StorageError('STORAGE_NOT_IMPLEMENTED', `M1 未实现：${name}`, { method: name })
@@ -45,6 +93,7 @@ export function createJsonStorage(opts = {}) {
       allEvents: async o => store.allEvents(o),
       sources: async ids => store.sources(ids),
       archive: async () => store.archive(),
+      archiveInspect: async name => inspectJsonArchive(store, name),
       rebuildIndex: async () => store.rebuildIndex(),
     },
 

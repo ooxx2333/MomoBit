@@ -139,6 +139,34 @@ export function createJsonKernel(opts) {
       const body = fs.readFileSync(target, 'utf8')
       return { name: String(name), payload: JSON.parse(body), digest: crypto.createHash('sha256').update(body).digest('hex') }
     },
+    // A-05（方案 2）：只读观察；JSON 无 DB 状态机 → status:null，不推断归档状态。
+    async archiveInspect(name) {
+      const key = String(name ?? '')
+      const target = path.join(dir, 'archive', `${path.basename(key).replace(/\.json$/, '')}.json`)
+      let fileExists = false
+      let fileBytes = null
+      let fileDigest = null
+      try {
+        const st = fs.statSync(target)
+        if (st.isDirectory()) throw Object.assign(new Error(`是目录：${target}`), { code: 'EISDIR' })
+        if (!st.isFile()) throw Object.assign(new Error(`不是普通文件：${target}`), { code: 'ENOTFILE' })
+        const bytes = fs.readFileSync(target)
+        fileExists = true
+        fileBytes = bytes.length
+        fileDigest = crypto.createHash('sha256').update(bytes).digest('hex')
+      } catch (e) {
+        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') {
+          throw Object.assign(new Error(`归档文件不可读（${e.code ?? 'READ_FAILED'}）：${target}`), {
+            code: 'ARCHIVE_READ_FAILED', causeCode: e.code ?? 'READ_FAILED', absPath: target,
+          })
+        }
+      }
+      return {
+        status: null, archiveId: null, name: key, path: key, absPath: target,
+        fileExists, fileBytes, fileDigest, expectedCount: null, indexedCount: null,
+        attempt: 1, idsDigest: null, completed: null, legacy: true,
+      }
+    },
     // K8
     async checkpoint() {
       return fs.existsSync(checkpointFile) ? readJson(checkpointFile) : readState()
