@@ -25,7 +25,7 @@ function inspectJsonArchive(store, name) {
   const key = String(name ?? '')
   const state = store.read()
   const row = (state.archives ?? []).find(a => String(a.name) === key)
-  if (!row) throw new StorageError('ARCHIVE_NOT_FOUND', `归档不存在：${key}`, { name: key })
+  // 无状态记录不是错误：JSON 侧不推断状态，统一返回 status:null + 文件证据（与 json-kernel 一致）。
   const absPath = path.join(dir, 'archive', `${path.basename(key).replace(/\.json$/, '')}.json`)
   let fileExists = false
   let fileBytes = null
@@ -54,7 +54,7 @@ function inspectJsonArchive(store, name) {
     fileExists,
     fileBytes,
     fileDigest,
-    expectedCount: row.count ?? row.expectedCount ?? null,
+    expectedCount: row?.count ?? row?.expectedCount ?? null,
     indexedCount: null,
     attempt: 1,
     idsDigest: null,

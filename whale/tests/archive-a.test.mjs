@@ -47,6 +47,7 @@ test('A-1 全新库迁移：archive_id 列 + 部分唯一索引，二次打开�
   const idx = rows(k, 'PRAGMA index_list(archives)').find(i => i.name === ARCHIVE_ID_INDEX)
   assert.equal(Number(idx.unique), 1)
   assert.equal(Number(idx.partial), 1)
+  assert.match(rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql, /status\s*<>\s*'failed'/i)
   k.close()
   const k2 = createSqliteKernel({ dir })
   assert.equal(rows(k2, 'PRAGMA index_list(archives)').filter(i => i.name === ARCHIVE_ID_INDEX).length, 1)
@@ -68,6 +69,7 @@ test('A-2 旧库升级：缺 archive_id 的老库幂等补列补索引，数据�
   assert.ok(rows(k, 'PRAGMA table_info(archives)').some(c => c.name === 'archive_id'))
   assert.equal(rows(k, 'SELECT name FROM archives').length, 1)
   assert.equal(Number(rows(k, 'PRAGMA index_list(archives)').find(i => i.name === ARCHIVE_ID_INDEX).partial), 1)
+  assert.match(rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql, /status\s*<>\s*'failed'/i)
   k.close()
 })
 
@@ -199,17 +201,20 @@ test('A-9 SIGKILL：prepare 后强杀，重开只能看到 0 行或完整 prepar
     if (Date.now() > deadline) throw new Error('child 未就绪')
     await new Promise(r => setTimeout(r, 50))
   }
-  child.kill('SIGKILL')
-  await new Promise(r => child.on('exit', r))
+  assert.equal(child.exitCode, null, '写 ready 后子进程必须仍存活')
+  assert.equal(child.kill('SIGKILL'), true, 'SIGKILL 应被接受')
+  const [code, signal] = await new Promise(r => child.on('exit', (c, s) => r([c, s])))
+  if (process.platform === 'win32') assert.notEqual(code, 0, `Windows 强杀应非 0 退出（code=${code}, signal=${signal}）`)
+  else assert.equal(signal, 'SIGKILL')
   const k = createSqliteKernel({ dir })
   const row = rows(k, "SELECT * FROM archives WHERE name = 'arc-kill'")[0]
-  if (row) {
-    assert.equal(row.status, 'prepared')
-    assert.equal(items(k, 'arc-kill').length, 2)
-    const insp = await k.archiveInspect('arc-kill')
-    assert.equal(insp.status, 'prepared')
-    assert.equal(insp.fileExists, false)
-  }
+  assert.ok(row, 'prepare 已 COMMIT 并写 ready，重开必须看到 prepared 行')
+  assert.equal(row.status, 'prepared')
+  assert.equal(items(k, 'arc-kill').length, 2)
+  assert.ok(items(k, 'arc-kill').every(i => i.active === 1))
+  const insp = await k.archiveInspect('arc-kill')
+  assert.equal(insp.status, 'prepared')
+  assert.equal(insp.fileExists, false)
   k.close()
 })
 
@@ -294,4 +299,149 @@ test('A-13 JSON：只有 archiveInspect，没有 archiveRead；status:null，文
   const j = await jk.archiveInspect('x')
   assert.equal(j.status, null)
   assert.equal(j.fileExists, true)
+})
+
+test('A-14 failed 重试：同 archiveId 插新 attempt 成功，旧 failed 行保留、清单完整、索引排除 failed', async () => {
+  const dir = tmp('failed')
+  const k = createSqliteKernel({ dir })
+  seed(k, ['e1', 'e2'])
+  const first = await k.archivePrepare({ ids: ['e1', 'e2'] })
+  k._raw.prepare("UPDATE archives SET status = 'failed' WHERE archive_id = ?").run(first.archiveId)
+  const second = await k.archivePrepare({ archiveId: first.archiveId, ids: ['e2', 'e1'] })
+  assert.equal(second.recovered, false)
+  assert.equal(second.attempt, 2)
+  assert.notEqual(second.name, first.name)
+  const all = rows(k, 'SELECT name, status, archive_id FROM archives WHERE archive_id = ? ORDER BY created_at', first.archiveId)
+  assert.equal(all.length, 2)
+  assert.equal(all[0].status, 'failed')
+  assert.equal(all[1].status, 'prepared')
+  assert.deepEqual(items(k, first.name).map(i => i.active), [0, 0])
+  assert.equal(items(k, second.name).length, 2)
+  assert.ok(items(k, second.name).every(i => i.active === 1))
+  assert.match(rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql, /status\s*<>\s*'failed'/i)
+  k.close()
+})
+
+test('A-15 recovered 的 COMMIT 走 commitOrUnknownDetailed：不抛原始错误，按对账返回或 TXN_UNKNOWN', async () => {
+  const dir = tmp('rec-commit')
+  const k = createSqliteKernel({ dir })
+  seed(k, ['e1'])
+  const first = await k.archivePrepare({ ids: ['e1'] })
+  const db = k._raw
+  const orig = db.exec.bind(db)
+  db.exec = function (sql) {
+    const s = String(sql).trim()
+    if (/^COMMIT/i.test(s)) throw new Error('disk I/O error: recovered commit')
+    if (/^ROLLBACK/i.test(s)) throw new Error('disk I/O error: rollback dirty')
+    return orig(sql)
+  }
+  let res = null; let err = null
+  try { res = await k.archivePrepare({ archiveId: first.archiveId, ids: ['e1'] }) } catch (e) { err = e }
+  if (err) assert.equal(err.code, 'TXN_UNKNOWN', 'recovered COMMIT 失败只能是对账后的 TXN_UNKNOWN')
+  else { assert.equal(res.recovered, true); assert.equal(res.archiveId, first.archiveId) }
+  db.exec = orig
+})
+
+test('A-16 提交未知三态：clean+committed 不 poison；clean+absent TXN_UNKNOWN；脏回滚 TXN_UNKNOWN', async () => {
+  // a) COMMIT 已落盘后抛错：回滚无活动事务 → 对账 committed，返回成功、连接不 poison
+  {
+    const dir = tmp('u-a')
+    const k = createSqliteKernel({ dir, initialState: { count: 0 } })
+    seed(k, ['e1'])
+    const db = k._raw
+    const orig = db.exec.bind(db)
+    let thrown = false
+    db.exec = function (sql) {
+      const s = String(sql).trim()
+      if (/^COMMIT/i.test(s) && !thrown) { thrown = true; orig(sql); throw new Error('commit flushed but reported error') }
+      return orig(sql)
+    }
+    const res = await k.archivePrepare({ ids: ['e1'] })
+    assert.equal(res.status, 'prepared')
+    db.exec = orig
+    const after = await k.tx(state => { state.count = 1 })
+    assert.equal(after.state.count, 1)
+    k.close()
+  }
+  // b) COMMIT 未执行 + 回滚干净（无活动事务）→ 对账 absent → TXN_UNKNOWN，不能误报 committed
+  {
+    const dir = tmp('u-b')
+    const k = createSqliteKernel({ dir })
+    seed(k, ['e1'])
+    const db = k._raw
+    const orig = db.exec.bind(db)
+    db.exec = function (sql) {
+      const s = String(sql).trim()
+      if (/^COMMIT/i.test(s)) throw new Error('commit never happened')
+      if (/^ROLLBACK/i.test(s)) throw new Error('cannot rollback - no transaction is active')
+      return orig(sql)
+    }
+    await assert.rejects(k.archivePrepare({ ids: ['e1'] }), e => {
+      assert.equal(e.code, 'TXN_UNKNOWN')
+      assert.equal(e.info.reconcile, 'absent')
+      return true
+    })
+    db.exec = orig
+  }
+  // c) 旧 failed + 新 prepared 同 archiveId：对账必须看到新行 committed，不能被 failed 遮挡
+  {
+    const dir = tmp('u-c')
+    const k = createSqliteKernel({ dir })
+    seed(k, ['e1', 'e2'])
+    const first = await k.archivePrepare({ ids: ['e1'] })
+    k._raw.prepare("UPDATE archives SET status = 'failed' WHERE archive_id = ?").run(first.archiveId)
+    const second = await k.archivePrepare({ archiveId: first.archiveId, ids: ['e1'] })
+    assert.equal(second.recovered, false)
+    const db = k._raw
+    const orig = db.exec.bind(db)
+    db.exec = function (sql) {
+      const s = String(sql).trim()
+      if (/^COMMIT/i.test(s)) throw new Error('recovered commit failed')
+      if (/^ROLLBACK/i.test(s)) throw new Error('disk I/O error: rollback dirty')
+      return orig(sql)
+    }
+    const third = await k.archivePrepare({ archiveId: first.archiveId, ids: ['e1'] })
+    assert.equal(third.recovered, true)
+    assert.equal(third.name, second.name)
+    db.exec = orig
+  }
+})
+
+test('A-17 file_written/indexed 文件缺失：inspect 返回元数据 + fileExists:false，不误判错误', async () => {
+  const dir = tmp('missing-file')
+  const k = createSqliteKernel({ dir })
+  seed(k, ['e1'])
+  const p = await k.archivePrepare({ ids: ['e1'] })
+  k._raw.prepare("UPDATE archives SET status = 'file_written' WHERE name = ?").run(p.name)
+  const insp = await k.archiveInspect(p.name)
+  assert.equal(insp.status, 'file_written')
+  assert.equal(insp.fileExists, false)
+  assert.equal(insp.fileBytes, null)
+  assert.equal(insp.fileDigest, null)
+  k.close()
+})
+
+test('A-18 JSON 无状态记录：archiveInspect 返回 status:null + 文件证据，不抛 ARCHIVE_NOT_FOUND', async () => {
+  const { createJsonStorage } = await import('../tools/lib/storage/json.mjs')
+  const dir = tmp('json-miss')
+  fs.mkdirSync(path.join(dir, 'archive'), { recursive: true })
+  const store = createJsonStorage({ life: { dir, read: () => ({ archives: [] }) } })
+  const miss = await store.events.archiveInspect('never')
+  assert.equal(miss.status, null)
+  assert.equal(miss.fileExists, false)
+})
+
+test('A-19 旧错误索引（缺 failed 谓词）：迁移期 DROP 后重建，不静默接受', () => {
+  const dir = tmp('idx-old')
+  const file = legacyDbPath(dir)
+  const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
+  const raw = new DatabaseSync(file)
+  raw.exec(schema)
+  raw.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL`)
+  raw.close()
+  const k = createSqliteKernel({ dir })
+  const sql = rows(k, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ARCHIVE_ID_INDEX)[0].sql
+  assert.match(sql, /status\s*<>\s*'failed'/i)
+  assert.equal(Number(rows(k, 'PRAGMA index_list(archives)').find(i => i.name === ARCHIVE_ID_INDEX).partial), 1)
+  k.close()
 })

@@ -122,6 +122,16 @@ export function archiveRelPath(name) {
 
 export const ARCHIVE_ID_INDEX = 'ux_archives_fp_archive_id'
 
+/** 索引谓词必须排除 failed：failed 重试要能和旧 failed 行共用同一个 archive_id。 */
+function hasFailedExclusion(sql) {
+  return Boolean(sql && /status\s*<>\s*'failed'/i.test(sql))
+}
+
+function archiveIdIndexSql(db) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(ARCHIVE_ID_INDEX)
+  return row?.sql ?? null
+}
+
 function assertArchiveIdIndexShape(db, entry) {
   if (Number(entry.unique) !== 1 || Number(entry.partial) !== 1) {
     throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引形状不符：必须是 UNIQUE + PARTIAL', {
@@ -132,6 +142,12 @@ function assertArchiveIdIndexShape(db, entry) {
   if (cols.length !== 2 || cols[0] !== 'fp' || cols[1] !== 'archive_id') {
     throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引列不符：期望 (fp, archive_id)', {
       index: ARCHIVE_ID_INDEX, columns: cols,
+    })
+  }
+  const sql = archiveIdIndexSql(db)
+  if (!hasFailedExclusion(sql)) {
+    throw storeError('ARCHIVE_ID_INDEX_CONFLICT', 'archive_id 索引谓词不符：必须排除 status = failed', {
+      index: ARCHIVE_ID_INDEX, sql,
     })
   }
 }
@@ -156,7 +172,12 @@ export function migrateArchiveId(db) {
     const existing = db.prepare('PRAGMA index_list(archives)').all().find(i => i.name === ARCHIVE_ID_INDEX)
     let indexCreated = false
     if (!existing) {
-      db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL`)
+      db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL AND status <> 'failed'`)
+      indexCreated = true
+    } else if (!hasFailedExclusion(archiveIdIndexSql(db))) {
+      // 旧版索引漏了 failed 排除：failed 重试会撞 UNIQUE。事务内重建，不能静默接受。
+      db.exec(`DROP INDEX ${ARCHIVE_ID_INDEX}`)
+      db.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id) WHERE archive_id IS NOT NULL AND status <> 'failed'`)
       indexCreated = true
     } else {
       assertArchiveIdIndexShape(db, existing)

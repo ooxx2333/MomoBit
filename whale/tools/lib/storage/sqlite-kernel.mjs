@@ -186,9 +186,13 @@ export function createSqliteKernel(opts = {}) {
     let ro = null
     try {
       ro = new DatabaseSync(dbPath, { readOnly: true })
-      const row = ro.prepare('SELECT name, status, expected_count, ids_digest FROM archives WHERE fp = ? AND archive_id = ?').get(fp, archiveId)
-      if (!row) return { state: 'absent' }
-      if (row.status === 'failed') return { state: 'absent', reason: 'failed' }
+      const rows = ro.prepare("SELECT name, status, expected_count, ids_digest FROM archives WHERE fp = ? AND archive_id = ? AND status <> 'failed' ORDER BY created_at DESC").all(fp, archiveId)
+      if (rows.length === 0) {
+        const any = ro.prepare('SELECT count(*) AS n FROM archives WHERE fp = ? AND archive_id = ?').get(fp, archiveId)
+        return any.n > 0 ? { state: 'absent', reason: 'failed' } : { state: 'absent', reason: 'no_row' }
+      }
+      if (rows.length > 1) return { state: 'corrupt', reason: 'multiple_rows' }
+      const row = rows[0]
       const ids = ro.prepare('SELECT event_id FROM archive_items WHERE archive_name = ?').all(row.name).map(r => r.event_id)
       const sorted = ids.map(String).sort()
       const digest = crypto.createHash('sha256').update(sorted.join('\n')).digest('hex')
@@ -205,11 +209,17 @@ export function createSqliteKernel(opts = {}) {
     try { db.exec('COMMIT'); return { committed: true, reconcile: 'committed' } }
     catch (e) {
       const rb = rollbackOutcome()
-      if (rb.clean) return { committed: true, reconcile: 'committed' }
-      poisoned = true
-      try { db.close() } catch { /* 已关闭 */ }
+      // “回滚干净”只说明没有未提交事务，不能证明 COMMIT 已落盘：必须始终对账。
+      if (!rb.clean) {
+        poisoned = true
+        try { db.close() } catch { /* 已关闭 */ }
+      }
       const rec = reconcileArchive(archiveId)
       if (rec.state === 'committed') return { committed: true, reconcile: 'committed' }
+      if (!poisoned) {
+        poisoned = true
+        try { db.close() } catch { /* 已关闭 */ }
+      }
       throw new KernelError('TXN_UNKNOWN', '事务提交结果不确定（prepare）', {
         stage, cause: String(e?.message ?? e), reconcile: rec.state, reason: rec.reason ?? null,
         archiveId, poisoned: true,
@@ -424,12 +434,13 @@ export function createSqliteKernel(opts = {}) {
           if (!same || row.expected_count !== normIds.length || row.ids_digest !== idsDigest) {
             throw new KernelError('ARCHIVE_ID_CONFLICT', 'archiveId 命中但清单/计数/digest 不一致', { archiveId: aid, name: row.name })
           }
-          db.exec('COMMIT')
+          const recoveredAttempt = attemptOf(aid)
+          commitOrUnknownDetailed('prepare-recovered', aid)
           committed = true
           return {
             name: row.name, archiveId: aid, status: row.status, expectedCount: row.expected_count,
             indexedCount: row.indexed_count, path: row.path, idsDigest: row.ids_digest,
-            attempt: attemptOf(aid), recovered: true,
+            attempt: recoveredAttempt, recovered: true,
           }
         }
 
@@ -441,6 +452,8 @@ export function createSqliteKernel(opts = {}) {
           if (row.expected_count !== normIds.length) {
             throw new KernelError('ARCHIVE_ID_CONFLICT', 'failed 旧行 expected_count 不一致', { archiveId: aid, name: row.name })
           }
+          // 旧 failed 清单必须让位：否则新 attempt 插入同 event_id 会撞 claim 部分唯一索引。
+          db.prepare('UPDATE archive_items SET active = 0 WHERE archive_name = ?').run(row.name)
         }
 
         let finalName = explicitName
