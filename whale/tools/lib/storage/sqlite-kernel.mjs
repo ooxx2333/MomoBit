@@ -393,24 +393,30 @@ export function createSqliteKernel(opts = {}) {
     },
     archivePrepare: async ({ name, archiveId, ids, now } = {}) => {
       assertNotPoisoned()
-      if (!Array.isArray(ids) || ids.length === 0) throw new KernelError('ARCHIVE_EMPTY', '归档必须包含至少 1 个事件')
-      const normIds = ids.map(String)
-      if (new Set(normIds).size !== normIds.length) throw new KernelError('ARCHIVE_IDS_DUPLICATE', '归档 ids 有重复', { ids: normIds })
-      if (archiveId != null && !/^arcid-[0-9a-f-]{36}$/.test(String(archiveId))) {
-        throw new KernelError('ARCHIVE_ID_INVALID', `archiveId 不合法：${archiveId}`, { archiveId: String(archiveId) })
-      }
       let explicitName = null
       if (name != null) {
         explicitName = String(name).replace(/\.json$/, '')
         try { archiveRelPath(explicitName) } catch (e) { throw new KernelError('ARCHIVE_NAME_INVALID', e.message, { name: String(name) }) }
       }
       const at = Number.isFinite(Number(now)) ? Number(now) : Date.now()
-      const idsDigest = idsDigestOf(normIds)
       const deadline = clock() + OP_DEADLINE_MS
       const release = await gate.acquire(deadline, 'gate')
       let committed = false
       try {
         begin(deadline, 'archive-prepare')
+        // 五类输入校验必须在 BEGIN IMMEDIATE 之后：失败时由下面的统一 catch 完整回滚，
+        // 并保留 info.stage/causeCode 作为公共错误契约（设计 §3.3 / TA-INPUT-1…5）。
+        if (!Array.isArray(ids) || ids.length === 0) {
+          throw new KernelError('ARCHIVE_EMPTY', '归档必须包含至少 1 个事件', { stage: 'archive-prepare' })
+        }
+        const normIds = ids.map(String)
+        if (new Set(normIds).size !== normIds.length) {
+          throw new KernelError('ARCHIVE_IDS_DUPLICATE', '归档 ids 有重复', { ids: normIds, stage: 'archive-prepare' })
+        }
+        if (archiveId != null && !/^arcid-[0-9a-f-]{36}$/.test(String(archiveId))) {
+          throw new KernelError('ARCHIVE_ID_INVALID', `archiveId 不合法：${archiveId}`, { archiveId: String(archiveId), stage: 'archive-prepare' })
+        }
+        const idsDigest = idsDigestOf(normIds)
         let aid = archiveId ? String(archiveId) : null
         let rows = []
         if (!aid) {
@@ -474,10 +480,12 @@ export function createSqliteKernel(opts = {}) {
         const events = []
         for (const id of normIds) {
           const ev = evStmt.get(fp, id)
-          if (!ev) throw new KernelError('ARCHIVE_EVENT_MISSING', `事件不存在：${id}`, { eventId: id })
+          if (!ev) throw new KernelError('ARCHIVE_EVENT_MISSING', `事件不存在：${id}`, { eventId: id, stage: 'event' })
           const eventAt = Number(ev.at)
           if (ev.at == null || !Number.isFinite(eventAt)) {
-            throw new KernelError('EVENT_AT_INVALID', `事件时间不合法：${id}`, { eventId: id, stage: 'event' })
+            throw new KernelError('ARCHIVE_EVENT_INVALID', `事件时间不合法：${id}`, {
+              eventId: id, stage: 'event', causeCode: 'EVENT_AT_INVALID',
+            })
           }
           let resolved
           try { resolved = resolveEventHash(ev) }

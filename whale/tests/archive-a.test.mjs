@@ -106,7 +106,7 @@ test('A-3 prepare 原子写入：archives + 完整清单同事务，path 相对�
   k.close()
 })
 
-test('A-3b 事件 hash 与 at 校验：坏 hash → ARCHIVE_HASH_MISMATCH；坏 at → EVENT_AT_INVALID，且零写入', async () => {
+test('A-3b 事件 hash 与 at 校验：坏 hash → ARCHIVE_HASH_MISMATCH；坏 at → ARCHIVE_EVENT_INVALID(EVENT_AT_INVALID)，且零写入', async () => {
   const dir1 = tmp('badhash')
   const k1 = createSqliteKernel({ dir: dir1 })
   seed(k1, ['e1'])
@@ -119,9 +119,62 @@ test('A-3b 事件 hash 与 at 校验：坏 hash → ARCHIVE_HASH_MISMATCH；坏 
   const k2 = createSqliteKernel({ dir: dir2 })
   seed(k2, ['e1'])
   k2._raw.prepare("UPDATE events SET at = 'not-a-number' WHERE id = 'e1'").run()
-  await assert.rejects(k2.archivePrepare({ ids: ['e1'] }), e => e.code === 'EVENT_AT_INVALID' && e.info.stage === 'event')
+  await assert.rejects(k2.archivePrepare({ ids: ['e1'] }), e =>
+    e.code === 'ARCHIVE_EVENT_INVALID' && e.info.stage === 'event' && e.info.causeCode === 'EVENT_AT_INVALID')
   assert.equal(countArchives(k2), 0)
+  assert.equal(rows(k2, 'SELECT count(*) AS n FROM archive_items')[0].n, 0)
   k2.close()
+})
+
+test('A-3c 五类输入错误在 BEGIN 之后：stage/causeCode 正确、完整回滚、零行零清单', async () => {
+  const dir = tmp('inputs')
+  const k = createSqliteKernel({ dir })
+  seed(k, ['e1', 'e2'])
+  const cases = [
+    [{ ids: [] }, 'ARCHIVE_EMPTY', 'archive-prepare', null],
+    [{ ids: ['e1', 'e1'] }, 'ARCHIVE_IDS_DUPLICATE', 'archive-prepare', null],
+    [{ ids: ['e1'], archiveId: 'bad' }, 'ARCHIVE_ID_INVALID', 'archive-prepare', null],
+    [{ ids: ['nope'] }, 'ARCHIVE_EVENT_MISSING', 'event', null],
+  ]
+  const db = k._raw
+  const origExec = db.exec.bind(db)
+  let begins = 0
+  db.exec = function (sql) {
+    if (/^BEGIN/i.test(String(sql).trim())) begins++
+    return origExec(sql)
+  }
+  for (const [args, code, stage, causeCode] of cases) {
+    begins = 0
+    await assert.rejects(k.archivePrepare(args), e => {
+      assert.equal(e.code, code)
+      assert.equal(e.info.stage, stage, `${code} stage`)
+      if (causeCode === null) assert.ok(e.info.causeCode == null, `${code} causeCode`)
+      else assert.equal(e.info.causeCode, causeCode, `${code} causeCode`)
+      return true
+    }, code)
+    assert.equal(begins, 1, `${code} 必须恰好开一次 BEGIN（校验在事务内）`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0, `${code} archives`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 0, `${code} items`)
+  }
+  db.exec = origExec
+
+  const dir2 = tmp('inputs-at')
+  const k2 = createSqliteKernel({ dir: dir2 })
+  seed(k2, ['e1'])
+  k2._raw.prepare("UPDATE events SET at = '1e999' WHERE id = 'e1'").run()
+  await assert.rejects(k2.archivePrepare({ ids: ['e1'] }), e => {
+    assert.equal(e.code, 'ARCHIVE_EVENT_INVALID')
+    assert.equal(e.info.stage, 'event')
+    assert.equal(e.info.causeCode, 'EVENT_AT_INVALID')
+    return true
+  })
+  assert.equal(rows(k2, 'SELECT count(*) AS n FROM archives')[0].n, 0)
+  assert.equal(rows(k2, 'SELECT count(*) AS n FROM archive_items')[0].n, 0)
+  // 回滚后连接仍可正常开启事务。
+  const out = await k2.tx(state => { state.ok = 1 })
+  assert.equal(out.state.ok, 1)
+  k2.close()
+  k.close()
 })
 
 test('A-4 幂等命中：同 ids 重排 recovered，不新增行/清单；recovered 后连接可再 BEGIN', async () => {
@@ -161,9 +214,11 @@ test('A-5 输入/冲突零写入：EMPTY/DUPLICATE/ID_INVALID/NAME_INVALID/NAME_
   k.close()
 })
 
-test('A-6 并发首建：6 个真实子进程 barrier 同时 prepare，逐归档核对，失败进程零残留', async () => {
-  const dir = tmp('conc')
-  const tags = Array.from({ length: 6 }, (_, i) => `c${i}`)
+test('A-6b 同 archiveId 并发：8 个真实子进程、同 20 ids，1 行 prepared、20 items、≥7 recovered', async () => {
+  const dir = tmp('conc-same')
+  const tags = Array.from({ length: 8 }, (_, i) => `s${i}`)
+  const archiveId = 'arcid-33333333-3333-3333-3333-333333333333'
+  const ids = Array.from({ length: 20 }, (_, i) => `same-${i}`)
   const waitFile = async (file, label) => {
     const deadline = Date.now() + 20000
     while (!fs.existsSync(file)) {
@@ -178,45 +233,79 @@ test('A-6 并发首建：6 个真实子进程 barrier 同时 prepare，逐归档
     c.stderr.on('data', d => { err += d })
     c.on('exit', code => resolve({ code, out, err }))
   })
-
-  const children = tags.map(tag => runChild(['prepare-barrier', dir, tag]))
+  const children = tags.map(tag => runChild(['prepare-same-barrier', dir, tag, archiveId]))
   await Promise.all(tags.map(tag => waitFile(path.join(dir, `started-${tag}`), `started-${tag}`)))
+  fs.writeFileSync(path.join(dir, 'go'), '1')
+  const results = await Promise.all(children)
+  for (const [i, r] of results.entries()) assert.equal(r.code, 0, `child ${i} exit ${r.code}: ${r.err}`)
+  const all = results.map(r => JSON.parse(r.out.trim()))
+  assert.equal(new Set(all.map(r => r.name)).size, 1)
+  assert.equal(all.filter(r => r.recovered === false).length, 1)
+  assert.ok(all.filter(r => r.recovered === true).length >= 7, `recovered=${all.filter(r => r.recovered).length}`)
 
-  // 失败进程：同一目录、同一真实 SQLite；它必须在 go 之前失败，且不留下 archives/items。
-  const failed = await runChild(['prepare-fail', dir])
+  const k = createSqliteKernel({ dir })
+  const arch = rows(k, 'SELECT * FROM archives WHERE fp = ? AND archive_id = ?', 'default', archiveId)
+  assert.equal(arch.length, 1)
+  assert.equal(arch[0].status, 'prepared')
+  assert.equal(arch[0].expected_count, 20)
+  assert.equal(arch[0].ids_digest, sha256([...ids].sort().join('\n')))
+  const got = items(k, arch[0].name)
+  assert.equal(got.length, 20)
+  assert.deepEqual(got.map(x => x.event_id).sort(), [...ids].sort())
+  assert.ok(got.every(x => x.active === 1))
+  for (const [i, id] of ids.entries()) {
+    assert.equal(got.find(x => x.event_id === id).event_hash,
+      eventHash({ id, fp: 'default', at: 1700000000000 + i, kind: 'test', text: id }))
+  }
+  const fsFiles = fs.existsSync(path.join(dir, 'archive')) ? fs.readdirSync(path.join(dir, 'archive')) : []
+  assert.deepEqual(fsFiles, [], 'A 只写库，不应写归档文件')
+  k.close()
+})
+
+test('A-6c 失败进程显式 name：控制查询可命中；四表/文件零残留；重开后仍为 0', async () => {
+  const dir = tmp('conc-fail')
+  const controlName = 'arc-fail-explicit'
+  const k0 = createSqliteKernel({ dir })
+  seed(k0, ['ok-1'])
+  // 先证明“按 name 命中”的查询不是恒假：控制行存在时计数必须为 1。
+  k0._raw.prepare("INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, archive_id, created_at, updated_at) VALUES(?, 'default', 'failed', 0, 0, ?, NULL, ?, ?)")
+    .run(controlName, `${controlName}.json`, 1700000000000, 1700000000000)
+  assert.equal(rows(k0, 'SELECT count(*) AS n FROM archives WHERE name = ?', controlName)[0].n, 1)
+  k0._raw.prepare('DELETE FROM archives WHERE name = ?').run(controlName)
+  assert.equal(rows(k0, 'SELECT count(*) AS n FROM archives WHERE name = ?', controlName)[0].n, 0)
+  k0.close()
+
+  const runChild = (args) => new Promise((resolve) => {
+    const c = spawn(NODE, [CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''; let err = ''
+    c.stdout.on('data', d => { out += d })
+    c.stderr.on('data', d => { err += d })
+    c.on('exit', code => resolve({ code, out, err }))
+  })
+  const failed = await runChild(['prepare-fail', dir, controlName])
   assert.notEqual(failed.code, 0)
   assert.match(failed.err, /ARCHIVE_EVENT_MISSING/)
 
-  fs.writeFileSync(path.join(dir, 'go'), '1')
-  const results = await Promise.all(children)
-  for (const [i, r] of results.entries()) {
-    assert.equal(r.code, 0, `child ${i} exit ${r.code}: ${r.err}`)
+  const assertClean = (k, label) => {
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archives WHERE name = ?', controlName)[0].n, 0, `${label} archives`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items WHERE archive_name = ?', controlName)[0].n, 0, `${label} items`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_events WHERE archive_name = ?', controlName)[0].n, 0, `${label} archive_events`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items WHERE event_id = ?', 'missing-event')[0].n, 0, `${label} missing item`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM events')[0].n, 1, `${label} events`)
+    assert.equal(fs.existsSync(path.join(dir, 'archive', `${controlName}.json`)), false, `${label} archive/ 文件`)
+    assert.equal(fs.existsSync(path.join(dir, 'archives', `${controlName}.json`)), false, `${label} archives/ 文件`)
   }
-  const all = results.map(r => JSON.parse(r.out.trim()))
-  assert.equal(new Set(all.map(r => r.name)).size, 6)
-
   const k = createSqliteKernel({ dir })
-  assert.equal(rows(k, "SELECT count(*) AS n FROM archives WHERE status = 'prepared'")[0].n, 6)
-  assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 12)
-  for (const [i, r] of all.entries()) {
-    const ids = [`${tags[i]}-a`, `${tags[i]}-b`]
-    const row = rows(k, 'SELECT * FROM archives WHERE name = ?', r.name)[0]
-    assert.ok(row, `归档 ${r.name} 存在`)
-    assert.equal(row.archive_id, r.archiveId)
-    assert.equal(row.expected_count, 2)
-    assert.equal(row.ids_digest, sha256([...ids].sort().join('\n')))
-    const got = items(k, r.name)
-    assert.deepEqual(got.map(x => x.event_id).sort(), [...ids].sort())
-    assert.ok(got.every(x => x.active === 1))
-    for (const [j, id] of ids.entries()) {
-      assert.equal(got.find(x => x.event_id === id).event_hash,
-        eventHash({ id, fp: 'default', at: 1700000000000 + j, kind: 'test', text: id }))
-    }
-  }
-  // 失败进程没有残留：没有 arc-* 之外的 archives，也没有 missing-event 的清单。
-  assert.equal(rows(k, "SELECT count(*) AS n FROM archives WHERE name LIKE 'arc-fail%'")[0].n, 0)
-  assert.equal(rows(k, "SELECT count(*) AS n FROM archive_items WHERE event_id = 'missing-event'")[0].n, 0)
+  assertClean(k, '第一次打开')
   k.close()
+
+  const k2 = createSqliteKernel({ dir })
+  assertClean(k2, '重开')
+  assert.equal(k2._raw.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+  // WAL 的逻辑残留：重开后仍无目标行；不要求 WAL 文件在物理上不存在。
+  k2._raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  assertClean(k2, 'WAL checkpoint 后')
+  k2.close()
 })
 
 test('A-7 COMMIT 失败 + 回滚脏连接 → TXN_UNKNOWN(absent) + poisoned；9 入口 guard、archiveRead 不 guard', async () => {
@@ -291,11 +380,23 @@ test('A-9 SIGKILL 三轮：COMMIT 后与 COMMIT 前，独立目录，重开验�
     const afterChild = spawn(NODE, [CHILD, 'prepare-hold', afterDir], { stdio: ['ignore', 'pipe', 'pipe'] })
     await killAt(afterChild, path.join(afterDir, 'ready.json'), `after-${round}`)
     const kAfter = createSqliteKernel({ dir: afterDir })
+    const ready = JSON.parse(fs.readFileSync(path.join(afterDir, 'ready.json'), 'utf8'))
     const row = rows(kAfter, "SELECT * FROM archives WHERE name = 'arc-kill'")[0]
     assert.ok(row, `after-${round}：重开必须看到已提交的 prepared 行`)
     assert.equal(row.status, 'prepared')
+    assert.equal(row.archive_id, ready.archiveId)
+    assert.equal(row.expected_count, 2)
+    assert.equal(row.ids_digest, sha256(['kill-a', 'kill-b'].sort().join('\n')))
+    assert.equal(row.from_at, 1700000000000)
+    assert.equal(row.to_at, 1700000000001)
     assert.equal(items(kAfter, 'arc-kill').length, 2)
     assert.ok(items(kAfter, 'arc-kill').every(i => i.active === 1))
+    for (const [j, id] of ['kill-a', 'kill-b'].entries()) {
+      assert.equal(items(kAfter, 'arc-kill').find(i => i.event_id === id).event_hash,
+        eventHash({ id, fp: 'default', at: 1700000000000 + j, kind: 'test', text: id }))
+    }
+    assert.equal(kAfter._raw.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    assert.deepEqual(kAfter._raw.prepare('PRAGMA foreign_key_check').all(), [])
     const inspAfter = await kAfter.archiveInspect('arc-kill')
     assert.equal(inspAfter.status, 'prepared')
     assert.equal(inspAfter.fileExists, false)
@@ -308,6 +409,9 @@ test('A-9 SIGKILL 三轮：COMMIT 后与 COMMIT 前，独立目录，重开验�
     const kBefore = createSqliteKernel({ dir: beforeDir })
     assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM archives')[0].n, 0, `before-${round}：未提交事务不能留下 archives`)
     assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM archive_items')[0].n, 0, `before-${round}：未提交事务不能留下清单`)
+    assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM archive_events')[0].n, 0, `before-${round}：未提交事务不能留下 archive_events`)
+    assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM events')[0].n, 2, `before-${round}：events 不应被回滚`)
+    assert.equal(kBefore._raw.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
     const miss = await kBefore.archiveInspect('arc-kill')
     assert.equal(miss.status, null)
     assert.equal(miss.fileExists, false)
@@ -559,6 +663,9 @@ test('A-18 archiveInspect 未知归档跨后端一致：JSON/SQLite 都返回 st
   // archiveRead 的既有语义不随 inspect 统一而改变：JSON Storage 从未提供；SQLite 未知归档仍是 ARCHIVE_NOT_FOUND。
   assert.equal(typeof store.events.archiveRead, 'undefined')
   await assert.rejects(k.archiveRead('never'), e => e.code === 'ARCHIVE_NOT_FOUND')
+  seed(k, ['e1'])
+  const prepared = await k.archivePrepare({ ids: ['e1'] })
+  await assert.rejects(k.archiveRead(prepared.name), e => e.code === 'ENOENT')
   k.close()
 })
 

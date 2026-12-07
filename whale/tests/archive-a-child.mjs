@@ -36,9 +36,22 @@ if (mode === 'prepare') {
   const res = await k.archivePrepare({ ids, name: `arc-${tag}` })
   process.stdout.write(JSON.stringify(res) + '\n')
   k.close()
+} else if (mode === 'prepare-same-barrier') {
+  const tag = String(rest[0] ?? 'x')
+  const archiveId = String(rest[1] ?? '')
+  const ids = Array.from({ length: 20 }, (_, i) => `same-${i}`)
+  // 真实多进程起跑 barrier：8 个进程同 archiveId、同 20 ids，等 go 后一起进入 prepare。
+  fs.writeFileSync(path.join(dir, `started-${tag}`), '1')
+  const go = path.join(dir, 'go')
+  while (!fs.existsSync(go)) await new Promise(r => setTimeout(r, 10))
+  seed(db, ids)
+  const res = await k.archivePrepare({ archiveId, ids })
+  process.stdout.write(JSON.stringify(res) + '\n')
+  k.close()
 } else if (mode === 'prepare-fail') {
+  const explicitName = String(rest[0] ?? 'arc-fail-explicit')
   try {
-    await k.archivePrepare({ ids: ['missing-event'] })
+    await k.archivePrepare({ ids: ['missing-event'], name: explicitName })
     process.stderr.write('unexpected success\n')
     process.exit(3)
   } catch (e) {
