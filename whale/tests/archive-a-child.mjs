@@ -40,13 +40,30 @@ if (mode === 'prepare') {
   const tag = String(rest[0] ?? 'x')
   const archiveId = String(rest[1] ?? '')
   const ids = Array.from({ length: 20 }, (_, i) => `same-${i}`)
-  // 真实多进程起跑 barrier：8 个进程同 archiveId、同 20 ids，等 go 后一起进入 prepare。
+  // 两段真实 barrier：全部进程先报到；父进程放行 seed；全部 seed 完成后再统一放行 prepare。
   fs.writeFileSync(path.join(dir, `started-${tag}`), '1')
-  const go = path.join(dir, 'go')
-  while (!fs.existsSync(go)) await new Promise(r => setTimeout(r, 10))
+  while (!fs.existsSync(path.join(dir, 'go-seed'))) await new Promise(r => setTimeout(r, 10))
   seed(db, ids)
+  fs.writeFileSync(path.join(dir, `seeded-${tag}`), '1')
+  while (!fs.existsSync(path.join(dir, 'go-prepare'))) await new Promise(r => setTimeout(r, 10))
   const res = await k.archivePrepare({ archiveId, ids })
   process.stdout.write(JSON.stringify(res) + '\n')
+  k.close()
+} else if (mode === 'prepare-claim-barrier') {
+  const tag = String(rest[0] ?? 'x')
+  const archiveId = String(rest[1] ?? '')
+  const ids = Array.from({ length: 20 }, (_, i) => `same-${i}`)
+  fs.writeFileSync(path.join(dir, `started-${tag}`), '1')
+  while (!fs.existsSync(path.join(dir, 'go-seed'))) await new Promise(r => setTimeout(r, 10))
+  seed(db, ids)
+  fs.writeFileSync(path.join(dir, `seeded-${tag}`), '1')
+  while (!fs.existsSync(path.join(dir, 'go-prepare'))) await new Promise(r => setTimeout(r, 10))
+  try {
+    const res = await k.archivePrepare({ archiveId, ids })
+    process.stdout.write(JSON.stringify({ ok: true, res }) + '\n')
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ ok: false, code: e.code ?? null, eventId: e.info?.eventId ?? null, message: e.message }) + '\n')
+  }
   k.close()
 } else if (mode === 'prepare-fail') {
   const explicitName = String(rest[0] ?? 'arc-fail-explicit')

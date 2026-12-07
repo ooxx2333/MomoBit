@@ -177,6 +177,58 @@ test('A-3c 五类输入错误在 BEGIN 之后：stage/causeCode 正确、完整�
   k.close()
 })
 
+test('A-3d 输入边界：ids=[1,"1"]、数字 archiveId、events.data 不可规范化；均零残留', async () => {
+  const dir = tmp('inputs-edge')
+  const k = createSqliteKernel({ dir })
+  const db = k._raw
+  const origExec = db.exec.bind(db)
+  let begins = 0
+  db.exec = function (sql) {
+    if (/^BEGIN/i.test(String(sql).trim())) begins++
+    return origExec(sql)
+  }
+  const cases = [
+    [{ ids: [1, '1'] }, 'ARCHIVE_IDS_DUPLICATE', 'archive-prepare', null],
+    [{ ids: [], archiveId: 123 }, 'ARCHIVE_EMPTY', 'archive-prepare', null],
+  ]
+  for (const [args, code, stage, causeCode] of cases) {
+    begins = 0
+    await assert.rejects(k.archivePrepare(args), e => {
+      assert.equal(e.code, code)
+      assert.equal(e.info.stage, stage)
+      if (causeCode === null) assert.ok(e.info.causeCode == null)
+      else assert.equal(e.info.causeCode, causeCode)
+      return true
+    })
+    assert.equal(begins, 1, `${code} BEGIN 次数`)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0)
+    assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 0)
+  }
+  // 数字 archiveId 必须在校验阶段拒绝，不能进入事件查询。
+  begins = 0
+  await assert.rejects(k.archivePrepare({ ids: ['e1'], archiveId: 123 }), e => {
+    assert.equal(e.code, 'ARCHIVE_ID_INVALID')
+    assert.equal(e.info.stage, 'archive-prepare')
+    return true
+  })
+  assert.equal(begins, 1)
+  assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0)
+  db.exec = origExec
+
+  seed(k, ['e1'])
+  k._raw.prepare("UPDATE events SET data = '1e999' WHERE id = 'e1'").run()
+  await assert.rejects(k.archivePrepare({ ids: ['e1'] }), e => {
+    assert.equal(e.code, 'ARCHIVE_EVENT_INVALID')
+    assert.equal(e.info.stage, 'event')
+    assert.equal(e.info.causeCode, 'CANONICAL_JSON_INVALID')
+    return true
+  })
+  assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0)
+  assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 0)
+  assert.equal(rows(k, 'SELECT count(*) AS n FROM events')[0].n, 1)
+  k.close()
+})
+
 test('A-4 幂等命中：同 ids 重排 recovered，不新增行/清单；recovered 后连接可再 BEGIN', async () => {
   const dir = tmp('idem')
   const k = createSqliteKernel({ dir, initialState: { count: 0 } })
@@ -235,11 +287,14 @@ test('A-6b 同 archiveId 并发：8 个真实子进程、同 20 ids，1 行 prep
   })
   const children = tags.map(tag => runChild(['prepare-same-barrier', dir, tag, archiveId]))
   await Promise.all(tags.map(tag => waitFile(path.join(dir, `started-${tag}`), `started-${tag}`)))
-  fs.writeFileSync(path.join(dir, 'go'), '1')
+  fs.writeFileSync(path.join(dir, 'go-seed'), '1')
+  await Promise.all(tags.map(tag => waitFile(path.join(dir, `seeded-${tag}`), `seeded-${tag}`)))
+  fs.writeFileSync(path.join(dir, 'go-prepare'), '1')
   const results = await Promise.all(children)
   for (const [i, r] of results.entries()) assert.equal(r.code, 0, `child ${i} exit ${r.code}: ${r.err}`)
   const all = results.map(r => JSON.parse(r.out.trim()))
   assert.equal(new Set(all.map(r => r.name)).size, 1)
+  assert.ok(all.every(r => r.archiveId === archiveId), '所有返回的 archiveId 必须等于指定 ID')
   assert.equal(all.filter(r => r.recovered === false).length, 1)
   assert.ok(all.filter(r => r.recovered === true).length >= 7, `recovered=${all.filter(r => r.recovered).length}`)
 
@@ -305,6 +360,73 @@ test('A-6c 失败进程显式 name：控制查询可命中；四表/文件零残
   // WAL 的逻辑残留：重开后仍无目标行；不要求 WAL 文件在物理上不存在。
   k2._raw.exec('PRAGMA wal_checkpoint(TRUNCATE)')
   assertClean(k2, 'WAL checkpoint 后')
+  k2.close()
+})
+
+test('A-6d TA-5：8 进程不同 archiveId 抢同一组 20 events，1 成功 7 CLAIMED，重开后仍一致', async () => {
+  const dir = tmp('conc-claim')
+  const tags = Array.from({ length: 8 }, (_, i) => `c${i}`)
+  const ids = Array.from({ length: 20 }, (_, i) => `same-${i}`)
+  const aids = tags.map(() => `arcid-${crypto.randomUUID()}`)
+  const waitFile = async (file, label) => {
+    const deadline = Date.now() + 20000
+    while (!fs.existsSync(file)) {
+      if (Date.now() > deadline) throw new Error(`等待 ${label} 超时`)
+      await new Promise(r => setTimeout(r, 10))
+    }
+  }
+  const runChild = (args) => new Promise((resolve) => {
+    const c = spawn(NODE, [CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''; let err = ''
+    c.stdout.on('data', d => { out += d })
+    c.stderr.on('data', d => { err += d })
+    c.on('exit', code => resolve({ code, out, err }))
+  })
+  const children = tags.map((tag, i) => runChild(['prepare-claim-barrier', dir, tag, aids[i]]))
+  await Promise.all(tags.map(tag => waitFile(path.join(dir, `started-${tag}`), `started-${tag}`)))
+  fs.writeFileSync(path.join(dir, 'go-seed'), '1')
+  await Promise.all(tags.map(tag => waitFile(path.join(dir, `seeded-${tag}`), `seeded-${tag}`)))
+  fs.writeFileSync(path.join(dir, 'go-prepare'), '1')
+  const results = await Promise.all(children)
+  for (const [i, r] of results.entries()) assert.equal(r.code, 0, `child ${i} exit ${r.code}: ${r.err}`)
+  const parsed = results.map(r => JSON.parse(r.out.trim()))
+  assert.equal(parsed.filter(x => x.ok === true).length, 1, '必须恰好 1 个成功')
+  const failed = parsed.filter(x => x.ok === false)
+  assert.equal(failed.length, 7)
+  for (const f of failed) {
+    assert.equal(f.code, 'ARCHIVE_EVENT_CLAIMED')
+    assert.ok(ids.includes(f.eventId), `eventId 必须是 20 个之一：${f.eventId}`)
+  }
+  const win = parsed.find(x => x.ok === true).res
+  assert.ok(aids.includes(win.archiveId), '成功者 archiveId 必须是 8 个之一')
+
+  const assertState = (k, label) => {
+    for (const aid of aids) {
+      if (aid === win.archiveId) continue
+      assert.equal(rows(k, 'SELECT count(*) AS n FROM archives WHERE fp = ? AND archive_id = ?', 'default', aid)[0].n, 0, `${label} 失败者 ${aid} 不应有 archives`)
+      assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items WHERE archive_name IN (SELECT name FROM archives WHERE fp = ? AND archive_id = ?)', 'default', aid)[0].n, 0, `${label} 失败者 ${aid} 不应有 items`)
+    }
+    const arch = rows(k, 'SELECT * FROM archives WHERE fp = ? AND archive_id = ?', 'default', win.archiveId)
+    assert.equal(arch.length, 1, `${label} 成功者 1 行`)
+    assert.equal(arch[0].status, 'prepared')
+    assert.equal(arch[0].expected_count, 20)
+    assert.equal(arch[0].ids_digest, sha256([...ids].sort().join('\n')))
+    const got = items(k, arch[0].name)
+    assert.equal(got.length, 20)
+    assert.deepEqual(got.map(x => x.event_id).sort(), [...ids].sort())
+    assert.ok(got.every(x => x.active === 1))
+    for (const [i, id] of ids.entries()) {
+      assert.equal(got.find(x => x.event_id === id).event_hash,
+        eventHash({ id, fp: 'default', at: 1700000000000 + i, kind: 'test', text: id }))
+    }
+    assert.equal(k._raw.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    assert.deepEqual(k._raw.prepare('PRAGMA foreign_key_check').all(), [])
+  }
+  const k = createSqliteKernel({ dir })
+  assertState(k, '第一次打开')
+  k.close()
+  const k2 = createSqliteKernel({ dir })
+  assertState(k2, '重开')
   k2.close()
 })
 
