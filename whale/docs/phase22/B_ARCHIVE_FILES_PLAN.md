@@ -1,49 +1,63 @@
-# B 阶段设计：归档文件落地状态机（prepared → file_written）
+# B 阶段设计（修订 v2）：归档文件落地状态机（prepared → file_written）
 
 - 阶段：A 之后、C/D 之前的 B 阶段**设计**（本轮不实现）。
 - 仓库：`C:\Users\123\Documents\deepseek-harness\default-workspace\momobit-repo`
 - 分支：`impl/archive-state-machine-a`
-- 写作前基线：`HEAD = e29d64d72161a1eb8d904e750bcedc9690fbeb7e`，`git status --short --branch` 干净且与 `origin/impl/archive-state-machine-a` 一致。
-- A 固定证据：业务代码 `274ebd32cc4a6abde86059de0ec2a242ef2a75f0`；设计 `2061fe45d68c46b9aca086ab48c735cb94647050`；测试 `45b1a22e2395f49e50122b791f780656f03dd684`；验收记录 `e29d64d`。
-- 行号基准：以上文件在 `e29d64d` 工作树中的行号。若后续提交改动行号，以代码语义为准。
+- 本轮写作前基线：`HEAD = 5e0f3cfb580c4714a22ef7f2a03df3a4b7234a46`（B 设计双审汇总），`git status --short --branch` 干净且与 `origin/impl/archive-state-machine-a` 一致。
+- 前一版设计：`d7ab2f94adcce49e720aeb42c2bf62864081b7c0`（1037 行）；本文件是 docs-only 修订，不 amend 旧提交。
+- A 固定证据：业务代码 `274ebd32cc4a6abde86059de0ec2a242ef2a75f0`；设计 `2061fe45d68c46b9aca086ab48c735cb94647050`；测试 `45b1a22e2395f49e50122b791f780656f03dd684`；验收记录 `e29d64d72161a1eb8d904e750bcedc9690fbeb7e`。
+- 行号基准：以上文件在 `5e0f3cf` 工作树中的行号。若后续提交改动行号，以代码语义为准；本文所有代码事实都给出文件与行为锚点。
+- 审查依据：`whale/docs/phase22/reviews/B_DESIGN_REVIEW_d7ab2f9.md`（124 行，B-P0-1、B-P0-2、B-P1-1…B-P1-8）与第一轮独立报告汇总。
+
+> 本文不授权 B 阶段代码，也不表示设计已经通过。它只把 B 的文件层、状态转换、失败出口、修复边界和测试规格写到可被架构审查者逐条挑错的程度。
 
 ## 0. 文档定位与证据边界
 
-### 0.1 这份文档是什么
+### 0.1 这份文档回答什么
 
-这份文档只回答一个问题：**A 已经把“要归档哪些事件”持久化成 `prepared` 意图之后，B 如何把这份意图安全地变成磁盘上的归档文件，并把数据库推进到 `file_written`，同时保证崩溃、重试、并发、同名复用都不会破坏已经完成的归档。**
+这份文档只回答一个问题：**A 已经把“要归档哪些事件”持久化成 `prepared` 意图之后，B 如何把这份意图安全地变成磁盘上的归档文件，并把数据库推进到 `file_written`，同时保证崩溃、重试、并发、同名复用、确定性失败都不会破坏已经完成的归档或永久卡住认领。**
 
-它不授权 B 阶段代码，也不表示设计已经被批准。它的目标是可被架构审查者逐条挑错：每个决定都给出代码事实、失败分支、可观测错误，以及可执行的测试断言。
-
-> 本文引用的“R5 硬约束”指 phase22 归档安全约束的编号（本文引用 1/4/5/6 条）；具体条文以项目 R5 文档为准，本文不重述其全文。
+它不回答 C/D 如何建 `archive_events`、如何置 `indexed`/`completed`、如何删热区；这些只作为边界出现。
 
 ### 0.2 三类事实必须分开
 
-| 类别 | 含义 | 本文中的标记 |
+| 类别 | 含义 | 本文标记 |
 | --- | --- | --- |
-| 已由 A 证明 | A 的测试与验收记录已经覆盖的行为；B 只能依赖，不能重新解释 | “A 已证明” |
-| B 要新增 | B 必须实现的文件层、路径层、重试层语义 | “B 新增” |
-| 仍属 C/D | 建 `archive_events`、推进 `indexed`、删热区、置 `completed` | “C/D” |
+| 已由 A 证明 | A 的测试与验收记录覆盖的行为；B 只能依赖 | “A 已证明” |
+| B 要新增 | B 的文件层、路径层、失败层、重试层 | “B 新增” |
+| 仍属 C/D | 建 `archive_events`、`indexed`、删热区、`completed` | “C/D” |
 
-A 的验收通过不等于 B 的设计正确；反过来，B 的测试通过也不等于设计正确。本文的每个状态转换都要能被独立复核。
+A 的验收通过不等于 B 的设计正确；B 的测试通过也不等于设计正确。本文的每个状态转换都要能被独立复核。
 
 ### 0.3 关键决定摘要（详细论证见后文）
 
 1. 新写入只允许落到新根 `<dbDir>/archive/`；旧根 `<dbDir>/archives/` 只读兼容，不迁移。
-2. A 行的相对 `archives.path` 一律只按新根解析，绝不按进程 CWD；只有 legacy 行（`archive_id` 为空）才允许“新根优先、旧根只读回退”，且永不写旧根。
-3. 旧绝对路径是 legacy 只读通道；新写入禁止绝对路径。
-4. B 只用 `archive_id` 定位 A 的 `prepared` 行，不按 `name` 猜。
-5. `prepared → file_written` 的唯一提交点是 SQLite `COMMIT`；文件先发布，DB 后推进。
-6. 文件发布主路径用 `link(2)` 语义的 no-clobber 发布；`rename` 只用于覆盖“本进程用 `O_EXCL` 预留的占位文件”，绝不直接覆盖任意已存在文件。
-7. 同名 `archiveWrite`：内容相同 = 幂等成功；内容不同 = `ARCHIVE_NAME_TAKEN` 冲突，且不碰旧文件。
-8. `repairArchives` 不再删除“prepared 且无文件”的任务；prepared 是合法中间态。
-9. `repairArchives` 对 A 行只推进到 `file_written`，不代 C/D 建索引或删热区。
-10. 同一目标文件的第二身份由“路径分配规则 + 写事务内全表目标预检”阻止；B 不新增 schema 唯一索引。
-11. 跨进程互斥依赖 SQLite 写事务（`BEGIN IMMEDIATE` 覆盖文件发布窗口），不新增文件锁。
-12. 发布后必须重读最终文件，验字节 digest、条数、id 集合、逐条 `eventHash`、`ids_digest`。
-13. 已发布且验证通过的文件在 DB 失败时**不删除**（`archiveWriteFile` 有 prepared 行可收养；legacy `archiveWrite` 无行，按 §4.4 补偿删除）。
-14. 损坏/不匹配的既有文件永不静默覆盖或删除；只报告冲突，交给显式人工处理。
-15. 不修改 schema、不迁移文件、不接 C/D、不接生产入口。
+2. A 行的相对 `archives.path` 一律只按新根解析，绝不按进程 CWD；只有 legacy 行（`archive_id IS NULL`）才允许“新根优先、旧根只读回退”，且永不写旧根。
+3. 旧绝对路径是 legacy 只读通道；A 行出现绝对路径是非法状态，B 报冲突，不按绝对路径写。
+4. B 只用 `archive_id` 定位 A 的 `prepared` 行，不按 `name` 猜；同一 `archive_id` 只允许一条非 failed 行。
+5. `prepared → file_written` 的唯一提交点是 SQLite `COMMIT`；文件先发布，DB 后推进；文件发布与 DB 提交之间没有原子事务，靠“发布后重读 + 条件 UPDATE + 专用对账 + repair”闭合。
+6. 文件发布主路径是“同目录临时文件 + `fsync` + `link(2)` 语义的 no-clobber 发布”；Windows 上默认**不使用 rename 覆盖任意已存在文件**。没有 hard link 时退化为 `O_EXCL` 直接创建最终文件并写入、`fsync`，接受“崩溃时可能留下部分最终文件”，由 repair 判冲突，绝不覆盖。
+7. TA-9 同名语义按身份拆开：同一 `archive_id` + 同 path + 内容等价 = 幂等成功；不同 `archive_id` 指向同一目标 = 冲突，即使内容相同；文件存在但无 DB 行 = A 行冲突，legacy 仅在“旧 wire 内容等价”时可一次性收养。
+8. `prepared` 新增确定性失败出口：允许 `prepared → failed`，并在**同一事务**内释放 `archive_items.active = 0`；只有确定性失败可置 failed，暂时性失败保留 prepared 等重试。
+9. failed 是终态：旧 failed 行保留（不删、不 GC），A 重试生成新 name/path（显式 `archiveId` 时同一 `archive_id` 会留下多条 attempt 行），B 只认非 failed 行；C/D 不得接手 failed。
+10. 新增专用 `reconcileArchiveFile`：COMMIT 未知时只认 `file_written/indexed/completed` + `digest` + `expected_count` + `ids_digest`；`prepared` 只能走 T3 重做条件 UPDATE，绝不判成功；不复用 `commitOrUnknownDetailed` 的 prepare 对账语义。
+11. legacy 幂等改为**内容等价**：`legacyWire` 是旧 `JSON.stringify(payload) + '\n'`，`newWire` 是 B 的规范化编码；不得用新 wire 的字节 digest 比较旧文件；按 count + id 集合 + 逐条 `eventHash` 判等价。
+12. `repairArchives` 不再删除“prepared 且无文件”的任务；不把 A 行推进到 `indexed/completed`；legacy 行只读，不代 C/D，不删热区。
+13. 同一目标文件的第二身份由“路径分配规则 + 写事务内全表目标预检 + no-clobber 发布”阻止；B 不新增 schema 唯一索引。
+14. 编码、临时文件写、`fsync` 移出 ConnectionGate 和 SQLite 写锁；锁内只保留目标预检、发布、重读校验、条件 UPDATE、COMMIT。
+15. 不修改 schema、不迁移文件、不接 C/D、不接生产入口；本轮只改本文档。
+
+### 0.4 本修订相对 v1 的实质变化
+
+| 变更 | v1 | v2 |
+| --- | --- | --- |
+| prepared 失败出口 | v1 只允许 C10 类源事件失败，且未在同一事务释放 active | 新增确定性失败分类；`prepared→failed` 与 `active=0` 同一事务；暂时性失败保留 prepared |
+| COMMIT 未知对账 | 复用 `commitOrUnknownDetailed`，`prepared` 可能被判 committed | 新增 `reconcileArchiveFile`，只认 file_written+ 且 digest/count/ids 全等；prepared 只走 T3 |
+| legacy 幂等 | 用新 wire 字节 digest 比较旧文件 | `legacyWire`/`newWire` 双契约；内容等价；TB-09 重写 |
+| legacy repair | 把 legacy prepared/file_written/indexed 推进到 completed | legacy 只读；B 只处理 A 行；legacy 一次性语义单独定义 |
+| 锁与 deadline | SQLite 写锁覆盖编码/fsync | 编码/临时/fsync 移出锁；锁内只留预检/发布/重读/T3/COMMIT |
+| §10 | 自然语言断言，允许 fake COMMIT UNKNOWN | 可执行测试规格；真实子进程 kill/TerminateProcess；真实 COMMIT 未知；helper/barrier/fixture |
+| legacy 泄漏 | 完成后 active 仍为 1；`INSERT OR REPLACE` 抢 archive_name | 完成时 active=0；普通 INSERT + 冲突报错；显式 gate；孤儿协议 |
 
 ## 1. 背景、范围与非目标
 
@@ -51,41 +65,49 @@ A 的验收通过不等于 B 的设计正确；反过来，B 的测试通过也�
 
 A 的 `archivePrepare`（`whale/tools/lib/storage/sqlite-kernel.mjs:394-537`）在**一个写事务**里完成：
 
-- 校验输入与事件；
-- 读取热区事件并逐条 `resolveEventHash`，发现 `HASH_MISMATCH` 就拒绝；
-- 检查事件是否已被其它未完成归档 claim；
-- 生成 `archive_id`；
-- 写入 `archives` 的 `prepared` 行，`path` 是**相对路径**（`archiveRelPath`，`sqlite-kernel.mjs:475`、`:512-514`）；
-- 在 `archive_items` 固定清单（`sqlite-kernel.mjs:515-516`）；
-- 用 `commitOrUnknownDetailed('prepare', aid)` 处理 COMMIT 未知。
+- 校验 `ids`、`archiveId`、事件是否存在、`at` 是否合法；
+- 读取热区事件并逐条 `resolveEventHash`，发现 `HASH_MISMATCH` 就拒绝（`:490-501`）；
+- 检查事件是否已被其它未完成归档 claim（`:479`、`:502-507`）；
+- 生成 `archive_id`（`:428`）；
+- 写入 `archives` 的 `prepared` 行，`path` 是**相对路径**（`archiveRelPath`，`:475`、`:512-514`）；
+- 在 `archive_items` 固定清单（`:515-516`）；
+- 用 `commitOrUnknownDetailed('prepare', aid)` 处理 COMMIT 未知（`:517`）。
 
 A 的验收范围明确到 `prepared` 为止；A **没有**写归档文件。A 的测试因此只能证明“意图是持久的、清单是固定的、claim 是唯一的”，不能证明“磁盘上有一个与清单一致的文件”。
+
+A 还留下两个与失败/重试直接相关的事实：
+
+- 指纹恢复查询排除 failed：`sqlite-kernel.mjs:423` 的 `status <> 'failed'`；因此不带显式 `archiveId` 的重试不会命中 failed 死行，会生成新 `archive_id`。
+- 显式 `archiveId` 的重试会查出该 id 的 failed 旧行（`:427`、`:454-464`），把旧 failed 清单 `active=0`，但**仍复用同一 `archive_id`**，只是换新 name/path（`:466-474`）。因此同一 `archive_id` 可以有多条 attempt 行；B 必须按“非 failed 且唯一”定位。
 
 ### 1.2 B 的唯一职责
 
 B 新增 `archiveWriteFile(archiveId)`（名字是设计选择，见 §9）：
 
-- 输入只有 `archiveId`；
-- 找到该 `archive_id` 在**非 failed** 行中的唯一一行；只有 failed 行时返回 `ARCHIVE_FILE_BAD_STATUS`，没有行时 `ARCHIVE_NOT_FOUND`；
+- 输入只有 `archiveId`（可选测试 deadline）；
+- 找到该 `archive_id` 在**非 failed 行中的唯一一行**；只有 failed 行时返回 `ARCHIVE_FILE_FAILED`；没有行时 `ARCHIVE_NOT_FOUND`；多条非 failed 行时 `ARCHIVE_FILE_ID_AMBIGUOUS`；
+- 只接受 `status = 'prepared'` 推进；对 `file_written/indexed/completed` 做只读幂等返回；对 `failed` 返回终态；
 - 按 `archive_items` 清单从热区 `events` 读取事件，生成规范化 payload；
 - 以 no-clobber 方式发布到 `archives.path` 解析出的最终路径；
 - 重读并验证文件；
 - 用一个条件 `UPDATE ... WHERE status = 'prepared'` 把状态推进到 `file_written`，写入 `digest`、`count`；
-- 对重复调用、已存在文件、崩溃残留给出确定的幂等/冲突结果。
+- 对重复调用、已存在文件、崩溃残留、COMMIT 未知给出确定的幂等/冲突/重试结果；
+- 对**确定性失败**用同一事务置 `failed` 并释放 claim。
 
-B **不**写 `archive_events`，**不**删除热区事件，**不**改 `archive_items.active`（唯一的例外是确定性失败时释放 claim，见 §3.4），**不**把状态推进到 `indexed`/`completed`。
+B **不**写 `archive_events`，**不**删除热区事件，**不**把状态推进到 `indexed`/`completed`；`archive_items.active` 的唯一例外是确定性失败时置 0。
 
 ### 1.3 非目标
 
 | 非目标 | 归属 |
 | --- | --- |
 | `archive_events` 插入、FTS 索引、`indexed` | C |
-| 删除热区 `events`、`active = 0`、`completed`、`completed_at` | D |
+| 删除热区 `events`、`active = 0`（正常路径）、`completed`、`completed_at` | D |
 | 旧文件迁移、旧根退役、`migrate.mjs` 的 archive 目录默认值 | P3 / 独立工单 |
 | 多账号/多 `fp` 的归档隔离策略 | 现状之外，独立评估 |
 | 加密、压缩、保留期、归档内容裁剪 | 独立需求 |
 | 把 B 接入 port / 调度器 / 生产启动路径 | C/D 或集成阶段 |
 | 修改 `schema.sql` | 本设计明确不改 |
+| 修改 A 的 `archivePrepare` 指纹/重试算法 | 只有“failed 身份”需要 A 侧配合时另立工单，见 §11 |
 
 ### 1.4 A 现状与 B 必须解决的真实不一致
 
@@ -93,945 +115,1204 @@ B **不**写 `archive_events`，**不**删除热区事件，**不**改 `archive_
 
 | 编号 | 现象 | 代码事实 | B 的处理 |
 | --- | --- | --- | --- |
-| I-1 | 内核的写入根与 A 的路径语义不一致 | 内核 `archiveDir = path.join(dir, 'archives')`（`sqlite-kernel.mjs:98`）并 `mkdir`（`:99`），但 A 的 `archiveRelPath` 由 `archiveRootFor` 解析到 `<dbDir>/archive`（`whale/tools/lib/sqlite/init.mjs:104-106`、`:115-121`） | B 把内核 `archiveDir` 改为 `archiveRootFor(dbPath)`，新写入只用新根 |
-| I-2 | `meta().archiveDir` 报告的是旧根 | `sqlite-kernel.mjs:594` 返回 `archiveDir`，而 A 的文件实际写到新根 | 改为新根，并额外暴露 `legacyArchiveDir`；A-25 的旧断言在 B 测试中更新 |
-| I-3 | `archiveWrite` 先写最终文件、后开事务 | `:362-364` 直接 `writeFileSync` 到最终路径；`:367` 才 `begin` | 重写为“事务内预检 → 临时文件 → no-clobber 发布 → DB 提交” |
+| I-1 | 内核写入根与 A 路径语义不一致 | 内核 `archiveDir = path.join(dir, 'archives')`（`sqlite-kernel.mjs:98`）并 `mkdir`（`:99`），但 A 的 `archiveRelPath` 由 `archiveRootFor` 解析到 `<dbDir>/archive`（`whale/tools/lib/sqlite/init.mjs:104-106`、`:115-121`） | B 把内核 `archiveDir` 改为 `archiveRootFor(dbPath)`，新写入只用新根 |
+| I-2 | `meta().archiveDir` 报告旧根 | `sqlite-kernel.mjs:594` 返回 `archiveDir`，A-25 期望旧根（`archive-a.test.mjs:949`） | 改为新根，并额外暴露 `legacyArchiveDir`；A-25 断言在 B 实现时更新 |
+| I-3 | `archiveWrite` 先写最终文件、后开事务 | `:362-364` 直接 `writeFileSync` 到最终路径；`:367` 才 `begin` | 重写为“预检 → 临时/直接 no-clobber → DB 条件推进”；legacy 保持一次性语义但不再裸覆盖 |
 | I-4 | `archiveWrite` 存绝对路径，A 存相对路径 | `:369-371` 的 `path` 参数是 `file`（绝对）；A 的 `:512-514` 是 `relPath` | 新 `archiveWrite` 行写到新根、存相对路径；旧绝对行只读 |
-| I-5 | `archiveRead` 直接用 `row.path` 读 | `:587` `fs.readFileSync(row.path)`；相对路径按进程 CWD 解析 | 统一走路径解析器：绝对原样、相对新根优先/旧根只读回退 |
-| I-6 | `repairArchives` 把 prepared 无文件当垃圾删掉 | `whale/tools/lib/sqlite/store.mjs:537-544`：文件不存在就 `DELETE archive_items` + `DELETE archives` | 删掉这一分支；prepared 保留并报告 `awaiting-file` |
-| I-7 | `repairArchives` 用错误根拼路径 | `store.mjs:537` `path.join(archivesDir, t.path)`，对绝对 `t.path` 会拼成 `root\C:\...` 之类的错误路径 | 统一解析器；绝对原样 |
-| I-8 | `repairArchives` 代 C/D 推进到 `completed` | `store.mjs:546-565` 对 prepared/file_written/indexed 都直接 `markFileWritten`、`indexArchive`、`completeArchive` | 对 A 行（`archive_id IS NOT NULL`）只推进到 `file_written`；legacy 行保留原推进语义（见 §7.7） |
-| I-9 | `archiveWrite` 的条目 hash 与 store 的规范不一致 | `:375` 用 `sha256(JSON.stringify(ev))`；`store` 用 `resolveEventHash`/`eventHash`（`whale/tools/lib/sqlite/hash.mjs:74-87`） | B 重写 `archiveWrite` 时改用 `eventHash`，否则 legacy 行无法被 `verifyAgainstManifest` 复核 |
-| I-10 | 现有测试把错误行为固化了 | `whale/tests/kernel-init-contract.test.mjs:197-201` 期待同 name 触发 `UNIQUE(fp,path)`；`:312` 期待 begin 前留下孤儿文件；`whale/tests/sqlite-adapter.test.mjs:130-135` 期待 `dropped-empty-prepared`；`whale/tests/archive-a.test.mjs:949` 期待 `meta().archiveDir` 是旧根 | B 实现时必须同步改这些断言（本轮不改测试） |
-| I-11 | 没有 B 阶段代码 | `archivePrepare` 之后没有任何函数读取 `archive_items` 生成文件；`archiveWrite` 是独立 legacy 通道 | 新增 `archiveWriteFile` 与修复 `repairArchives` |
+| I-5 | `archiveRead` 直接用 `row.path` 读 | `:587` `fs.readFileSync(row.path)`；相对路径按进程 CWD 解析 | 统一走路径解析器：A 只新根；legacy 新根优先、旧根只读回退；绝对只读 |
+| I-6 | `repairArchives` 把 prepared 无文件当垃圾删掉 | `whale/tools/lib/sqlite/store.mjs:537-544`：文件不存在就 `DELETE archive_items` + `DELETE archives` | 删除这一分支；prepared 保留并报告 `awaiting-file` |
+| I-7 | `repairArchives` 用错误根拼路径 | `store.mjs:537` `path.join(archivesDir, t.path)`，对绝对 `t.path` 会拼成 `root\C:\...` 之类的错误路径 | 统一解析器；绝对原样；A 行不读旧根 |
+| I-8 | `repairArchives` 代 C/D 推进到 completed | `store.mjs:546-565` 对 prepared/file_written/indexed 都直接 `markFileWritten`、`indexArchive`、`completeArchive` | A 行只允许推进/保持 `file_written`；legacy 行只读；不调用 `indexArchive`/`completeArchive` |
+| I-9 | `archiveWrite` 的条目 hash 与 store 规范不一致 | `:375` 用 `sha256(JSON.stringify(ev))`；store 用 `resolveEventHash`/`eventHash`（`whale/tools/lib/sqlite/hash.mjs:74-87`） | 新 legacy 写入改用 `eventHash`；旧文件按内容等价兼容，不按旧 hash 直接覆盖 |
+| I-10 | `REPLACE archive_events` 抢旧 completed 行的归属 | `:379-380` `INSERT OR REPLACE INTO archive_events`；旧 archive_name 被静默改成本次 name | 改为普通 `INSERT`；任何 id 冲突先查归属，冲突报错并回滚 |
+| I-11 | legacy `archiveWrite` 完成后 `active` 仍为 1 | `:377` 插入 `active=1`，`:382-386` 只改 archives，未释放 items | 完成事务内 `UPDATE archive_items SET active=0 WHERE archive_name=?`；幂等调用也释放 |
+| I-12 | legacy 写路径 gate 粒度过粗、无孤儿协议 | `:358` 确实有 gate，但 `:362-364` 的写文件/读回/hash 全在 gate 内（fsync 拖住无关写者），且文件先于 `BEGIN`；硬杀留下无 DB 行的最终文件 | legacy 保留显式 gate 但拆相位（文件写 gate 外、DB 事务 gate 内）；文件 first 的孤儿按 §4.5 收养/报冲突；不静默删除 |
+| I-13 | 现有测试固化了错误行为 | `kernel-init-contract.test.mjs:197-201` 期待同 name 触发 `UNIQUE(fp,path)`；`:312` 期待 begin 前留下孤儿；`sqlite-adapter.test.mjs:130-135` 期待 `dropped-empty-prepared`；`archive-a.test.mjs:949` 期待旧根 | B 实现时同步改断言；本轮不改测试 |
+| I-14 | 没有 B 阶段代码 | `archivePrepare` 之后没有函数读取 `archive_items` 生成文件；`archiveWrite` 是独立 legacy 通道 | 新增 `archiveWriteFile`、`reconcileArchiveFile`，重写 repair 边界 |
 
-补充事实（不在 B 修复范围，但审查时必须知道）：
-
-- `store.mjs:107` 的 Adapter `archivesDir` 已经是 `<dbDir>/archive`，即 Adapter 早就用新根；这与内核 `:98` 的旧根是两套实现的分叉。
-- `store.mjs:125-129` 的 `archivePathFor` 也会 `path.join(archivesDir, row.path)`，是 I-7 的同型隐患；当前未发现外部调用，B 一并修正或删除，避免未来误用。
-- `migrate.mjs:79` 的默认导入目录仍是 `archives`，`:923` 仍用 `path.join(archivesDir, a.path)`；这属于 P3，B 不碰，但文档必须标注它不会因 B 自动变正确。
+补充事实：`store.mjs:107` 的 Adapter `archivesDir` 已经是 `<dbDir>/archive`，即 Adapter 早就用新根；这与内核 `:98` 的旧根是两套实现的分叉。`migrate.mjs:79`、`:923` 仍把旧根当默认值，属于 P3，不在 B 修。
 
 ## 2. 权威路径协议
 
-### 2.1 两个根与一个“非根”
+### 2.1 两个根与三种 path
 
-| 名称 | 定义 | 状态 | 谁可以写 |
+| 概念 | 值 | 权限 |
+| --- | --- | --- |
+| 新根 `newRoot` | `<dbDir>/archive/`（`archiveRootFor`，`init.mjs:104-106`） | B 唯一允许写文件的地方 |
+| 旧根 `oldRoot` | `<dbDir>/archives/`（`sqlite-kernel.mjs:98-99` 当前创建） | 只读兼容；不写、不删、不迁移 |
+| A 相对 path | 例如 `arc-20261207T...-abcd1234.json`；`archives.path` 相对新根 | 只按新根解析 |
+| legacy 相对 path | 旧 Adapter/`archiveWrite` 留下的相对 path | 新根优先，旧根回退；只读 |
+| legacy 绝对 path | 旧内核 `archiveWrite` 写入的绝对路径 | 原样只读；不拼根、不写 |
+
+`archiveRelPath`（`init.mjs:115-121`）当前返回 `name + '.json'`，不包含 `archive/` 前缀；它的校验允许大写、点、下划线和连字符，拒绝空、路径分隔符和 `..`。B 不改它的返回格式（A 已用），只在 B 写入入口额外收紧**新生成**的名字。
+
+### 2.2 解析优先级（读）
+
+| 行类型 | path 形态 | 候选顺序 | 缺失/冲突行为 |
 | --- | --- | --- | --- |
-| 新根 | `archiveRootFor(dbPath)` = `path.dirname(dbPath) + '/archive'`（`init.mjs:104-106`） | **B 起唯一写入根** | B、`archiveWrite`（legacy 通道也改用新根） |
-| 旧根 | `path.dirname(dbPath) + '/archives'`（`sqlite-kernel.mjs:98`、`migrate.mjs:79`） | 冻结、只读、无迁移 | **无**（B 不写、不建、不删） |
-| 进程 CWD | `process.cwd()` | **永远不是归档根** | 无 |
+| A 行：`archive_id IS NOT NULL` | 相对 | 仅 `newRoot/path` | 读缺失 → `ARCHIVE_FILE_MISSING`；写目标缺失是正常发布路径；不回落旧根，即使旧根有同名文件 |
+| A 行 | 绝对 | 非法 | `ARCHIVE_FILE_PATH_INVALID`；不读、不写 |
+| legacy 行：`archive_id IS NULL` | 相对 | `newRoot/path` 存在则用之；否则 `oldRoot/path` | 两者都不存在 → `ARCHIVE_FILE_MISSING`；两者都存在 → 新根优先，旧根不读；只在 `inspect` 报告 `legacyShadowed: true` |
+| legacy 行 | 绝对 | 原样 | 不存在 → `ARCHIVE_FILE_MISSING`；不拼根 |
 
-`store.mjs:107` 允许调用方传 `archiveRoot` 覆盖根；内核没有这个选项。B 的解析器以“调用方配置的根，缺省为新根”为准：内核用 `archiveRootFor(dbPath)`，Adapter 用 `archivesDir`。
+“存在”必须是 `lstat` 成功且是普通文件；目录、符号链接、Windows reparse point、设备文件都算“非普通目标”，不是可读归档。读取时仍要重新 `lstat`，防止 TOCTOU。
 
-### 2.2 解析优先级（读路径）
+比较目标身份时统一：
 
-解析函数只做一件事：把 `archives.path` 变成绝对路径。优先级如下，**没有第四条回退**。
+- 绝对化：`path.resolve`；
+- Windows 大小写折叠：`toLowerCase()`；
+- 不把 `\\?\`、`\\.\`、UNC、设备名当作可接受新路径；
+- 不跟随符号链接去“找到真实文件”；符号链接一律拒绝，避免逃逸与覆盖。
 
-| 序号 | `archives.path` 形态 | 解析结果 | 适用行 | 说明 |
-| --- | --- | --- | --- | --- |
-| R1 | 绝对路径 | 原样使用（`path.normalize`） | 旧 `archiveWrite` 行、legacy 导入行 | 旧根或任何显式绝对位置；只读 |
-| R2 | 相对路径 | **A 行**（`archive_id IS NOT NULL`）：只 `resolve(newRoot, p)`；**legacy 行**（`archive_id IS NULL`）：候选 `[resolve(newRoot, p), resolve(legacyRoot, p)]`，读第一个存在，写只用 `newRoot` | A 行、Adapter `beginArchive` 行、旧内核 legacy 行 | A 行不能回退旧根：C/D 只按新根读，若 B 把旧根文件当 A 行权威，C 会读不到；旧内核 `archiveWrite` 的 legacy 行相对 path 曾在 `archives/`，只有 legacy 行需要旧根回退 |
-| R3 | 相对路径含 `..` 或解析后逃出所选根 | 拒绝，`ARCHIVE_PATH_ESCAPE` | 任何行 | 两个候选根都要做逃逸检查 |
-| R4 | 空、非字符串、NUL | 拒绝，`ARCHIVE_PATH_INVALID` | 任何行 | 防御损坏行 |
-| — | A 行：新根缺失、旧根有同名文件 | **不回退**；`ARCHIVE_FILE_MISSING`，`info.legacyCandidate` 仅供诊断 | A 行 | 旧根文件不是 A 行的权威文件；B 不得收养它，否则 C 按新根读会失败 |
-| — | legacy 行：新根缺失、旧根存在 | 命中旧根，`legacy: true`；不迁移、不复制 | legacy 行 | 旧相对行的读取兼容路径 |
-| — | 新根存在、旧根也存在 | 新根优先；旧根忽略（不比较、不删除） | 任何行 | 新根是 B 之后唯一写入根，旧根不得“抢权威” |
-| — | 新根存在但不合法/损坏 | 报 `ARCHIVE_FILE_INVALID`/`ARCHIVE_DIGEST_MISMATCH`，**不回落旧根** | 任何行 | 防止一个坏的新文件被旧文件静默替换 |
+### 2.3 写根与迁移决定
 
-Windows 额外规则：
+**写新文件只允许新根。** 包括：
 
-- 解析结果用于**比较**时，统一 `path.resolve(...).toLowerCase()`；真实读写仍用原始大小写。NTFS 默认大小写不敏感，`Foo.json` 与 `foo.json` 是同一文件。
-- 不使用 `\\?\` 长路径前缀；新路径总长度按 `< 240` 字符预检（`ARCHIVE_PATH_INVALID`），避免 Windows MAX_PATH 与临时文件后缀叠加越界。
-- 不允许 UNC/设备路径作为新写入目标（`\\server\share`、`\\.\`），只允许 `path.isAbsolute` 的本地盘符路径用于 legacy 读。
+- `archiveWriteFile` 的 A 行；
+- legacy `archiveWrite` 的新文件（相对 path 落新根）；
+- 未来 B 的 repair 不创建任何新文件，只验证/推进。
 
-### 2.3 写路径规则（B 新增）
+**旧根不写、不删、不迁移。** 明确决定：
 
-分两类，规则不能混：
+- 不把 `archives/` 的文件复制到 `archive/`；
+- 不把旧文件 rename 到新根；
+- 不删除旧根文件（即使 legacy 行已 completed）；
+- 旧根只在 legacy 读取时回退；A 行永不回退；
+- `meta()` 同时报告 `archiveDir = newRoot` 与 `legacyArchiveDir = oldRoot`，让 C/D 和运维知道两套根；
+- `migrate.mjs` 的默认值属于 P3，B 不改；如果 P3 要迁移，必须先让 B 的“A 只新根”与 legacy 回退规则同时成立。
 
-**A. `archiveWrite`（legacy 通道）与新名称分配**必须满足全部条件，否则在创建任何文件之前失败：
+迁移不做的理由：旧文件没有 `version`、没有排序、没有 `archive_id`，无法用新 wire 校验；rename 跨根/跨卷不保证原子；迁移会制造“DB path 与物理位置”的第二套真相。B 选择“旧文件原地只读”，把统一性留给 P3 的显式迁移工单。
 
-1. `path` 必须是**相对路径**，且等于 `archiveRelPath(name)`。
-2. `name` 必须满足：
-   - `/^[a-z0-9][a-z0-9._-]{0,120}$/`（小写字母、数字、点、下划线、连字符；首字符非点）；
-   - 不是 `.`、`..`；
-   - 不是 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`-`COM9`、`LPT1`-`LPT9`，含带扩展名的形式）；
-   - 不以点或空格结尾（Windows 会静默去掉）。
-3. `path.basename(name) === name`，不允许子目录。
-4. 最终绝对路径必须位于新根内：`path.relative(newRoot, abs)` 不以 `..` 开头且不是绝对路径。
-5. 旧根永远不是写目标；旧根文件只按 R1/R2 读（legacy 行）或作诊断（A 行），绝不写、不复制、不移动。
+### 2.4 名字、路径长度与保留名
 
-**B. `archiveWriteFile`（A 已持久化的行）**必须满足：
+新生成的 A 名字必须满足：
 
-1. `row.path === archiveRelPath(row.name)`，且是相对、单段、在新根内（§2.2 R2/R3）。
-2. `name` 不是 Windows 保留设备名、不以点/空格结尾、不是 `.`/`..`；否则 `ARCHIVE_FILE_NAME_INVALID`（这类名字在 Windows 上根本写不出来）。
-3. **允许大写**：A 的 `archivePrepare` 可以通过显式 `name` 产生大写名（`takenName` 只比较 raw name/path，不检查大小写）。B 若在这里拒绝，会把 A 已经持久化的意图卡死；因此 B 接受 A 已生成的大小写，并用 §2.6 第三层的“大小写归一目标预检”阻止它与既有行指向同一文件。目标已被占用时 `ARCHIVE_FILE_TARGET_EXISTS`，不覆盖。
-4. `Foo` 与 `foo` 在 B 内不会被静默改名或合并：目标不存在则按原名写；目标已存在（任何大小写变体）则冲突。
+- 单段，不含 `/`、`\`、`:`、NUL；
+- 不以 `.` 开头，不以 `.` 或空格结尾；
+- 不是 `.`/`..`；
+- 不是 Windows 保留名（`CON`、`PRN`、`AUX`、`NUL`、`COM1..9`、`LPT1..9`，大小写不敏感，含带扩展名形式）；
+- 长度：`newRoot + path` 的 UTF-16 长度 `< 240`，避免 Windows `MAX_PATH` 与临时后缀叠加超限；
+- 新名字只用小写 `[a-z0-9._-]`，首字符为字母或数字，总长 ≤ 121（`archiveRelPath` 允许更长，B 入口另收紧）。
 
-A 生成的 `arc-<8hex>-<16hex>`（`sqlite-kernel.mjs` 的 `newArchiveName`）天然满足 A 组 1-5。`archiveWrite` 的调用方若传大写名，B 选择**拒绝**（`ARCHIVE_FILE_NAME_INVALID`），而不是静默转小写：静默改名会让调用方持有的 name 与实际文件名不一致。
+A 已经持久化的 `prepared` 行可能带大写或更长的 path（`archivePrepare` 只调 `archiveRelPath`）。B 的规则：
 
-> A 的 prepare 侧缺口：`archivePrepare` 目前不校验大小写/保留名。B 在写时以冲突/错误收口，不能凭空修复已持久化的坏名字；建议 A 在后续提交把 `isSafeArchiveName` 前移到 prepare 输入校验。本设计不把它算作 B 的已完成项，列入 §11。
+- 对**已存在的 A 行**，只要 path 是单段、非保留、长度可接受、可解析到新根，就接受其大小写；不因大写拒绝已持久化意图；
+- 对**新生成**的 name（B 不生成 A name；仅 legacy `archiveWrite` 的新 name）强制小写；
+- 大写/小写映射到同一 Windows 文件时，按同一目标处理（§2.5）。
 
-### 2.4 旧文件读取兼容
+A 侧 `archivePrepare` 目前没有保留名/长度检查，这是 A 的已知缺口；B 不能用“拒绝大写”来掩盖它。B 对非法 A path 走确定性失败 `ARCHIVE_FILE_PATH_INVALID`/`ARCHIVE_FILE_NAME_RESERVED`，释放 claim，让 A 重试生成新 name；A 侧补校验另立工单。
 
-- 旧 `archiveWrite` 行：`path` 是绝对路径，可能位于 `<dbDir>/archives/`，也可能在别处；按 R1 原样读。
-- 旧 Adapter 行：`path` 是相对路径（`archiveFileName`，`store.mjs:94-102`），`archive_id` 为 NULL，按 R2 先新根，必要时旧根回退。
-- A 行（`archive_id` 非空）：相对 path **只读新根**；旧根有同名文件也不回退，报 `ARCHIVE_FILE_MISSING` 并给出 `legacyCandidate` 诊断。
-- 旧根目录不存在：不是错误；没有命中任何候选时才是 `ARCHIVE_FILE_MISSING`。
-- 新根缺失但旧根存在：只有 legacy 行读旧根，返回 `legacy: true`，**不迁移、不复制、不删除**；A 行不回退。
-- 旧文件损坏/缺失：按 §3.5/§7.5 返回明确错误；新根存在但损坏时**不**回退旧根。
-- `archiveInspect` 对 legacy 行返回 `legacy: true`（A 已有该字段），并显示实际命中的 `absPath` 与另一候选 `legacyCandidate`。
+### 2.5 不同 `archive_id` 指向同一目标文件的防护
 
-### 2.5 迁移决定：不迁移
+B 不加 schema 唯一索引，理由：
 
-**决定：B 不移动、不复制、不删除任何旧文件；旧根在 B 之后冻结为只读。**
+- `ux_archives_fp_path` 已保证同一 `fp` 内 path 唯一；跨 `fp` 的全局唯一索引会与 legacy 绝对 path、旧数据冲突；
+- A 的 path 由随机 name 生成，碰撞概率极低；
+- 真正的“同一文件”判定必须结合大小写折叠、旧根/绝对路径，单靠 SQLite 索引表达不了。
 
-理由：
+防护分三层：
 
-1. R5 硬约束 1/5：在确认新归档操作成功前不得覆盖旧归档，失败不得破坏此前已完成的归档。文件迁移本身就是一次“移动已完成归档”的高风险写操作。
-2. 文件移动与 SQLite 行更新无法原子；迁移需要自己的准备/校验/回滚状态机，不能塞进 B。
-3. 旧绝对路径行（R1）与旧相对路径行（R2 旧根回退）都可读，没有“不迁移就读不了”的问题；迁移只会制造新的崩溃窗口。
-4. `migrate.mjs` 的导入流程仍以 `archives` 为默认目录（`:79`），迁移策略必须和导入、verify（`:923`）一起设计，属于 P3。
+1. **路径分配**：A 生成新 name 时检查 `takenName`（`archivePrepare:471-473`）；B 不分配 A path；legacy 新 name 也必须 `takenName` 且目标不存在。
+2. **DB 约束**：`archives.name` 主键（`schema.sql:119`）、`ux_archives_fp_path (fp,path)`（`:137`）、`archive_items` 的 claim 唯一索引（`:150`）；它们阻止同一 `fp` 同 path、同一事件重复 claim，但不阻止跨 `fp` 同 path。
+3. **写事务内全表预检 `assertNoForeignTarget`**：
+   - 目标候选集：A 行 `[newRoot/path]`；legacy 相对 `[newRoot/path, oldRoot/path]`；legacy 绝对 `[path]`；
+   - 查询 `archives` 中所有 `path` 归一化后落在候选集的 row（跨所有 `fp`，含 failed 以便报告）；
+   - `status='failed'` 且没有任何 active claim 的 row 是**死行**：不参与 owner 判定，不阻止同 path 的新 attempt；其余 row 若 `archive_id` 与当前不同，或 `name` 不同，返回 `ARCHIVE_FILE_TARGET_OWNED`；
+   - 若目标文件已存在但没有任何 row，A 行返回 `ARCHIVE_FILE_ORPHAN`；legacy 只在 §4.5 的等价条件下收养；
+   - 预检与发布在同一个 gate 临界区，发布用 `link`/`O_EXCL` 的 no-clobber 兜底竞态。
 
-后果（必须写进运维说明）：
-
-- B 之后磁盘上会同时存在 `archive/`（新）和 `archives/`（旧），旧目录只增不减（因为不再写）。
-- 旧目录的退役、旧行的重写、`migrate.mjs` 的路径修复都不在 B；B 只保证“新根写对、旧根读对、绝不混写”。
-
-### 2.6 不同 `archive_id` 指向同一目标文件的防护
-
-这是 B 必须正面回答的问题。分三层：
-
-**第一层：路径分配规则（根本）**
-
-- 新行的 `path = archiveRelPath(name)`，而 `name` 是 `archives.name` 主键（`schema.sql:119`）。对 B 分配的名字（小写）而言，同一新根下 `name ↔ path` 是单射：同 path 必同 name，同 name 必同 path。
-- 但**相对 path 有“新根/旧根”两个候选**（§2.2 R2）：两个不同 name 的行可能一个在新根、一个在旧根，拥有相同相对 path 字符串；DB 的 `(fp,path)` 唯一索引拦不住跨根/跨形态。B 在写事务内把“候选路径集合有交集”一律视为目标冲突，绝不因为“根不同”就认为安全。
-- A 的显式 `name` 可能大写，Windows 大小写变体因此**不能保证在 prepare 阶段被阻止**；B 在写事务内按归一化路径比较，把“同一文件、两个名字”变成 `ARCHIVE_FILE_TARGET_EXISTS`，绝不覆盖。要把它前移为止损点，需要 A 的 prepare 侧校验（§11）。
-- `A` 的 `archivePrepare` 本来就用 `takenName` 同时检查 `archives.name` 和 `(fp, path)`（`sqlite-kernel.mjs` 的 `takenName`），新规则不破坏它。
-
-**第二层：数据库唯一约束（已有的）**
-
-- `archives.name PRIMARY KEY`（`schema.sql:119`）阻止同名两行。
-- `ux_archives_fp_path ON archives(fp, path)`（`schema.sql:137`）阻止同一 `fp` 下同 raw path 两行。
-- `ux_archive_items_claim`（`schema.sql:150`）阻止同一事件被两个未完成任务 claim。
-- `ux_archives_fp_archive_id`（`init.mjs:226-253` 的迁移创建）阻止同一 `fp` 下同一 `archive_id` 有两个非 failed 行。
-
-**第三层：写事务内的目标预检（补 DB 约束覆盖不到的部分）**
-
-`assertNoForeignTarget(fp, name, targetPaths)` 在 `BEGIN IMMEDIATE` 内执行；`targetPaths` 由调用方按行类型给出：**A 行的 `archiveWriteFile` 只查新根 `[newAbs]`**（旧根同名文件只作 `legacyCandidate` 诊断，不参与收养/冲突）；**`archiveWrite` 的新名称查 `[newAbs, legacyAbs]`**（legacy 通道不复活旧根孤儿）；绝对 path 只有自身：
-
-1. 查询**所有 `fp`** 的 `archives` 行（不只当前 `fp`；文件系统是共享的）；
-2. 对每行按 §2.2 解析出候选路径集合（绝对行 1 个；相对行 2 个），做 Windows 大小写归一；
-3. 若存在 `name <> 当前 name` 且**候选集合有交集** → `ARCHIVE_FILE_TARGET_EXISTS`，`info.conflictName/conflictStatus/conflictPath`；跨根同名 path 也按冲突处理，不做“根不同就放行”的推断；
-4. 若存在同名但候选集合无交集 → `ARCHIVE_NAME_TAKEN`（主键本应阻止，预检只做防御）；
-5. 若目标文件已存在但没有对应 DB 行（孤儿/外来文件），按 §3.4 的“可收养/冲突”规则处理，不直接覆盖。
-
-为什么第三层必须存在：
-
-- `(fp, path)` 只比较 raw string。一个 legacy 绝对行 `C:\...\archive\foo.json` 和一个新相对行 `foo.json` 在字符串上不同，但解析到同一个文件；DB 唯一索引允许两者共存。
-- 不同 `fp` 的两行可以共享同一 path string（`(fp, path)` 唯一索引不覆盖跨 `fp`），但文件系统只有一个目标。
-- 大小写变体在 raw string 上不同，在 NTFS 上相同。
-
-**是否新增唯一索引：B 不新增。**
-
-- 对 `path` 直接建唯一索引会阻止不同 `fp` 共用字符串，与现有多账号假设冲突，且无法处理绝对/相对两种形态。
-- 对 `lower(path)` 建表达式唯一索引只覆盖 ASCII 大小写，不覆盖“绝对 vs 相对解析到同一文件”，也不能在不回填历史数据的情况下安全上线。
-- 真正可靠的 DB 级约束需要一个“规范化目标路径”列（例如 `path_key`）加回填 + 唯一索引；这是 schema 变更，牵动 A/C/D 与历史数据，应作为独立迁移评审。B 用“写事务内全表预检 + 主键/现有唯一索引 + no-clobber 发布”达到同等效果；非协作进程（手工改文件/手工插行）不在保证范围，但仍受 no-clobber 的最后一道保护。
-
-### 2.7 `meta()` 的修正
-
-`sqlite-kernel.mjs:594` 的 `meta()` 改为：
-
-- `archiveDir`: `archiveRootFor(dbPath)`（新根，真实写入根）；
-- `legacyArchiveDir`: `<dbDir>/archives`（旧根，只读）；
-- `dir`、`db`、`fp` 不变。
-
-这是有意的行为变更：`whale/tests/archive-a.test.mjs:949` 的旧断言必须由 B 的测试更新。A 的验收提交本身不改。
+残余风险：两个不同 `fp` 的 A 行恰好生成相同相对 path，且预检与发布之间没有 DB row 插入；`link` 只会让一个成功，另一个得到 `EEXIST` 并走冲突。该风险被记录，不用 schema 索引换兼容性；若用户要求绝对禁止，见 §11 Q6。
 
 ## 3. 状态机
 
-### 3.1 状态与职责边界
+### 3.1 状态与职责
 
-schema 的状态集合是 `prepared / file_written / indexed / completed / failed`（`schema.sql:121`）。B 只新增一条边：
-
-```
-prepared --(B: archiveWriteFile)--> file_written --(C)--> indexed --(D)--> completed
-   |
-   +--(B: 确定性源失败)--> failed
-```
-
-| 状态 | 谁创建 | B 能做什么 | C 能做什么 | D 能做什么 |
-| --- | --- | --- | --- | --- |
-| `prepared` | A | 读清单、写文件、推进到 `file_written`；确定性失败置 `failed` | 不应处理（等 B） | 不应处理 |
-| `file_written` | B | 幂等校验（文件存在且 digest 一致则返回成功）；不重写、不推进 | 读文件、建 `archive_events`、推进到 `indexed` | 不应处理 |
-| `indexed` | C | 只读校验/修复缺失文件（§7），不改状态 | 幂等返回 | 读文件+索引、删热区、推进到 `completed` |
-| `completed` | D | 跳过，不碰文件 | 跳过 | 幂等返回 |
-| `failed` | A 重试/B 确定性失败 | 跳过（A 负责重试） | 跳过 | 跳过 |
-
-不变式（来自 `schema.sql:112-117`，B 必须继续满足）：
-
-1. 只有 `completed` 才允许热区事件已删除；
-2. 删除热区与置 `completed` 同一事务（D）；
-3. `failed` 绝不删除热区；
-4. `prepared` 创建时固定 `archive_items`，之后不可修改（B 不改清单）；
-5. `path` 在 prepared 时生成、`NOT NULL`、`(fp,path)` 唯一，重试不得覆盖旧文件。
-
-B 额外坚持：
-
-6. `file_written` 之前，`archives.digest` 必须为 `NULL`；B 是唯一写 `digest` 的阶段。
-7. B 不修改 `indexed_count`、`completed_at`、`from_at`、`to_at`；
-8. B 不写 `archive_events`；
-9. B 不删除任何 `events` 行。
-
-### 3.2 `prepared → file_written` 的精确转换条件
-
-`archiveWriteFile(archiveId)` 只有在下列条件**全部**成立时才允许 `UPDATE ... SET status = 'file_written'`：
-
-| 条件 | 检查方式 | 失败 code |
+| 状态 | 谁推进 | B 的行为 |
 | --- | --- | --- |
-| C1 行存在且属于当前 `fp` | `SELECT ... WHERE fp = ? AND archive_id = ?`；无行 → `ARCHIVE_NOT_FOUND`；只有 failed 行 → `ARCHIVE_FILE_BAD_STATUS` | `ARCHIVE_NOT_FOUND` / `ARCHIVE_FILE_BAD_STATUS` |
-| C2 行状态是 `prepared` | `row.status === 'prepared'` | `ARCHIVE_FILE_BAD_STATUS` |
-| C3 `row.digest IS NULL` | 防御：prepared 不应有 digest | `ARCHIVE_FILE_STATE_CONFLICT` |
-| C4 `archive_id` 非空且等于输入 | 规范化后比较；为空即 legacy 行 | `ARCHIVE_FILE_BAD_INPUT` / `ARCHIVE_FILE_LEGACY_UNSUPPORTED` |
-| C5 `row.path === archiveRelPath(row.name)` 且是合法相对单段路径 | §2.3 的校验 | `ARCHIVE_FILE_PATH_INVALID` |
-| C6 清单非空且条目 `fp` 全部等于 `row.fp` | `SELECT * FROM archive_items WHERE archive_name = ? AND active = 1` | `ARCHIVE_FILE_STATE_CONFLICT` |
-| C7 `expected_count === COUNT(items)` | 计数 | `ARCHIVE_FILE_STATE_CONFLICT` |
-| C8 `ids_digest === idsDigest(items.event_id)` | 复用 `hash.mjs:117-119` | `ARCHIVE_FILE_STATE_CONFLICT` |
-| C9 清单中每个 `event_hash` 非空且是 64 位 hex | 格式检查 | `ARCHIVE_FILE_STATE_CONFLICT` |
-| C10 热区存在每个 id，且 `resolveEventHash(row)` 等于 `item.event_hash` | 逐条 | `ARCHIVE_SOURCE_MISSING` / `ARCHIVE_SOURCE_CHANGED` |
-| C11 目标路径上没有“不可收养”的既有文件/目录/符号链接 | §3.4 | `ARCHIVE_FILE_TARGET_EXISTS` |
-| C12 发布后重读的文件满足 §5.6 全部校验 | 重读 | `ARCHIVE_FILE_VERIFY_FAILED` |
-| C13 条件 UPDATE 影响行数为 1 | `changes === 1` | `ARCHIVE_FILE_STATE_CONFLICT` |
+| `prepared` | A | B 唯一可写的源状态；成功推进 `file_written`；确定性失败推进 `failed` |
+| `file_written` | B | B 的终点；重复调用只读幂等；repair 只验证，不再推进 |
+| `indexed` | C | B 只读；重复调用返回当前状态，不修改 |
+| `completed` | D | B 只读；重复调用返回当前状态，不修改 |
+| `failed` | B（确定性失败） | 终态；B 返回 `ARCHIVE_FILE_FAILED`；C/D 跳过；A 可重试新 attempt |
 
-任何一条不成立，都不得写 `file_written`，也不得写 `digest`。C10 的确定性失败（源缺失/源变化）是唯一允许把行置 `failed` 的分支（§3.4）。
+不变量：
 
-### 3.3 主流程（B 新增）
+1. `prepared` 行在 B 成功前 `digest IS NULL`、`count IS NULL`、`indexed_count = 0`；`archive_items.active = 1`。
+2. `file_written` 行 `digest` 非空、`count = expected_count`、`ids_digest` 非空；`active` 仍为 1（C/D 完成后才释放）。
+3. B 绝不写 `archive_events`、绝不删 `events`、绝不改 `indexed_count`。
+4. `failed` 行 `active = 0`，`error` 非空；不删除任何文件。
+5. 同一 `archive_id` 的非 failed 行至多一条；多条即 `ARCHIVE_FILE_ID_AMBIGUOUS`。
 
-所有步骤在同一个 `BEGIN IMMEDIATE` 写事务 T1 内，除非明确标注“T2”。
+### 3.2 B 的精确转换条件
 
-1. **输入与 gate**：校验 `archiveId` 非空字符串；`assertNotPoisoned()`；`gate.acquire(deadline)`（A 的进程内串行化）。
-2. **T1 BEGIN**：`begin(deadline, 'archive-file')`。拿不到写锁 → 现有 `MEMORY_DB_BUSY`，`info.stage = 'archive-file'`，未创建任何文件。
-3. **读行**：按 C1/C2/C3 判断。`completed/indexed/file_written` 走幂等分支（§3.4），不进入写文件流程；`archive_id` 为空（legacy 行）→ `ARCHIVE_FILE_LEGACY_UNSUPPORTED`，B 主入口不接受 legacy 行。
-4. **路径校验**：C4/C5 + §2.3。
-5. **读清单与不变量**：C6-C9；`items` 按 `event_id` 排序，供后续集合比较。
-6. **目标预检**：§2.6 第三层（A 行只查新根 `[newAbs]`；旧根不参与收养/冲突）+ §3.4 的“已存在文件”判定（只看新根）。
-7. **读源事件**：`SELECT * FROM events WHERE fp = ? AND id = ?` 逐条；C10。此时仍在 T1 内，源不会被其它写事务改动。
-8. **编码 payload**：`{version: 1, events: [...]}`，事件按 `(at ASC, id ASC)` 排序；字段投影见 §3.6；`JSON.stringify(payload) + '\n'`；UTF-8；算 `intendedDigest`。
-9. **写临时文件**：§5.2；`fsync` 文件；关闭。
-10. **发布**：§5.3；no-clobber。失败按 §3.4 分支。
-11. **重读最终文件并验证**：§5.6；任何不一致 → `ARCHIVE_FILE_VERIFY_FAILED`，不更新 DB。
-12. **条件 UPDATE**：
-    ```
-    UPDATE archives
-       SET status = 'file_written', digest = ?, count = ?, error = NULL, updated_at = ?
-     WHERE name = ? AND fp = ? AND archive_id = ? AND status = 'prepared'
-    ```
-    `changes !== 1` → C13 分支。
-13. **T1 COMMIT**：`commitOrUnknownDetailed('archive-file', archiveId)`；未知走 §3.4 的 COMMIT 分支。
-14. **清理**：删除临时文件（best effort；失败只记 warning，不影响成功）。
-15. **返回**：§8.5。
+`prepared → file_written` 必须同时满足：
 
-事务边界说明：B 把“读清单、读源、写文件、发布、重读、UPDATE、COMMIT”放在同一个 `BEGIN IMMEDIATE` 内，目的是让 SQLite 写锁成为**跨进程**的归档文件发布互斥量。协作进程要么在 T1 外等锁，要么看到已提交的 `file_written`；不会出现两个进程同时处于“已发布未记账”的窗口。代价是文件 I/O 期间持有写锁；这是 B 明确接受并在 §11 提请裁决的取舍。
+- C1：`archives` 中存在唯一非 failed 行，`archive_id` 匹配（`archive_id IS NULL` 直接 `ARCHIVE_FILE_NOT_A_TASK`），`status='prepared'`；
+- C2：`archives.path` 非空、合法、解析到新根（A 行不得绝对/逃逸）；名字不是保留名；长度可接受；
+- C3：`archive_items` 清单非空，`COUNT(*) = expected_count`，`event_id` 无重复，`event_hash` 全部非空；
+- C4：逐条从 `events` 读源事件存在，`resolveEventHash` 与 `archive_items.event_hash` 一致；`at` 合法；
+- C5：本 name 的 `archive_items.active=1` 且 claim 属于本 name；没有其它 active claim（`ux_archive_items_claim` 的自然结果；A 已保证，B 复核）；
+- C6：目标路径不存在，或存在且属于同一 `archive_id` 且内容等价（幂等/收养）；不存在冲突文件；
+- C7：payload 可规范化为 `newWire`；`eventHash`/`idsDigest` 可计算；无 `CANONICAL_JSON_INVALID`；
+- C8：临时文件创建、写入、`fsync` 成功；发布 no-clobber 成功；
+- C9：发布后重读字节 digest = 预期 digest；JSON 可解析；`version=1`；条数 = `expected_count`；id 集合 = 清单；逐条 `eventHash` 一致；`ids_digest` 一致；
+- C10：条件 `UPDATE ... WHERE status='prepared' AND digest IS NULL` 的 `changes = 1`；
+- C11：`COMMIT` 成功，或 COMMIT 未知后 `reconcileArchiveFile` 返回 `committed` 且 digest/count/ids 全等；
+- C12：临时文件/占位清理完成（清理失败不回滚已提交状态，只记录 cleanup 错误）。
 
-### 3.4 失败、重试、已存在文件、digest 不匹配、COMMIT 未知
+任一条件失败按 §3.4/§3.5 分类，不得把“文件写了但 DB 没提交”当成成功。
 
-| 场景 | 判定 | 动作 | 结果 |
+### 3.3 正常路径的阶段划分
+
+B 的 `archiveWriteFile` 分三段，锁边界见 §5.6：
+
+**阶段 A：只读预检（gate 内，短）**
+
+- 获取 `ConnectionGate`（deadline）；
+- `BEGIN`（deferred read）或直接查询；读取 row、`archive_items`、`expected_count`、`ids_digest`、`path`；
+- 校验 C1/C2/C3；
+- 读取源事件（C4）；构建 payload 的内存模型；
+- 结束只读事务，释放 gate。
+
+**阶段 B：编码与临时文件（gate 外）**
+
+- 规范化 payload（`newWire`）、算 `digest`、`ids_digest`；
+- 在 `newRoot` 同目录创建唯一临时文件（`O_EXCL`），写入、`fsync`、关闭；
+- 任何失败：删除自己的临时文件；暂时性错误保留 prepared；不碰最终文件。
+
+**阶段 C：发布 + DB（gate 内，短；持有 `BEGIN IMMEDIATE`）**
+
+- 重新获取 gate；`BEGIN IMMEDIATE`；
+- 重新读取 row，确认仍是 `prepared`；重跑 `assertNoForeignTarget`（防止阶段 A 之后有人插入）；
+- 检查目标：
+  - 不存在 → 发布；
+  - 存在且同一 `archive_id` 且内容等价 → 幂等/收养，不覆盖；
+  - 存在但不同 → 确定性失败或冲突；
+- 发布（`link`/`O_EXCL` 直接创建）→ 重读最终文件校验（C9）；
+- 条件 UPDATE（C10）写 `status='file_written'`、`digest`、`count`、`updated_at`；
+- `COMMIT`；COMMIT 未知走 `reconcileArchiveFile`；
+- 释放 gate 后清理临时文件。
+
+阶段 C 内不做 `fsync` 大写入；发布只是 link/短写。直接 `O_EXCL` 最终文件写入的 fallback 在阶段 B 完成写入与 `fsync`，阶段 C 只重读/推进；崩溃会留下部分最终文件，见 §5.4。
+
+T3（C10）`changes=0` 时必须逐项归因，不得笼统成功/失败：
+
+| 重读结果 | 返回 | 文件/DB 动作 |
+| --- | --- | --- |
+| 行不存在（被外部删除） | `ARCHIVE_NOT_FOUND` | 不删文件；不猜测；记录 `DB_UPDATE_CONFLICT` |
+| `status='prepared'` 且 name 已变/不匹配 | `ARCHIVE_FILE_DB_UPDATE_CONFLICT` | 回滚；文件保留；不 failed |
+| `status='file_written'` 且 digest/count/ids 全等 | 幂等 `already:true` | COMMIT 当前事务；不重写 |
+| `status='file_written'` 但 digest/count/ids 不等 | `ARCHIVE_FILE_RECONCILE_MISMATCH` | 回滚；不覆盖、不 failed |
+| `status='indexed'/'completed'` 且 digest/count/ids 全等 | 幂等返回当前状态 | 不降级；不重写 |
+| `status='indexed'/'completed'` 但字段不等 | `ARCHIVE_FILE_RECONCILE_MISMATCH` | 回滚；不 failed |
+| `status='failed'` | `ARCHIVE_FILE_FAILED` | 不推进；文件保留 |
+| 连接已中毒/无法重读 | `ARCHIVE_FILE_TXN_UNKNOWN` 或 `ARCHIVE_FILE_RECONCILE_UNAVAILABLE` | 不在同一连接重试；交给调用方重新打开/reconcile |
+
+T3 `changes=1` 但 `COMMIT` 抛错/超时，一律按 COMMIT UNKNOWN 走 `reconcileArchiveFile`；不得因为 UPDATE 成功就返回成功。
+
+### 3.4 确定性失败与暂时性失败
+
+**只有确定性失败可以 `prepared → failed`。** 判定必须在发布最终文件之前完成，或在“目标文件属于别人、我们没发布任何东西”的情况下完成。已经由本 attempt 发布最终文件后，任何 DB 失败都**不得**置 failed；保留 prepared + 文件，走收养/对账/repair。
+
+| 类别 | 条件 | 动作 | 错误码 |
 | --- | --- | --- | --- |
-| 行已是 `file_written`/`indexed`/`completed`，新根文件存在且 digest/count 与行一致 | 幂等 | 不写文件、不改 DB，直接返回 | `{ already: true, status }` |
-| 行已是 `file_written`/`indexed`/`completed`，文件缺失，或字节 digest/count 与行不一致 | 状态与磁盘不一致 | 不改状态、不覆盖；`ARCHIVE_FILE_MISSING` / `ARCHIVE_DIGEST_MISMATCH` / `ARCHIVE_FILE_VERIFY_FAILED`；交给 `repairArchives` | 错误，`safeToRetry: false` |
-| 行是 `failed` | 终态 | `ARCHIVE_FILE_BAD_STATUS` | 错误 |
-| 目标文件已存在、可解析、且与清单完全一致（digest、count、ids、逐条 hash） | 上次崩溃留下的合法文件 | **收养**：不重写；UPDATE 到 `file_written`（digest 用重算值） | 成功，`adopted: true` |
-| 目标文件已存在但不是普通文件（目录/符号链接/设备） | 不可收养 | `ARCHIVE_FILE_TARGET_EXISTS`，`info.targetKind` | 错误；不删除 |
-| 目标文件已存在、是普通文件但与清单不一致 | 可能是外来文件/篡改 | `ARCHIVE_FILE_TARGET_EXISTS`（`info.existingDigest/existingCount`）；**不覆盖、不删除** | 错误；保留 prepared |
-| 目标不存在，临时文件创建/写入/`fsync` 失败 | 本地 I/O | 删除本次临时文件（best effort）；回滚 T1 | `ARCHIVE_TEMP_FAILED`；prepared 不变 |
-| 发布时 `EEXIST`（竞态/外来写入） | 另一个发布者先到 | 重读目标：与本次 intended 一致 → 删临时、收养/继续；不一致 → `ARCHIVE_FILE_TARGET_EXISTS`，删临时 | 成功收养或冲突 |
-| 发布 `EPERM/EBUSY/EACCES` 重试后仍失败 | Windows 占用/权限 | 保留临时文件；回滚 T1 | `ARCHIVE_PUBLISH_FAILED`；prepared 不变；`tempPath` 可观测 |
-| 发布后重读 digest/条数/清单不一致 | 发布后文件被改/写坏 | 若本次是 `link` 新建且可证明是我们创建的 → 删除本次文件（或隔离，见 §5.7）；否则不碰 | `ARCHIVE_FILE_VERIFY_FAILED`；prepared 不变 |
-| 源事件缺失 | 清单与热区不一致 | 回滚 T1；T2：`status='failed', error=...`、`archive_items.active=0` 同一事务 | `ARCHIVE_SOURCE_MISSING`；`failed`；热区事件不动 |
-| 源事件 hash 与清单不符 | 事件在 A 之后被改写 | 同上 | `ARCHIVE_SOURCE_CHANGED`；`failed`；`changedIds` |
-| 清单不变量失败（C6-C9） | DB 损坏/手工改行 | 回滚；不置 failed | `ARCHIVE_FILE_STATE_CONFLICT`；prepared 保留 |
-| 条件 UPDATE `changes = 0` | 并发状态推进/行被改 | 回滚 T1；新事务重读：若已 `file_written` 且 digest 一致 → 幂等成功；否则冲突 | `ARCHIVE_FILE_STATE_CONFLICT` 或成功 |
-| COMMIT 返回未知 | `commitOrUnknownDetailed` 无法确认 | 见下方专用流程 | `ARCHIVE_FILE_COMMIT_UNKNOWN` 或成功 |
+| 确定性 | 目标存在且内容不等价（不同 archive_id 或同 id 不同内容） | 不覆盖；同事务 failed + active=0 | `ARCHIVE_FILE_TARGET_EXISTS` / `ARCHIVE_FILE_TARGET_OWNED` |
+| 确定性 | 目标存在但没有任何 DB 行（A 行的孤儿） | 不覆盖、不收养；同事务 failed + active=0 | `ARCHIVE_FILE_ORPHAN` |
+| 确定性 | 目标是非普通文件（目录、symlink、reparse、设备） | 不碰；failed + active=0 | `ARCHIVE_FILE_TARGET_NOT_REGULAR` |
+| 确定性 | path 逃逸、绝对、NUL、非法段、保留名、超长 | 不写；failed + active=0 | `ARCHIVE_FILE_PATH_INVALID` / `ARCHIVE_FILE_NAME_RESERVED` / `ARCHIVE_FILE_PATH_TOO_LONG` |
+| 确定性 | 清单/源事件不可恢复：事件缺失、hash 不符、`at` 非法、payload 不可规范化 | 不写；failed + active=0 | `ARCHIVE_FILE_SOURCE_INVALID` / `ARCHIVE_FILE_WIRE_INVALID` |
+| 确定性 | 无任何可用 no-clobber 发布原语（`link` 与 `O_EXCL` 都不可用） | 不写；failed + active=0 | `ARCHIVE_FILE_PUBLISH_UNSUPPORTED` |
+| 暂时性 | gate 超时、SQLite busy、锁等待 | 保留 prepared | `ARCHIVE_FILE_LOCK_TIMEOUT` / `ARCHIVE_FILE_DB_BUSY` |
+| 暂时性 | `EPERM`/`EACCES`/`EBUSY`/`EAGAIN` 文件占用、共享冲突 | 保留 prepared | `ARCHIVE_FILE_BUSY` |
+| 暂时性 | `EIO`/`ENOSPC`/`EDQUOT`/超时 | 保留 prepared | `ARCHIVE_FILE_IO` / `ARCHIVE_FILE_IO_TIMEOUT` |
+| 暂时性 | 发布后校验失败（自己的文件坏了/不可读） | 不删文件；保留 prepared；报冲突，由 repair 判损坏 | `ARCHIVE_FILE_VERIFY_FAILED` |
+| 未知 | COMMIT 未知、连接中毒、对账不可用 | 保留 prepared 或按对账结果；绝不 failed | `ARCHIVE_FILE_TXN_UNKNOWN` / `ARCHIVE_FILE_RECONCILE_UNAVAILABLE` |
 
-**A 行只有一个写目标（新根）**：`prepared` 的收养、`file_written` 的幂等校验都只读新根；旧根有同名文件也不收养（`legacyCandidate` 仅诊断）。只有 legacy 行（`archive_id IS NULL`）的 `archiveRead`/`archiveWrite` 才走旧根回退；`archiveWriteFile` 的返回永远没有 `legacyPath: true`。这样 C 继续按新根读，不会因为 B 收养了旧根文件而读不到。
+“不可恢复发布失败”只指**没有安全 no-clobber 原语**且无法完成发布；`ENOSPC`、`EIO`、文件占用都算暂时性，不能借 failed 逃避重试。
 
-**COMMIT 未知的专用流程**（B 新增）：
+### 3.5 失败事务与 failed 身份
 
-1. 不删除已发布的合法文件；它可能是已提交状态，也可能是未提交的孤儿。
-2. 用只读连接重读 `archives`（最多 3 次，间隔退避）：
-   - `status = 'file_written'|'indexed'|'completed'` 且 `row.digest === fileDigest` → 成功；
-   - `status = 'prepared'` 且目标文件通过 §5.6 校验 → UPDATE 实际未提交，文件是合法的“未记账发布”；在**新事务 T3** 里重做条件 UPDATE（同一 `digest`），成功则成功；T3 再未知 → 返回未知，`safeToRetry: true`；
-   - 行不存在/被改成别的状态 → 返回 `ARCHIVE_FILE_STATE_CONFLICT`，不删文件；
-   - 读不到 DB → `ARCHIVE_FILE_COMMIT_UNKNOWN`，`reconcile: 'unknown'`，`filePublished: true`，`safeToRetry: true`。
-3. 任何情况下都不得用“删除文件”来猜测回滚。
+`markPreparedFailed` 必须在一个 `BEGIN IMMEDIATE` 里：
 
-**为什么允许 T3 重做 UPDATE**：文件已经按清单验证过，UPDATE 是单调的 `prepared → file_written`，且带 `status = 'prepared'` 条件；重复执行不会产生第二行、不会改变已推进状态。这与 A 对 `prepare` 的“未知不重放”不同，因为 A 的重放会插入清单行，而 B 的重放只更新同一行到同一目标状态。
+1. 按 `archive_id` 读唯一非 failed 行；若已是 failed，幂等返回；
+2. 要求 `status='prepared'`；若已 `file_written/indexed/completed`，不得降级，返回 `ARCHIVE_FILE_BAD_STATUS`；
+3. 要求本 attempt **没有发布过最终文件**；若目标存在且是本 attempt 发布/收养的合法文件，禁止 failed（返回冲突/走收养）；
+4. `UPDATE archives SET status='failed', error=?, updated_at=? WHERE name=? AND status='prepared'`；
+5. `UPDATE archive_items SET active=0 WHERE archive_name=?`；
+6. 同一事务 `COMMIT`；COMMIT 未知用 `reconcileFailedArchive`（只认 `status='failed'` 且 active 行数为 0），不认 prepared 为成功。
 
-### 3.5 错误目录（code / stage / info）
+`reconcileFailedArchive` 只读：`failed + active=0` → `failed`；`prepared`（含 active=1）→ `prepared`，调用方重做失败事务；行不存在 → `absent`；failed 但 active>0 或字段异常 → `mismatch`；读失败/连接中毒 → `unavailable`。它绝不把 prepared 当 failed，也不删除任何行/文件。
 
-B 使用内核的 `KernelError` 形状（`code`、`message`、`info`），并新增 `info.op = 'archive-file'`。`stage` 是稳定字符串，测试可以断言。
-
-| code | stage | 触发条件 | 可观测 `info`（至少包含） | DB/文件效果 |
-| --- | --- | --- | --- | --- |
-| `ARCHIVE_FILE_BAD_INPUT` | `input` | `archiveId` 缺失/非字符串/空 | `archiveId` | 无 |
-| `ARCHIVE_NOT_FOUND` | `state` | 当前 `fp` 找不到该 `archive_id` 的非 failed 行 | `archiveId`, `fp` | 无 |
-| `ARCHIVE_FILE_BAD_STATUS` | `state` | 行是 `failed` 或非法状态 | `status`, `archiveId`, `name` | 无 |
-| `ARCHIVE_FILE_LEGACY_UNSUPPORTED` | `state` | `archive_id` 为空（legacy 行）被误送进 B 主入口 | `name`, `status` | 无 |
-| `ARCHIVE_FILE_PATH_INVALID` | `path` | 绝对路径、多段、转义、超长、NUL、非字符串 | `path`, `absPath`, `reason` | 无 |
-| `ARCHIVE_PATH_ESCAPE` | `path` | 相对路径解析后逃出新根 | `path`, `root`, `resolved` | 无 |
-| `ARCHIVE_FILE_NAME_INVALID` | `path` | `archiveWrite` 调用方传大写/保留名/尾点空格/非法字符；`archiveWriteFile` 仅对保留名/尾点空格/非法字符报此错（A 已持久化的大写按 §2.3 接受） | `name`, `reason` | 无 |
-| `ARCHIVE_FILE_STATE_CONFLICT` | `state` | C3/C6-C9/C13 失败、行被并发改 | `status`, `expected`, `actual` | 无（已发布文件按 §5.7） |
-| `ARCHIVE_SOURCE_MISSING` | `source` | 清单 id 在热区不存在 | `missingIds`, `count` | T2 置 `failed`，`active=0` |
-| `ARCHIVE_SOURCE_CHANGED` | `source` | 热区 `resolveEventHash` ≠ `item.event_hash` | `changedIds`, `expectedHash`, `actualHash` | T2 置 `failed`，`active=0` |
-| `ARCHIVE_SOURCE_COUNT_MISMATCH` | `source` | 热区条数/清单条数不一致 | `expectedCount`, `actualCount` | 同 `SOURCE_MISSING` |
-| `ARCHIVE_ENCODE_FAILED` | `encode` | payload 无法 JSON 序列化/含非法值 | `causeCode`, `eventId` | prepared；无文件 |
-| `ARCHIVE_TEMP_FAILED` | `temp` | `open('wx')`/write/fsync/close 失败 | `tempPath`, `causeCode` | prepared；临时文件可能残留 |
-| `ARCHIVE_PUBLISH_FAILED` | `publish` | link/占位+rename 重试后失败 | `tempPath`, `absPath`, `causeCode`, `partialFinal` | prepared；可能留占位/临时 |
-| `ARCHIVE_FILE_TARGET_EXISTS` | `publish` | 目标已存在且不可收养 | `absPath`, `existingDigest`, `existingCount`, `conflictName`, `conflictStatus` | prepared；目标原样 |
-| `ARCHIVE_FILE_VERIFY_FAILED` | `verify` | 重读 digest/条数/ids/逐条 hash/JSON 失败 | `absPath`, `expectedDigest`, `actualDigest`, `expectedCount`, `actualCount`, `badIds` | prepared；本次新建文件按 §5.7 清理 |
-| `ARCHIVE_FILE_MISSING` | `verify` | 幂等分支发现应存在文件不存在 | `absPath`, `status`, `digest` | 无 |
-| `ARCHIVE_DIGEST_MISMATCH` | `read`/`verify` | 读到的文件 digest 与行不符 | `absPath`, `expectedDigest`, `actualDigest` | 无 |
-| `ARCHIVE_FILE_COMMIT_UNKNOWN` | `commit` | COMMIT 结果未知且重读无法判定 | `archiveId`, `filePublished`, `fileDigest`, `reconcile`, `safeToRetry` | 文件保留；DB 可能是 prepared/file_written |
-| `ARCHIVE_FILE_CLEANUP_FAILED` | `cleanup` | 临时文件删除失败 | `tempPath`, `causeCode` | 成功结果 + `warning` |
-| `MEMORY_DB_BUSY`（现有） | `archive-file` / `archive` | 写锁在 deadline/busy_timeout 内未拿到 | 现有字段 + `op` | 无文件 |
-
-约定：
-
-- 所有错误都带 `archiveId`、`name`、`op`（如已知）；文件相关错误带 `absPath`；临时文件相关带 `tempPath`。
-- `causeCode` 保留底层 `err.code`（`EPERM`、`EBUSY`、`EEXIST`、`ENOSPC` 等），不把底层错误吞成字符串。
-- 不允许把 `ARCHIVE_FILE_TARGET_EXISTS` 伪装成“幂等成功”；只有内容与清单完全一致才允许收养。
-
-### 3.6 归档文件 payload 契约（B 新增，C/D 需要确认）
-
-B 写出的文件内容：
+`error` 持久化格式（schema 只有 `error TEXT`）：
 
 ```
-{"version":1,"events":[ ... ]}
+<CODE>: <short message> [stage=<stage>; causeCode=<cause>; info=<compact json>]
 ```
 
-- 末尾一个 `\n`（与 `life-archive.mjs:67` 的 `atomicWriteJson`、`sqlite-kernel.mjs:363` 的现有格式一致）。
-- 事件顺序：`(at ASC, id ASC)`；同一输入必须产生逐字节相同的文件（决定 digest 可复现）。
-- 每个事件只投影以下字段：
-  `id`、`fp`、`seq`、`at`、`kind`、`text`、`title`、`dedupeKey`、`data`。
-  - `dedupeKey` 用 camelCase（与 `hash.mjs:83` 的 `event.dedupeKey ?? event.dedupe_key` 兼容）；
-  - `data` 保持数据库中的原始字符串（不二次 parse 再序列化），避免改变字节；
-  - **不写 `hash` 字段**：文件里的 hash 由验证方按 `eventHash` 重算，避免“文件自称 hash”造成信任混淆。
-- 不写 `name`、`archive_id`、`fp` 以外的归档元数据：元数据以 DB 为准；文件只保存事件载荷。
-- 与 `store.verifyAgainstManifest`（`store.mjs:453-472`）兼容：它读 `payload.events`，逐条 `resolveEventHash`；上述字段满足 `eventHash` 的输入契约（`hash.mjs:74-87`）。
+`return` 的 `info` 同时包含 `{ archiveId, name, path, stage, causeCode, errcode, existingDigest, expectedDigest, count, idsDigest, status }`；不写事件正文，避免泄漏。
 
-如果 C/D 需要额外元数据（例如 `archive_id` 写进文件），必须在本设计批准前提出；B 不擅自加字段。
+failed 身份规则：
 
-## 4. TA-9：同名重试
+- failed 行**保留**：不删 archives、不删 archive_items、不删任何文件（本 attempt 没有自己的文件）；
+- `archive_id` 不是唯一身份：显式重试可以复用同一 `archive_id` 产生新 name/path；不带显式 id 的重试因 `archivePrepare:423` 排除 failed 会生成新 `archive_id`；
+- B 定位“当前 attempt”只看**非 failed** 行；同一 `archive_id` 的非 failed 行必须恰好一条，否则 `ARCHIVE_FILE_ID_AMBIGUOUS`；
+- failed 的 path 仍占用 `ux_archives_fp_path`，所以新 attempt 必须生成新 name/path；旧 failed path 不会被复用；
+- A 指纹恢复必须继续排除 failed，避免再次命中死行；这是 A 已实现的行为，B 依赖它并在测试中锁定；
+- C/D 查询必须排除 failed；B 不负责 C/D 的实现，但把“不得接手 failed”写成边界；
+- failed 行不自动 GC；保留用于审计/重试诊断。是否需要 TTL 见 §11 Q2。
+
+### 3.6 错误契约
+
+所有 B 错误都是 `KernelError`（或 store 层等价错误），带 `code`、`stage`、`info`：
+
+| code | stage | 何时 | 可观测 info |
+| --- | --- | --- | --- |
+| `ARCHIVE_NOT_FOUND` | `locate` | 没有该 `archive_id` 的任何行 | `archiveId` |
+| `ARCHIVE_FILE_NOT_A_TASK` | `locate` | 命中的是 legacy 行（`archive_id IS NULL`），B 不推进 | `name`, `archiveId` |
+| `ARCHIVE_FILE_ID_AMBIGUOUS` | `locate` | 同一 `archive_id` 多条非 failed 行 | `archiveId`, `names` |
+| `ARCHIVE_FILE_BAD_STATUS` | `locate` | 当前状态不允许 B 推进，且不是可幂等返回的 file_written+ | `archiveId`, `status` |
+| `ARCHIVE_FILE_FAILED` | `locate` | 只有 failed 行 | `archiveId`, `error` |
+| `ARCHIVE_FILE_PATH_INVALID` | `path` | 绝对/逃逸/NUL/非法段 | `path`, `reason` |
+| `ARCHIVE_FILE_NAME_RESERVED` | `path` | Windows 保留名 | `path`, `name` |
+| `ARCHIVE_FILE_PATH_TOO_LONG` | `path` | 绝对路径超限 | `path`, `length` |
+| `ARCHIVE_FILE_TARGET_NOT_REGULAR` | `target` | 目录/symlink/reparse/设备 | `path`, `kind` |
+| `ARCHIVE_FILE_TARGET_OWNED` | `target` | 目标被其它 archive_id/name 的 row 占用 | `path`, `ownerArchiveId`, `ownerName` |
+| `ARCHIVE_FILE_TARGET_EXISTS` | `target` | 文件存在但内容不等价 | `path`, `existingDigest` |
+| `ARCHIVE_FILE_ORPHAN` | `target` | 文件存在但无 DB 行（A 行） | `path`, `digest` |
+| `ARCHIVE_FILE_PATH_CHANGED` | `locate` | 已有 row 的 `path` 与按 name 推导的预期 path 不一致（防篡改/旧格式） | `name`, `dbPath`, `expectedPath` |
+| `ARCHIVE_FILE_MISSING` | `read`/`verify` | DB 行期望文件但最终文件缺失 | `name`, `path`, `status` |
+| `ARCHIVE_FILE_PARTIAL` | `verify` | 最终文件是部分/截断/结构不完整（非完整 wire） | `path`, `size`, `reason` |
+| `ARCHIVE_FILE_EXISTING_UNREADABLE` | `target` | 目标已存在但无法读/解析，不能判断等价 | `path`, `causeCode` |
+| `ARCHIVE_FILE_TARGET_ABSENT` | `publish` | 发布原语报告目标不存在/已被移除，不能收养 | `path` |
+| `ARCHIVE_NOT_READY` | `read` | `prepared` 行不允许读 payload | `archiveId`, `status` |
+| `ARCHIVE_NAME_TAKEN` | `legacy` | legacy 同名已 completed 但文件内容不等价 | `name`, `path` |
+| `ARCHIVE_EVENT_ALREADY_ARCHIVED` | `legacy` | `archive_events` 中事件 id 已归其它 archive_name | `eventId`, `ownerName` |
+| `ARCHIVE_EVENT_DUPLICATE` | `legacy` | `archive_events` 中同一 id 重复（数据异常） | `eventId`, `count` |
+| `ARCHIVE_EVENT_CLAIMED` | `legacy` | `archive_items.active=1` 的 claim 被其它 name 持有 | `eventId`, `ownerName` |
+| `ARCHIVE_FILE_SOURCE_INVALID` | `manifest` | 源事件缺失/hash 不符/at 非法/清单不一致 | `eventId`, `expectedHash`, `actualHash` |
+| `ARCHIVE_FILE_WIRE_INVALID` | `encode` | canonicalJson / newWire 失败 | `causeCode` |
+| `ARCHIVE_FILE_BUSY` | `publish` | 文件占用/共享冲突 | `path`, `errcode` |
+| `ARCHIVE_FILE_IO` | `temp`/`publish` | EIO/ENOSPC/EDQUOT | `path`, `errcode` |
+| `ARCHIVE_FILE_IO_TIMEOUT` | `temp`/`fsync` | 文件阶段超时 | `phase`, `elapsedMs` |
+| `ARCHIVE_FILE_LOCK_TIMEOUT` | `gate` | gate 等待超时 | `elapsedMs` |
+| `ARCHIVE_FILE_DB_BUSY` | `db` | `BEGIN IMMEDIATE` busy | `elapsedMs` |
+| `ARCHIVE_FILE_PUBLISH_TIMEOUT` | `publish` | link/O_EXCL 超时 | `path` |
+| `ARCHIVE_FILE_PUBLISH_UNSUPPORTED` | `publish` | 无安全 no-clobber 原语 | `path`, `errcode` |
+| `ARCHIVE_FILE_VERIFY_FAILED` | `verify` | 发布后重读 digest/条数/清单不符 | `path`, `expectedDigest`, `actualDigest` |
+| `ARCHIVE_FILE_DB_UPDATE_CONFLICT` | `db` | T3 `changes=0` 且无法解释 | `archiveId`, `status` |
+| `ARCHIVE_FILE_RECONCILE_MISMATCH` | `reconcile` | DB 状态/digest/count/ids 不一致 | `status`, `expectedDigest`, `actualDigest` |
+| `ARCHIVE_FILE_RECONCILE_UNAVAILABLE` | `reconcile` | 连接中毒/读失败 | `causeCode` |
+| `ARCHIVE_FILE_TXN_UNKNOWN` | `commit` | COMMIT 未知且对账不能确认 | `outcome`, `reconcileState` |
+| `ARCHIVE_FILE_FAILED_MARK_FAILED` | `failed` | 置 failed 的事务失败 | `causeCode` |
+
+### 3.7 `file_written` 与 C/D 的边界
+
+- B 成功返回 `{ status:'file_written', digest, count, idsDigest, path, name, archiveId, already:false }`。
+- B 不设置 `indexed_count`、`completed_at`，不插入 `archive_events`，不删除 `events`，不释放 `archive_items.active`（正常路径）。
+- C 读到 `file_written` 后才能建索引；C 必须重新验文件 digest，不得信任 B 的返回值。
+- D 只能在 `indexed` 后删热区并置 completed，且删除与 completed 同一事务（schema 注释 `schema.sql:110-117`）。
+- B 的 `file_written` 不是“归档完成”；对用户/调度器只暴露 `file_written`，不得宣称 completed。
+- `archiveRead` 对 `prepared` 返回 `ARCHIVE_NOT_READY`，不读 digest；对 `file_written+` 才读文件校验。A 的测试 `TB-20` 必须按此修正。
+
+## 4. TA-9：同名/同 path 重试
 
 ### 4.1 当前 `archiveWrite` 为什么会覆盖旧文件
 
-顺序（`sqlite-kernel.mjs:355-393`）：
+代码事实（`sqlite-kernel.mjs:355-393`）：
 
-1. `file = path.join(archiveDir, name + '.json')`（`:362`）；
-2. `fs.writeFileSync(file, JSON.stringify(payload) + '\n')`（`:363`）——**直接截断/覆盖最终文件**；
-3. 计算新文件 digest（`:364`）；
-4. `begin(deadline, 'archive')`（`:367`）；
-5. `INSERT INTO archives(...)`（`:369-371`）：如果同名行已存在，`archives.name` 主键或 `(fp,path)` 唯一约束失败；
-6. catch `rollbackQuiet()`（`:388`），但**不回滚文件**。
+1. `:358` 获取 gate；
+2. `:362` 拼接 `archiveDir/name.json`；
+3. `:363` **无条件** `fs.writeFileSync(file, ...)`，不检查文件是否存在；同名旧文件在这里被覆盖；
+4. `:367` 才 `BEGIN IMMEDIATE`；
+5. `:369-371` `INSERT INTO archives(name, ...)`；若同名 row 已存在，主键冲突，事务回滚；
+6. 回滚只回滚 DB，**不回滚已经在第 3 步覆盖的文件**，所以旧归档文件已经变成新内容，而 DB 可能仍指向旧 digest/row；
+7. 若旧 row 不存在但文件存在，DB 插入成功，旧文件内容被新内容替换且无备份；
+8. `:377-380` 还用 `INSERT OR REPLACE` 抢 `archive_items`/`archive_events` 的归属，进一步放大 TA-9 的破坏面。
 
-于是第二次 `archiveWrite('a1', 不同 payload)` 的结果是：
+结论：当前 `archiveWrite` 的“同名”不是幂等，而是“先覆盖文件、再让 DB 冲突/成功”的破坏性写。
 
-- 旧文件已被新字节覆盖；
-- DB 回滚，旧 `completed` 行的 `digest` 仍是旧值；
-- `archiveRead('a1')` 读到新字节，digest 与行不符 → `ARCHIVE_DIGEST_MISMATCH`；
-- 旧归档不可恢复。
+### 4.2 新语义（A 行，`archiveWriteFile`）
 
-即使第二次 payload 完全相同，也只是“碰巧字节相同”；`mtime`/inode 已被改写，且这个成功依赖覆盖而不是拒绝。
+B 不使用 name 猜身份；输入是 `archiveId`，name/path 来自该行。目标已存在时按身份判定：
 
-现有测试只证明了“第二次调用抛 UNIQUE”，没有证明旧文件仍可读、digest 不变（`kernel-init-contract.test.mjs:197-203`）；A 验收把 TA-9 移交给 B 是准确的。
-
-### 4.2 新语义：同名同内容幂等，同名异内容冲突
-
-**决定：`archiveWrite(name, payload)` 是 create-only + 内容幂等，不是 upsert。**
-
-| 已存在的 `archives` 行 | 新 payload | 结果 |
+| 情形 | 判定 | 动作/返回 |
 | --- | --- | --- |
-| 无 | 任意 | 创建新归档（走安全发布） |
-| `completed`，`row.digest === newDigest`、`row.count === events.length`，候选路径命中同一物理文件，**且现有文件字节 digest 等于 `row.digest`** | 与旧文件逐字节相同 | **幂等成功**：返回旧 `{file, digest, count}`，`idempotent: true`；只读文件验证，**不重写文件** |
-| `completed`，digest/count 相同，但行路径是旧绝对路径，或相对 path 只在旧根命中，文件字节 digest 等于 `row.digest` | 与旧文件逐字节相同 | **幂等成功 + `legacyPath: true`**：返回旧 `file`（旧路径），不写新根、不迁移；调用方按返回值识别旧位置 |
-| `completed`，digest 或 count 不同 | 不同内容 | **`ARCHIVE_NAME_TAKEN`**：不创建临时文件、不碰旧文件；`info.existingDigest/newDigest/existingCount` |
-| `completed`，digest/count 相同但文件缺失或字节 digest ≠ `row.digest` | — | 不改行、不覆盖；`ARCHIVE_FILE_MISSING` / `ARCHIVE_DIGEST_MISMATCH`，交 `repairArchives` |
-| `prepared`/`file_written`/`indexed`（未完成） | 任意 | **`ARCHIVE_NAME_TAKEN`**：不碰旧行/旧文件；避免与 A/B/C/D 竞争 |
-| `failed` | 任意 | `ARCHIVE_NAME_TAKEN`（name 仍被主键占用；A 的重试走 `archivePrepare`，不是 `archiveWrite`） |
-| 无行但目标文件存在 | 与目标字节相同 | 内容收养：继续插入（上次崩溃的孤儿） |
-| 无行但目标文件存在 | 字节不同 | `ARCHIVE_FILE_TARGET_EXISTS`；不覆盖 |
+| 同一 `archive_id`，同一归一化 path，文件内容与本次 `newWire` 等价 | 幂等 | 不写文件；若 DB 是 `prepared` 且文件合法 → 收养并 T3；若 `file_written+` → 返回 `already:true` |
+| 同一 `archive_id`，同一 path，文件内容不等价 | 冲突 | 不覆盖；`ARCHIVE_FILE_TARGET_EXISTS`；若 DB 是 prepared，确定性 failed + active=0 |
+| 同一 `archive_id`，不同 path | 非法状态 | `ARCHIVE_FILE_PATH_CHANGED`（`ARCHIVE_FILE_BAD_STATUS` 子类）；不改文件 |
+| 不同 `archive_id`，同一 path，内容相同或不同 | 冲突 | 不共享文件；`ARCHIVE_FILE_TARGET_OWNED`/`ARCHIVE_FILE_TARGET_EXISTS`；prepared 可 failed；绝不收养 |
+| 目标存在但没有任何 DB 行 | A 行冲突 | `ARCHIVE_FILE_ORPHAN`；不覆盖、不收养；prepared 可 failed |
+| 目标存在，DB 行是 failed | 冲突 | failed 行不拥有文件；A 行不覆盖；报冲突 |
 
-注意：相对 path 的旧行即使 `path` 字符串与本次新 `relPath` 相同，只要实际命中旧根，就返回 `legacyPath: true`；B 不因为“字符串一样”就假设文件在新根。
+“内容等价”对 A 行使用 **`newWire` 字节 digest + 结构校验**：因为 A 行本来就是 B/C 的 new wire；逐条 `eventHash`、条数、id 集合、`ids_digest` 都要一致。对 legacy 行使用 §4.3 的 `legacyWire`/内容等价，不混用。
 
-为什么不是“同名总是幂等”：
+### 4.3 两套 wire 契约
 
-- 同名不同 payload 若被当成 upsert，会违反 R5 硬约束 1/5，并让 `completed` 行的 digest 失效；
-- 若总是拒绝（包括相同 payload），则失去 R5 硬约束 4 要求的明确重试语义；内容相同应可安全重试。
+| 契约 | 生成者 | 字节定义 | digest 用途 |
+| --- | --- | --- | --- |
+| `newWire` | B `archiveWriteFile` | `{version:1, events:[...]}` 按 `(at,id)` 排序、字段投影固定、`JSON.stringify` 后加 `\n` | A 行文件 digest、B 重读校验、C 验证 |
+| `legacyWire` | legacy `archiveWrite` | 调用者传入的 `payload` 原样 `JSON.stringify(payload) + '\n'`；无 version、无排序、无投影 | legacy 文件 digest；只用于 legacy 通道 |
 
-为什么用“内容”而不是“调用次数”区分：
+legacy 幂等**不得**把旧文件按 `newWire` 重编码后比字节；也**不得**用 `legacyWire` 重新序列化新 payload 后把 key 顺序差异当内容差异。判定顺序：
 
-- 文件系统没有可靠的调用身份；内容 digest 是唯一可验证的身份；
-- `archive_id` 属于 A 的新流程，legacy `archiveWrite` 没有 `archive_id`，不能要求调用方提供。
+1. 读旧文件字节，解析 JSON；
+2. 若解析失败 → `ARCHIVE_FILE_EXISTING_UNREADABLE`（不覆盖）；
+3. 取旧 `events` 数组；要求 `Array.isArray`；
+4. `count` 相等；
+5. 排序后的 id 集合相等（`idsDigest` 相等）；
+6. 逐 id，`eventHash(oldEvent) === eventHash(newEvent)`；
+7. 旧文件若带顶层 `version`，legacy 通道**忽略**它（旧 wire 本来没有）；若旧文件带 `version:1` 且是 A 的 newWire，legacy 不把它当 legacy 幂等，按“orphan/foreign”处理；
+8. 全部相等 → 内容等价；任一不等 → 冲突。
 
-### 4.3 新 `archiveWrite` 算法（设计，不写代码）
+`TB-09` 必须按此改：构造“同一批事件、不同 key 顺序/不同顶层字段”的 legacy payload，旧文件字节与新 `legacyWire` 不同，但内容等价 → 必须幂等成功，不得 `ARCHIVE_NAME_TAKEN`；再构造“同 id 不同 text” → 冲突。
 
-在 `BEGIN IMMEDIATE` 内：
+### 4.4 旧 `archiveWrite` 兼容策略
 
-1. 校验 `payload.events` 是数组；`name` 先做“非空字符串”基础校验（**不**先做大写/保留名拒绝，否则旧的大写 name 行无法被幂等命中）；
-2. 按 raw `name` 查行：
-   - 有行 → 按 §4.2 处理幂等/冲突（幂等判定按 §2.2：legacy 行读新根后旧根，A 行只读新根；读现有文件并验字节 digest，不能只看 `row.digest`）；**旧行即使 name 大写也走这条只读分支**；
-   - 无行 → 进入新名称校验（§2.3），计算 `relPath = archiveRelPath(name)`、`newAbs = path.resolve(newRoot, relPath)`、`legacyAbs = path.resolve(legacyRoot, relPath)`；**不要**再手工拼 `${name}.json`，否则 `name` 本身以 `.json` 结尾时会产生 `a.json.json` 与 `a.json` 两个身份（`init.mjs:115-121`）；
-3. 新名称才做目标预检：`assertNoForeignTarget(fp, name, [newAbs, legacyAbs])`；
-4. 目标文件存在但无行：
-   - **新根**目标存在：读字节；与本次 `JSON.stringify(payload)+'\n'` 逐字节比较；相同 → `adoptedExisting = true`；不同 → `ARCHIVE_FILE_TARGET_EXISTS`；
-   - **只有旧根**存在、新根缺失：`ARCHIVE_FILE_TARGET_EXISTS`（`info.legacyCandidate`）；`archiveWrite` 是 legacy 通道，不跨根收养旧孤儿，避免把已删除/来源不明的旧文件复活；
-5. 若未收养：写临时文件 → no-clobber 发布（§5）；
-6. 重读验证（digest、条数；legacy payload 不要求 `version`/事件字段形状，因为它是调用方自定义对象）；
-7. 在 T1 内写 `archives`：
-   - `INSERT ... status='prepared'`，`path = relPath`（相对），`archive_id = NULL`；
-   - `INSERT archive_items`，`event_hash = eventHash(ev)`（**修正 I-9**）；
-   - `UPDATE status='file_written', digest, count`；
-   - `INSERT OR REPLACE archive_events`（保持旧兼容行为）；
-   - `UPDATE status='indexed'`；
-   - `UPDATE status='completed', count, completed_at`；
-8. COMMIT；失败按 §4.4。
+`archiveWrite(name, payload)` 是 legacy 一次性通道，语义独立于 B 的 A 行状态机：
 
-注意：`archiveWrite` 的 `archive_events` 与 `completed` 是 legacy 一次性通道，B 保留其“直接完成”的语义（不改成 C/D 两段）；新 A 流程绝不走 `archiveWrite`。
+| 情形 | 行为 |
+| --- | --- |
+| 无 row、无文件 | 写 `legacyWire` 到新根（no-clobber）；同一事务插 `archives`（prepared→file_written→indexed→completed）、`archive_items active=1`、`archive_events`；完成时 `active=0`；返回 `{status:'completed'}` |
+| 无 row、文件存在且是 `legacyWire`、内容等价 | 一次性收养：同一事务插所有表、`active=0`、置 completed；不重写文件；返回 `{adopted:true, status:'completed'}` |
+| 无 row、文件存在但内容不等价 | `ARCHIVE_FILE_ORPHAN`/`ARCHIVE_NAME_TAKEN`；不覆盖、不删除、不收养 |
+| 有 legacy completed row、文件等价 | 幂等成功；确保 `active=0`；不重写 |
+| 有 legacy completed row、文件不等价 | `ARCHIVE_NAME_TAKEN`；不覆盖 |
+| 有 prepared/file_written/indexed row | `ARCHIVE_NAME_TAKEN`；不推进、不覆盖；legacy 不接管 A/B 状态机 |
+| 有 A 行（archive_id 非空）同名 | `ARCHIVE_NAME_TAKEN`；legacy 不碰 A 行 |
+| 文件写成功、DB 事务失败 | legacy 可删除**本次新建**的最终文件（确认 inode/字节是本次的，且无 DB row）；A 行路径不删 |
+| 文件写成功、DB COMMIT 未知 | 用 legacy 对账：只认 `completed` + digest/count，或“无 row + 文件等价”收养；不得把 prepared 当 completed |
+| 硬杀在文件后、DB 前 | 留下无 row 的孤儿最终文件；下次同内容可收养；不同内容报冲突；不自动删除 |
 
-### 4.4 失败与补偿
+legacy 额外规则：
 
-| 失败点 | 文件状态 | 动作 |
-| --- | --- | --- |
-| 预检冲突/幂等 | 未碰文件 | 直接返回/抛错 |
-| 临时写失败 | 临时可能残留 | 回滚；删除临时（best effort）；旧文件不动 |
-| 发布失败 | 最终可能已有他人文件 | 回滚；删除本次临时；旧文件不动 |
-| DB 写入失败（已发布，`createdFinal=true`，仅 legacy `archiveWrite` 无行） | 本次新建的最终文件 | 回滚；**删除本次新建文件**（补偿，因为无 DB 行指向它）；删除失败则报 `ARCHIVE_FILE_CLEANUP_FAILED` 并保留孤儿 |
-| DB 写入失败（已发布，`adoptedExisting=true`） | 文件在本次之前就存在 | **不删除**；回滚；报错 |
-| COMMIT 未知（legacy `archiveWrite`） | 文件合法 | 重读：行存在且 `completed`/digest 一致 → 成功；能确定事务未提交且 `createdFinal` → 删除并报未知；**无法确定 → 保留文件**，报 `ARCHIVE_FILE_COMMIT_UNKNOWN` |
+- **显式 gate**：`gate.acquire(deadline, 'archive-write')`；不得绕过；超时 `ARCHIVE_FILE_LOCK_TIMEOUT`。
+- **完成释放 claim**：`UPDATE archive_items SET active=0 WHERE archive_name=?` 必须在 completed 同一事务；幂等路径也要释放历史泄漏。
+- **`archive_events` 普通 INSERT**：插入前查 `SELECT archive_name FROM archive_events WHERE id=?`；若存在且不同 name → `ARCHIVE_EVENT_ALREADY_ARCHIVED`，回滚；若同 name → `ARCHIVE_EVENT_DUPLICATE`；禁止 `INSERT OR REPLACE`。
+- **item hash 用 `eventHash`**：不再用 `sha256(JSON.stringify(ev))`；旧文件内容等价按 `eventHash` 比较。
+- **路径**：legacy 相对 path 写新根；绝对 path 不新写；旧文件只读；不迁移。
+- **失败补偿**：仅当文件由**本次调用**以 `O_EXCL`/`link` 创建、且尚未产生任何 DB row 时，可在返回错误前删除自己的文件；崩溃留下的孤儿一律按 §4.5，不自动删。
 
-`createdFinal` 只能由本次 `link` 成功或本次 `open('wx')` 预留证明；`EEXIST` 后收养不能标记为 `createdFinal`。
+### 4.5 旧文件存在但无 DB 行的孤儿协议
 
-**与 §5.7 的边界**：`archiveWriteFile` 始终有 `prepared` 行，DB 失败时文件是“未记账发布”，**保留**给下一次收养；上表“删除本次新建文件”只适用于 legacy `archiveWrite`（它没有 `archive_id`，没有行能收养孤儿）。两者不矛盾：是否保留取决于“是否存在一个可收养的 DB 行”。
+孤儿来源：旧 `archiveWrite` 在 `writeFileSync` 后、`COMMIT` 前被 hard kill（`:362-367`），或旧进程在 DB 回滚后文件未删。
 
-### 4.5 旧 `archiveWrite` 兼容策略（明确列出破坏点）
+B 的协议：
 
-保留：
-
-- 函数签名 `archiveWrite(name, payload)`；
-- 返回 `{ file, digest, count }`（新增 `idempotent`/`adopted` 是增量字段）；
-- 写 `archive_events`、直接 `completed` 的 legacy 语义；
-- 旧行（绝对路径）仍可被 `archiveRead`/`archiveInspect` 读。
-
-有意改变（必须在 B 的测试与发布说明中列明）：
-
-1. 新文件写到 `<dbDir>/archive/`，不再是 `<dbDir>/archives/`；`file` 返回值随之变化；`name` 以 `.json` 结尾时只保留一个 `.json`（以 `archiveRelPath` 为准，不再手工追加）。
-2. 同名第二次调用不再抛 `UNIQUE constraint failed`；相同内容返回成功，不同内容抛 `ARCHIVE_NAME_TAKEN`。
-3. 外部持锁时，`archiveWrite` 在写文件**之前**就 `begin`，失败不会留下最终文件（`kernel-init-contract.test.mjs:306-312` 的孤儿断言必须反转）。
-4. `archive_items.event_hash` 改为规范化 `eventHash`，不再是 `sha256(JSON.stringify(ev))`（I-9）；这让 legacy 行能被 `verifyAgainstManifest` 复核，但如果旧代码依赖旧 hash 值，需要一次性重算/接受旧行不可复核（旧行仍可读，因为 read 用文件 digest，不用 item hash）。
-5. `meta().archiveDir` 变为新根（§2.7）。
-
-兼容旧大写 name：旧行已存在时，`archiveWrite` 只按 `row.path` 做只读幂等/冲突判定，不再用新名称规则拒绝；只有**创建新行**传大写 name 才 `ARCHIVE_FILE_NAME_INVALID`。这样旧归档仍可被同名重试命中，而不会因为升级后校验变严而失去幂等入口。
-
-不改变：
-
-- 不把 `archiveWrite` 改成需要 `archive_id`；
-- 不把 legacy 行纳入 A 的 `archivePrepare` 重试逻辑；
-- 不迁移旧根文件。
+1. **不自动删除**任何孤儿最终文件；无法证明它不属于用户/旧进程。
+2. A 行 `archiveWriteFile`：目标存在但无 row → `ARCHIVE_FILE_ORPHAN`，不收养；prepared 可 failed（确定性），文件保留。A 的重试会生成新 name，不碰旧文件。
+3. legacy `archiveWrite`：仅当文件是 `legacyWire`（无 `version`）且内容与本次 payload 等价、且所有事件未被其它 active claim 时，允许一次性收养；否则 `ARCHIVE_FILE_ORPHAN`。
+4. `repairArchives`：只报告 `orphan`，不删除、不收养；legacy 只读。
+5. 运维需要清理时，必须显式指定路径并先备份；B 不提供自动 GC。
 
 ## 5. 文件发布协议
 
-### 5.1 总体顺序
+### 5.1 临时文件
 
-```
-校验 → T1 BEGIN → 预检/收养判定 → 读源 → 编码 → 临时文件+fsync
-     → no-clobber 发布 → 重读最终文件+验证 → 条件 UPDATE → COMMIT
-```
+- 根准备：B 在阶段 B（gate 外）先 `fs.mkdirSync(newRoot, { recursive: true })`；`archivePrepare` 不创建新根（`init.mjs:104-106` 只是路径函数，内核 `:98-99` 创建的是旧根）。创建失败按 `ARCHIVE_FILE_IO`/`ARCHIVE_FILE_BUSY` 处理，不创建旧根。
+- 位置：最终文件同目录（同卷，保证 link/O_EXCL 不跨卷）；`newRoot` 下。
+- 名字：`.<finalBase>.tmp.<pid>.<nonce>`；`nonce` 为 `crypto.randomBytes(8).toString('hex')`；总长度受 §2.4 约束。
+- 打开：`fs.openSync(temp, 'wx', 0o600)`；`wx` = `O_CREAT|O_EXCL|O_WRONLY`；已存在则换 nonce 重试（最多 3 次），不覆盖别人的临时文件。
+- 写入：循环 `writeSync` 直到全部字节；处理 `EINTR`；短写继续。
+- `fsync`：对文件 fd `fs.fsyncSync`；失败按暂时性 `ARCHIVE_FILE_IO` 处理；关闭 fd。
+- 临时文件不暴露给 C/D；C/D 只读 `file_written+`。
+- 清理：发布成功后 `unlink(temp)`；失败时只删自己的 temp；不删无法识别归属的 temp。
 
-**文件先于 DB 状态**，DB `COMMIT` 是唯一提交点。原因见 §5.7。
+### 5.2 no-clobber 发布
 
-### 5.2 临时文件
+主路径（POSIX 与支持 hard link 的 Windows/NTFS）：
 
-- 位置：与最终文件**同一目录**（保证同一文件系统/卷，`link` 与 `rename` 不会 `EXDEV`）。
-- 命名：`.<finalBasename>.tmp.<owner>.<nonce>`，其中 `owner` 是 `archiveId`（legacy `archiveWrite` 用 `name`），例如 `.arc-1a2b3c4d-5e6f7a8b9c0d.json.tmp.arcid-....a1b2c3`。
-  - 前缀 `.` 降低被普通目录扫描误读的概率；
-  - `archiveId` 用于 repair 关联；
-  - `nonce` 每次尝试随机（`crypto.randomBytes(8).toString('hex')`），避免两个进程/两次重试撞名。
-- 路径长度预检必须同时覆盖最终路径和临时路径：临时名比最终名多约 40 字符，只检查最终路径会在 Windows MAX_PATH 上先失败于临时文件。两者都 `< 240`，否则 `ARCHIVE_FILE_PATH_INVALID`。
-- 打开：`fs.openSync(tmp, 'wx', 0o600)`（`O_CREAT|O_EXCL|O_WRONLY`）。`EEXIST` 时换 nonce 重试，最多 5 次；仍失败 → `ARCHIVE_TEMP_FAILED`。
-- 写入：循环 `fs.writeSync` 直到全部字节；任何短写都继续，不假设一次写完。
-- 持久化：`fs.fsyncSync(fd)`；关闭 fd。**fsync 必须在发布前完成**，否则崩溃可能留下“目录项存在但内容为空”的最终文件。
-- 临时文件不 `rename` 到最终名（除非 fallback 的占位方案，§5.3）。
+1. `fs.linkSync(temp, final)`；
+2. 成功：临时与最终是同一 inode；`unlink(temp)`；最终文件已存在完整字节；
+3. `EEXIST`：目标已存在，走 §4.2 的目标判定；不覆盖；
+4. `EPERM`/`EACCES`/`EBUSY`：文件占用/权限；暂时性 `ARCHIVE_FILE_BUSY`；保留 prepared；
+5. `ENOTSUP`/`EMLINK`/`EOPNOTSUPP`：该文件系统不支持 hard link，走 fallback；
+6. `EXDEV`：不应发生（同目录）；若发生，视为配置错误 `ARCHIVE_FILE_PUBLISH_UNSUPPORTED`；
+7. 成功后对目录 `fsync` 做 best-effort（Windows 不支持目录 fsync 时忽略，不把成功变失败）。
 
-### 5.3 no-clobber 发布
+Fallback（无 hard link）：
 
-**主路径：硬链接（link）**
+1. **不使用 rename 覆盖最终路径**；
+2. 在阶段 B（gate 外）用 `fs.openSync(final, 'wx', 0o600)` 直接创建最终文件；`wx` 保证 no-clobber；
+3. 写入、`fsync`、关闭；失败时**不删**已出现的最终文件（可能是部分字节），返回 `ARCHIVE_FILE_IO`/`VERIFY_FAILED`，由 repair 判 partial/conflict；
+4. 阶段 C 重读/校验；若崩溃在写入中，最终文件可能是部分字节；DB 仍是 prepared；repair 报 `ARCHIVE_FILE_PARTIAL`/`VERIFY_FAILED`，不覆盖；
+5. 这是有意的取舍：no-clobber 优先于“最终文件永不部分可见”；C/D 不会读 prepared，外部读者可能看到 partial，文档明确此风险。
 
-1. `fs.linkSync(tmp, final)`。
-   - 成功：最终名与临时名指向同一 inode；内容已 fsync；`final` 从出现的第一刻就是完整内容。
-   - `EEXIST`：目标已存在 → 进入“已存在判定”（§3.4），不覆盖。
-   - `EPERM`/`EACCES`/`EBUSY`/`ENOTSUP`/`EMLINK`/`EXDEV`：进入 fallback。
-2. 成功后 `fs.unlinkSync(tmp)`（best effort）。失败只记 `tempLeftover`，不影响成功；repair 可清理。
-3. 目录 fsync（best effort，§5.8）。
+**为什么不能直接 rename 覆盖：**
 
-为什么 `link` 是主路径：
+- Windows `MoveFileEx`/`rename` 的覆盖语义、共享锁、杀毒/索引器占用都不可靠；`rename` 覆盖已存在目标不是“只覆盖自己的占位”的 OS 保证；
+- 即使先 `O_EXCL` 创建占位，另一个进程仍可能在 rename 前删除/替换占位；lstat/inode 校验与 rename 之间仍有 TOCTOU；
+- 覆盖一旦发生，旧归档文件不可恢复，违反 R5“已完成归档不可破坏”；
+- 所以 B 只用 `link`（内核原子 no-clobber）或 `O_EXCL` 直接创建；两者都不覆盖已有文件。
 
-- `link(2)` 在目标存在时返回 `EEXIST`，是**原子 no-clobber**；
-- 链接与临时文件同目录，保证同卷；
-- 链接成功后最终文件立即可见且内容完整，不存在“半写最终文件”窗口。
+### 5.3 Windows 错误矩阵
 
-**Fallback：O_EXCL 占位 + rename 覆盖自己的占位**
+| 错误 | 含义 | 分类 | 动作 |
+| --- | --- | --- | --- |
+| `EEXIST` | 目标/临时已存在 | 目标冲突或换 nonce | 目标走 §4.2；临时换 nonce |
+| `EPERM` | 共享冲突/权限/重解析点 | 暂时性（共享）或确定性（reparse） | 先 `lstat`；reparse → `TARGET_NOT_REGULAR`；否则 `BUSY` |
+| `EACCES` | 权限/只读 | 暂时性 | `BUSY`，保留 prepared |
+| `EBUSY` | 文件被占用 | 暂时性 | `BUSY` |
+| `ENOTSUP`/`EMLINK` | 不支持 hard link | fallback | 直接 `O_EXCL` 最终文件 |
+| `EXDEV` | 跨卷 | 配置错误 | `PUBLISH_UNSUPPORTED` |
+| `ENAMETOOLONG` | 路径超长 | 确定性 | `PATH_TOO_LONG` |
+| `EISDIR`/`ENOTDIR` | 目标是目录/路径段错误 | 确定性 | `TARGET_NOT_REGULAR`/`PATH_INVALID` |
+| `EIO`/`ENOSPC`/`EDQUOT` | I/O/空间 | 暂时性 | `IO`，保留 prepared |
 
-仅在 `link` 因文件系统/权限不支持时使用：
+Windows 的 `TerminateProcess` 不会给进程清理机会；临时文件、部分最终文件、打开句柄都由 OS 释放。B 的重启协议必须假设这些残留存在（§6）。
 
-1. `fd = fs.openSync(final, 'wx', 0o600)`：
-   - `EEXIST` → 目标已存在，走“已存在判定”，**绝不**继续；
-   - 其他错误 → 重试/失败。
-2. `fs.closeSync(fd)`：现在 `final` 是一个由本进程独占创建的**空占位**；其他协作进程看到它存在，不会写。
-3. `fs.renameSync(tmp, final)`：
-   - 这一步确实会替换目标；但目标是我们刚用 `O_EXCL` 创建的空占位，不是旧归档、不是别人的文件；
-   - 崩溃窗口：占位存在、rename 未完成 → 最终文件可能是 0 字节；repair 用“占位 + 同 archiveId 的临时文件”识别并隔离（§7）。
-4. 成功后临时文件已不存在（rename 消费）；目录 fsync best effort。
+### 5.4 发布后重读与验证
 
-如果 `rename` 返回 `EPERM`/`EBUSY`（Windows 杀软/索引器占用）：有界重试（50/100/200ms，最多 3 次）；仍失败 → `ARCHIVE_PUBLISH_FAILED`，`info.partialFinal = true`，保留占位与临时，交给 repair。
+发布成功后，B 必须在阶段 C 内重读最终文件（不是临时文件）：
 
-### 5.4 为什么不能直接 rename 覆盖
+1. `lstat` 是普通文件，大小 = 预期字节数（可选但推荐）；
+2. 读全量 `Buffer`，`fileDigest(bytes)` = 预期 `digest`；
+3. UTF-8 解码 + `JSON.parse`；解析失败 → `ARCHIVE_FILE_VERIFY_FAILED`；
+4. `version === 1`；`events` 是数组；条数 = `expected_count`；
+5. 排序后的 id 集合 = `archive_items` 的 id 集合；无重复/缺失/多余；
+6. 逐条 `eventHash(event) === archive_items.event_hash`；
+7. `idsDigest(ids) === archives.ids_digest`；
+8. 可选：`from_at`/`to_at` 与事件 min/max 一致（B 不从 DB 改这两个字段，A 已写）。
 
-- POSIX `rename(2)`：目标存在时**静默替换**。
-- Windows：Node/libuv 的 `fs.rename` 使用 `MoveFileExW` 且带 `MOVEFILE_REPLACE_EXISTING` 语义，目标存在时同样替换。
-- “先 `existsSync(final)` 再 `rename`”是 TOCTOU：两个重试都可能通过检查，后一个覆盖前一个；这正是 TA-9 的根因。
-- `rename` 在 Windows 上还可能因目标被打开而 `EPERM/EBUSY`，不能假设“原子且不覆盖”。
+任一失败：
 
-因此：
+- 文件是**本 attempt 发布的**：保留最终文件（不删）；清理 temp；保留 prepared；返回 `ARCHIVE_FILE_VERIFY_FAILED`（冲突，人工/repair 判定）；
+- 文件不是本 attempt 的：不删；返回冲突；
+- 不置 failed（已发布过文件，failed 会留下无主文件并释放 claim，风险更大）。
 
-- 绝不对“任意已存在文件”调用 `rename`；
-- 只对“本进程用 `O_EXCL` 创建的空占位”调用 `rename`；
-- 对普通目标，用 `link` 的 `EEXIST` 作为 no-clobber 判定。
+注意：`fileDigest` 必须对字节哈希，禁止 `toString('utf8')` 再哈希（`hash.mjs:59-71`）。
 
-### 5.5 Windows 失败矩阵
+### 5.5 与 SQLite 事务的最终一致性
 
-| 操作/错误 | 含义 | 处理 |
-| --- | --- | --- |
-| `link` → `EEXIST` | 目标已存在 | 重读目标；与 intended 一致 → 收养；否则 `ARCHIVE_FILE_TARGET_EXISTS`；删本次临时 |
-| `link` → `EPERM` | 文件系统不支持硬链接 / 权限 / 杀软 | 重试 2 次（短退避），再 fallback |
-| `link` → `EACCES` | 权限 | 同 `EPERM`；若 fallback 也 `EACCES` → `ARCHIVE_PUBLISH_FAILED` |
-| `link` → `EBUSY` | 目标/目录被占用 | 有界重试；再 fallback |
-| `link` → `ENOTSUP`/`EMLINK`/`EXDEV` | 不支持/链接数上限/跨卷 | 直接 fallback |
-| fallback `open('wx')` → `EEXIST` | 竞态：别人先创建 | 走已存在判定，不写 |
-| fallback `rename` → `EPERM`/`EBUSY` | 占位被占用 | 重试 3 次；失败保留占位+临时，报 `ARCHIVE_PUBLISH_FAILED` |
-| `unlink(tmp)` → `EPERM`/`EBUSY` | 临时被占用 | 非致命；成功结果 + `warning.tempLeftover` |
-| `fsync(dir)` → `EPERM`/`EINVAL` | Windows 不支持目录 fsync | 忽略，记 `durability: 'best-effort'` |
-| `fsync(file)` → `EIO`/`ENOSPC` | 磁盘错误 | `ARCHIVE_TEMP_FAILED`；不发布 |
+文件发布与 SQLite COMMIT 无法组成一个原子事务。B 的方案：
 
-Windows 额外注意：
+1. 文件先发布（完整、已 fsync）；
+2. DB 事务内 T3 条件 UPDATE；
+3. COMMIT；
+4. 若 COMMIT 未知：`reconcileArchiveFile` 只看 DB 是否已到 `file_written+` 且 digest/count/ids 全等；
+5. 若 DB 未提交：prepared + 合法文件 → 收养/T3；不重写；
+6. 若 DB 提交：file_written；重复调用幂等；
+7. 若 DB 已提交但 digest/count 不一致：冲突，不覆盖，不 failed；
+8. 若文件发布后 DB 确定性失败：A 行不删文件，保留 prepared+文件，让 repair/重试收养；legacy 可在确认无 row 后删自己的文件；
+9. 若进程崩溃：§6 的矩阵判断；没有“必须回滚文件”的假设，文件是不可变对象，DB 是状态机。
 
-- 临时文件必须先 `close` 再 `link`/`rename`；Node 默认共享模式允许读，但杀软可能短暂占用；重试即可。
-- 不要在 `final` 仍打开时 `rename` 覆盖它；fallback 的顺序是 close 占位 → rename。
-- 路径总长度预检（§2.2），避免 `MAX_PATH` 让 `link`/`rename` 返回 `ENAMETOOLONG`。
+不变量：**文件一旦创建，A 行就不因为 DB/校验失败而删除**；删除只允许发生在（a）temp 文件，（b）legacy 本次调用创建、无任何 DB row、且同一调用内确定归属的文件。repair 永不删最终文件。
 
-### 5.6 发布后重读与验证
+### 5.6 锁、deadline 与阶段边界
 
-发布成功后，B 必须**重新打开最终文件**（不是读临时文件）做以下检查，全部通过才允许 UPDATE：
+B **不引入跨进程文件锁**。唯一串行化原语是 SQLite `ConnectionGate` + `BEGIN IMMEDIATE`（`sqlite-kernel.mjs:54-88`）；文件层的 no-clobber 由 `link`/`O_EXCL` 提供，不靠锁。理由是：文件锁在 Windows 上受共享/删除语义、进程被杀后的锁释放、网络盘影响，无法给出比 no-clobber 更强的保证；引入第二把锁会制造新的死锁面。
 
-1. `bytes = fs.readFileSync(absPath)`；`actualDigest = sha256Buffer(bytes)`（`hash.mjs:64-71`，按字节，不先 `toString`）。
-2. `actualDigest === intendedDigest`。
-3. `bytes.length > 0`；UTF-8 解析为 JSON 成功。
-4. `parsed.version === 1`；`Array.isArray(parsed.events)`。
-5. `parsed.events.length === row.expected_count`。
-6. id 集合：排序后的 `parsed.events.map(e => String(e.id))` 与 `items.map(i => i.event_id)` **完全相等**（无重复、无缺失、无多余）。
-7. 逐条：`eventHash(ev)`（`hash.mjs:74-87`）等于对应 `item.event_hash`；任何一条不等 → `badIds`。
-8. `idsDigest(parsed.events.map(e => e.id)) === row.ids_digest`。
-9. 每条事件 `id/fp/at/kind/text` 类型合法；`fp` 等于 `row.fp`（防止清单串 fp）。
-10. 可选强化：`fs.statSync(absPath).isFile()` 且不是符号链接（`lstat`）；发布路径不允许 symlink 目标。
+| 阶段 | 持 gate？ | 允许的阻塞 I/O | 单项 deadline | 超时错误 |
+| --- | --- | --- | --- | --- |
+| A locate/validate | 仅 DB 读时短暂持有 | 无文件 I/O | gate 5000ms；DB 5000ms | `ARCHIVE_FILE_LOCK_TIMEOUT` / `ARCHIVE_FILE_DB_BUSY` |
+| B encode/temp/fsync | **否** | 编码、临时文件写、`fsync` | 文件阶段 20000ms；单次 `fsync` 15000ms | `ARCHIVE_FILE_IO_TIMEOUT` |
+| C precheck/publish/verify/T3/COMMIT | **是**，一次 acquire 覆盖 | 目标预检、`link`/`O_EXCL`、重读校验、条件 UPDATE、COMMIT | gate 5000ms；publish 5000ms；verify 10000ms；DB 5000ms | `ARCHIVE_FILE_LOCK_TIMEOUT` / `ARCHIVE_FILE_PUBLISH_TIMEOUT` / `ARCHIVE_FILE_IO_TIMEOUT` / `ARCHIVE_FILE_DB_BUSY` |
+| reconcile | 是 | 只读 DB + 至多一次文件 `lstat`/读 | 5000ms | `ARCHIVE_FILE_RECONCILE_UNAVAILABLE` |
+| legacy archiveWrite | 文件写时**否**；DB 事务时是 | 同上 | 总 30000ms | 按阶段复用 |
 
-验证失败的处理：
+整个 `archiveWriteFile`/`archiveWrite` 有**一个** 30000ms 的单调 deadline，从 API 入口开始计时；各阶段只能使用剩余预算，**不得在重试时重置**。测试可用显式配置缩短，生产固定值不暴露给调用方。超时后的状态语义：
 
-- 如果本次是 `link` 新建（`createdFinal=true`）且失败原因是文件内容不匹配：文件是我们刚创建的坏文件，删除它（或隔离，§5.7），防止污染后续收养；返回 `ARCHIVE_FILE_VERIFY_FAILED`。
-- 如果本次是 `EEXIST` 后的“收养候选”：**绝不删除**目标；返回冲突。
-- 如果本次是 fallback 且占位已 rename：文件是本次创建的，按 `createdFinal` 处理。
+- gate 等待超时：无任何副作用，prepared；
+- 编码/临时写入/`fsync` 超时：清理自己的 temp，prepared；
+- 发布超时：若最终文件可能已出现，不删除、不 failed；prepared + 文件，交给 repair/下一次收养；
+- DB busy/T3 超时：若 final 已发布，prepared + 文件；不得 failed；
+- COMMIT 超时：**一律视为 COMMIT UNKNOWN**，走 `reconcileArchiveFile`，不得猜成功/失败；
+- 清理 temp 有独立的 2000ms 上限；清理失败只记录，不改变主结果。
 
-### 5.7 与 SQLite 事务无法原子的最终一致性方案
+锁内**禁止**：编码/规范化、算 hash、写 temp、`fsync`、等待用户回调、重试 gate。锁内允许的重读校验必须受 10000ms 上限约束；超时按“发布后未确认”处理（保留 prepared + 文件）。`ConnectionGate` 的等待者按 FIFO/超时退出，不无限重试；SQLite busy timeout 与 gate deadline 分别计时，不能互相抵扣。
 
-事实：文件系统与 SQLite 没有跨资源两阶段提交。B 选择“**文件先发布、DB 后提交、已发布合法文件永不回滚删除**”：
-
-1. **DB COMMIT 是提交点**。`file_written` 行存在 ⇔ B 已成功验证过文件。
-2. 文件先出现、DB 仍 `prepared` 的窗口是**合法的中间态**；`archiveRead` 不会把 prepared 当 completed 读（digest 为空），`archiveInspect` 能看到文件。
-3. 崩溃后，下一次 `archiveWriteFile` 或 `repairArchives` 用清单**收养**这个文件：重算 digest/条数/逐条 hash，全部一致才 UPDATE。收养不重写字节。
-4. 如果文件与清单不一致：不覆盖、不删除，报冲突。因为无法证明它是“我们上次写的半成品”还是“别人的文件/被篡改的证据”。
-5. 如果 DB 更新失败但文件是本次新建且验证通过：**保留文件**（可能是下次收养的对象），只回滚 DB；返回错误里 `filePublished: true`，让调用方知道可以重试。此条只适用于 `archiveWriteFile`（有 prepared 行可收养）；legacy `archiveWrite` 无行，按 §4.4 补偿删除。
-6. 只有“本次新建但验证失败”的坏文件才删除/隔离；只删除能证明由本次创建的，不删除既有文件。
-7. C/D 在推进前必须再次验证文件 digest（`store.mjs:154-176` 已这么做；C/D 不能用 B 的成功当永久保证），因为 B 返回后文件仍可能被外部修改。
-
-这个方案是 at-least-once + 内容幂等，不是 exactly-once；这是文件系统 + DB 的物理限制下可执行的方案。
-
-### 5.8 目录 fsync 的现实边界
-
-- POSIX 上 `fsync(file)` 只保证内容，目录项持久化需要 `fsync(dir)`；
-- Windows 上 Node 打开目录/`fsync` 通常返回 `EPERM`/`EINVAL`，没有可移植的目录 fsync；
-- B 做 best-effort 目录 fsync，并把结果记录为 `durability: 'full' | 'best-effort'`；
-- 若掉电后目录项丢失：DB 可能已是 `file_written` 而文件不存在。这不是 B 能消除的窗口；`repairArchives`/`archiveWriteFile` 的“缺文件恢复”分支（§7）负责把它变成可见冲突或从热区重建，绝不让 C/D 在缺文件时继续。
+崩溃后的锁语义：进程死亡由 OS 释放文件句柄，SQLite 回滚未提交事务；**没有需要恢复的文件锁**。可能残留的是 temp 和（fallback 直接写时的）部分 final，二者都由 §6/§7 的命名与内容规则判断；不允许用“锁文件”或 PID 文件推断所有权。legacy 路径同样遵守“文件写不持 gate、DB 事务持 gate”，不得因为兼容路径绕过 gate。
 
 ## 6. 崩溃恢复矩阵
 
-假设 B 的发布序列是：临时文件 fsync → `link`（或占位+rename）→ 重读验证 → UPDATE → COMMIT。下表覆盖每个崩溃点。所有“重启后”动作都由 `repairArchives` 或下一次 `archiveWriteFile` 执行，且都在 `BEGIN IMMEDIATE` 内。
+### 6.1 崩溃点与判断
 
-| # | 崩溃点 | DB 状态 | 最终文件 | 临时/其它 | 重启判定 | 自动动作 | 归类 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | T1 BEGIN 前 | prepared | 无 | 无 | 无发布痕迹 | 重试从头开始 | 自动完成 |
-| 2 | BEGIN 后、读源前 | prepared（事务回滚） | 无 | 无 | 同上 | 重试 | 自动完成 |
-| 3 | 读源/编码中 | prepared | 无 | 无 | 同上 | 重试 | 自动完成 |
-| 4 | 临时文件写入中 | prepared | 无 | 部分临时文件 | 临时文件存在，最终不存在 | 删除临时（见 §7 安全条件），保留 prepared | 自动清理 |
-| 5 | 临时 fsync 后、发布前 | prepared | 无 | 完整临时文件 | 同上 | 删除/保留临时，保留 prepared；重试会重新生成（nonce 不同） | 自动清理 |
-| 6 | `link` 成功、未 unlink 临时 | prepared | 完整合法文件 | 临时文件（同 inode） | 最终文件通过清单验证 | 收养 → `file_written`；删除临时 | 自动完成 |
-| 7 | fallback 占位已建、rename 前 | prepared | 0 字节占位 | 完整临时文件 | 最终为空/不完整，且有同 archiveId 临时 | 隔离占位（改名 `.partial...`），删临时，保留 prepared | 自动清理 |
-| 8 | fallback rename 完成 | prepared | 完整合法文件 | 无（rename 消费） | 最终文件通过验证 | 收养 → `file_written` | 自动完成 |
-| 9 | 发布后、重读验证前 | prepared | 完整合法文件 | 可能无临时 | 通过验证 | 收养 → `file_written` | 自动完成 |
-| 10 | 验证后、UPDATE 前 | prepared | 完整合法文件 | 可能无临时 | 通过验证 | 收养 → `file_written` | 自动完成 |
-| 11 | UPDATE 执行后、COMMIT 前（进程被杀） | prepared（回滚） | 完整合法文件 | 可能无临时 | 通过验证 | 收养 → `file_written` | 自动完成 |
-| 12 | COMMIT 已返回成功、进程随后崩溃 | file_written | 完整合法文件 | 无 | 行与文件一致 | 无需动作 | 已完成 |
-| 13 | COMMIT 结果未知（进程还活着） | prepared 或 file_written | 完整合法文件 | 无 | 只读重读 + 文件验证 | 已提交 → 成功；prepared → 重做条件 UPDATE；仍未知 → 报未知、`safeToRetry` | 自动/报未知 |
-| 14 | COMMIT 后掉电、目录项丢失 | file_written | **缺失** | 无 | 行说 file_written，文件不存在 | 不推进；报告 `missing`；若热区仍在且清单 hash 仍匹配，可由显式恢复重建并校验 `row.digest`；否则冲突 | 报冲突/显式恢复 |
+| 崩溃点 | DB 状态 | 文件状态 | 重启后判断 | 允许动作 | 禁止 |
+| --- | --- | --- | --- | --- | --- |
+| CP1 写文件前 | prepared，digest NULL | 无最终、可能有旧 temp | 无本 attempt 产物 | 直接重试 | 删 prepared、置 failed |
+| CP2 临时写入中 | prepared | 部分 temp | temp 是部分字节，不能发布 | 删自己的 temp；重试 | 发布部分 temp、删最终 |
+| CP3 临时完成、发布前 | prepared | 完整 temp，无最终 | temp 完整但仍不可信 | 删自己的 temp；重试 | 把 temp 当最终、rename 覆盖 |
+| CP4 发布后、DB 更新前 | prepared，digest NULL | 完整最终 | 合法文件 + prepared | 收养：重读校验 → T3 → file_written | 重写文件、置 failed、删文件 |
+| CP5 DB UPDATE 后、COMMIT 前 | SQLite 回滚为 prepared | 完整最终 | 同 CP4（事务未提交） | 收养/T3 | 认为已提交、重复发布 |
+| CP6 COMMIT 未知（可能已提交） | prepared 或 file_written | 完整最终 | 用 `reconcileArchiveFile` 判定 | 已提交 → 幂等；未提交 → 收养/T3 | 只看 prepared 判成功、只看文件判成功 |
+| CP7 COMMIT 成功后、清理前 | file_written+ | 完整最终 + 可能 temp | 已提交 | 幂等返回；清 temp | 回滚状态、重写文件 |
+| CP8 发布后 DB 确定性失败 | prepared | 完整最终 | 合法文件；发布后不再置 failed | 保留文件，返回冲突；repair 仅在 items 仍全部热区且 T3 可归属时收养 | 删文件、置 failed、无条件收养 |
+| CP9 置 failed 事务中崩溃 | prepared 或 failed | 无本 attempt 最终 | 查 failed+active | 已 failed → 幂等；prepared → 重做失败事务 | 把 failed 当成功归档、删文件 |
+| CP10 legacy 文件后、DB 前 hard kill | 无 row | 孤儿最终 | 内容等价才收养 | 同内容收养；不同内容冲突 | 自动删孤儿、覆盖 |
+| CP11 legacy COMMIT 未知 | 可能 completed | 孤儿/最终 | 只认 completed 或等价收养 | 对账/幂等 | 把 prepared 当 completed |
 
-不可自动完成的点：
+### 6.2 重启后的三类结论
 
-- 最终文件存在但与清单不一致（外来文件、篡改、错误内容）→ 冲突，保留 prepared；
-- 占位存在但无法证明是本次创建的（没有同 archiveId 临时文件）→ 冲突，不动；
-- `file_written`/`indexed` 文件损坏 → 冲突，不覆盖；
-- DB 行与文件 digest 互相矛盾且无法判断哪边是权威 → 冲突，交人工。
+**可自动完成：**
 
-禁止规则（必须写进实现与测试）：
+- prepared + 合法最终（CP4/CP5/CP6-未提交/CP8）：`archiveWriteFile` 重试或 `repairArchives` 收养，T3 到 file_written；
+- file_written+ 且 digest/count/ids 一致：幂等返回，不改文件；
+- COMMIT 已提交但调用方未知：`reconcileArchiveFile` 确认后返回成功；
+- 本 attempt 的 temp（可识别）：清理；不影响状态；
+- failed + active=0：幂等返回 failed，不重试。
 
-1. **禁止**在 `prepared` 没有文件时删除 `archives`/`archive_items`（I-6）。
-2. **禁止**用 `rename`/`writeFile` 覆盖任何已存在的最终文件；只有“本次 `O_EXCL` 占位”例外。
-3. **禁止**删除验证失败但来源不明的文件；只隔离/删除能证明本次创建的坏文件。
-4. **禁止**在 `file_written`/`indexed` 缺文件时直接置 `completed`；C/D 不得跳过 digest 验证。
-5. **禁止**把“临时文件存在”当作“归档已成功”；临时文件永远不是权威载荷。
-6. **禁止**在 `failed` 行上复用旧文件；重试必须走 A 的新 `archivePrepare`。
+**必须保留 prepared：**
+
+- 无文件、部分 temp、完整 temp 未发布；
+- 目标被暂时占用（EBUSY/EPERM/EACCES）；
+- I/O 超时/ENOSPC；
+- 发布后校验失败且文件已删；
+- COMMIT 未知且对账不能确认（`TXN_UNKNOWN`）；
+- 目标存在但归属不明（orphan/foreign），且未确定失败分类。
+
+**必须报冲突、不得自动改：**
+
+- prepared + 最终文件内容不匹配（corrupt/partial/foreign）；
+- file_written/indexed 缺文件或 digest 不符；
+- 同一 `archive_id` 多条非 failed 行；
+- 目标被其它 archive_id/name 占用；
+- DB 状态与 digest/count/ids 不一致；
+- legacy 行被要求推进/完成；
+- 任何需要删除/覆盖旧文件的场景。
+
+### 6.3 禁止规则
+
+- 禁止静默覆盖任何已存在最终文件；
+- 禁止静默删除任何最终文件（A 行永不删；legacy 只删本 attempt 验证失败的自有文件，且无 DB row）；
+- 禁止删除 prepared 行或 archive_items 来“修复”；
+- 禁止把 prepared 当 committed；
+- 禁止把 file_written 当 completed；
+- 禁止 repair 代 C/D 建索引/删热区；
+- 禁止用 `INSERT OR REPLACE` 改 archive_events 归属；
+- 禁止在未确认文件归属时把 temp/placeholder 发布为最终文件。
 
 ## 7. `repairArchives` 规则
 
-### 7.1 现有实现为什么必须改
+### 7.1 目标与总原则
 
-`store.mjs:531-584` 的 `repairArchives` 把 `prepared` 当“未完成、可丢弃”：
+`repairArchives` 是“重启后的观察/收养器”，不是第二个归档器：
 
-- `:537-544`：prepared + 文件不存在 → 删除 `archive_items` 和 `archives`，action `dropped-empty-prepared`；
-- `:546-551`：prepared + 文件存在 → 直接 `markFileWritten`、`indexArchive`、`completeArchive`（跨到 C/D）；
-- `:553-565`：file_written/indexed → 直接完成；
-- `:567-580`：任何异常 → 置 `failed` 并 `active=0`。
+- 只处理 A 行（`archive_id IS NOT NULL`）的 `prepared/file_written/indexed`；
+- A 行最多推进到 `file_written`；不调用 `indexArchive`/`completeArchive`；
+- legacy 行（`archive_id IS NULL`）只读：不推进、不完成、不删热区、不删文件；
+- 不删除 prepared 无文件行；不删除任何最终文件；
+- 所有状态变更必须条件 UPDATE + 同一事务；所有失败进 `conflicts`/`errors`，不静默；
+- 与 `archiveRead`/`archiveInspect` 的职责分开：后两者绝不改状态/文件。
 
-这些行为在 A 之前或许合理（prepared 只是 Adapter 的临时认领），但在 A 之后，**`prepared` 是用户已经确认、必须被落地的持久意图**。删掉它等于静默丢失一次归档请求；跨到 C/D 又违反阶段边界。B 必须修正。
+### 7.2 A 行规则
 
-### 7.2 按状态/文件的策略表
+| 初始状态 | 文件 | 动作 | 结果 |
+| --- | --- | --- | --- |
+| prepared | 无最终、无 temp | 保留；`stillPending: awaiting-file` | 不删、不 failed |
+| prepared | 只有本 attempt temp | 删可识别的 temp；保留 prepared | `temp-cleaned`；不发布 |
+| prepared | 合法最终（digest/count/ids/eventHash 全等） | 重读校验 → T3 到 file_written | `recovered: prepared+file → file_written`；不 index/complete |
+| prepared | 最终存在但内容不等价/损坏/部分 | 报 `conflict`；保留 prepared；不覆盖 | `conflicts: file-mismatch` |
+| prepared | 目标非普通/逃逸/保留名 | 报 `conflict`；保留 prepared；不覆盖、不置 failed | `conflicts: target-invalid` |
+| file_written | 文件存在且 digest/count/ids 全等 | 只验证；保持 file_written | `verified`；不推进 |
+| file_written | 缺文件/坏文件/digest 不符 | 报 `conflict`；保持 file_written；不覆盖、不 failed | `conflicts: file-lost/corrupt` |
+| indexed | 文件存在/缺失 | 只读报告；保持 indexed | C/D 边界；不改 |
+| completed | 任意 | 跳过 | 不读不删不改 |
+| failed | 任意 | 跳过；若 `active=1`，只释放 active（不删行/文件） | `stillPending: failed` |
 
-下表所有“最终文件存在/缺失”都按 §2.2 判定：**A 行只看新根**；legacy 行先新根、后旧根。**修复写只写新根**，旧根只读；A 行在旧根的同名文件不算“有文件”，只作为 `legacyCandidate` 诊断。`legacyPath` 只属于 legacy 行。
+`file_written` 缺文件/坏文件为什么不自动置 failed：B 已经把文件发布并验证过；之后的丢失/损坏可能是外部删除/磁盘问题，自动 failed 会释放 claim 并让 A 重试，但旧 row/路径/文件仍可能被 C/D 引用。B 选择保留证据、报冲突，由人工/后续工具决定；不静默降级。
 
-| 状态 | 最终文件 | 临时文件 | 判定 | 动作 | DB |
-| --- | --- | --- | --- | --- | --- |
-| `prepared` | 无 | 无 | 合法中间态（B 还没跑/还没重试） | 保留；报告 `awaiting-file` | 不改 |
-| `prepared` | 无 | 有 | 上次崩溃残留（A 行，新根） | 删除临时（仅当能证明同 archiveId、路径解析到新根且无活跃写锁；§7.3）；报告 `cleaned-temp` | 不改 |
-| `prepared` | 存在，通过清单验证（digest、count、ids、逐条 hash） | 任意 | 上次已发布未记账 | 收养：`markFileWritten`；A 行清理同 owner 的残留临时（§7.3 安全条件）；A 行到此为止；legacy 行不碰文件、可继续（§7.7） | `file_written` |
-| `prepared` | 存在，0 字节/明显不完整，且有同 archiveId 临时 | 有 | fallback 崩溃占位（仅 A 行） | 把最终文件改名为 `.partial.<archiveId>.<ts>` 隔离；删临时；保留 prepared；legacy 行报 `conflict` 不动旧根 | 不改 |
-| `prepared` | 存在，但不是普通文件（目录/符号链接） | 任意 | 目标被占 | 报告 `conflict`; 不删除、不改名 | 不改 |
-| `prepared` | 存在，普通文件但不匹配清单 | 任意 | 外来/篡改/坏文件 | 报告 `conflict`；不覆盖、不删除 | 不改 |
-| `file_written` | 存在，digest 匹配 | 任意 | 正常 | 报告 `ok`；不推进 | 不改 |
-| `file_written` | 不存在（A 行） | 任意 | 文件丢失（目录项丢失/被删） | 若热区仍在且清单 hash 仍匹配：复用内部 `publishArchiveFile` + `verifyAgainstManifest`（不是公共 `archiveWriteFile` 的幂等分支）重建，只补文件、不改状态；新文件 digest 必须等于 `row.digest`。成功报告 `restored-file`；否则 `conflict` | 不改状态 |
-| `file_written` | 不存在（legacy 行，`archive_id` 为 NULL） | 任意 | 旧根文件丢失 | 不写旧根、不迁移；报告 `conflict`（旧根只读，B 不替它恢复） | 不改 |
-| `file_written` | 存在，digest 不匹配/非法 JSON | 任意 | 损坏/篡改 | 报告 `conflict`；不覆盖、不删除 | 不改 |
-| `indexed` | 同 `file_written` 的各行 | 任意 | 同上 | 同上；`indexed` 仍不推进 | 同上 |
-| `completed` | 任意 | 任意 | 终态 | **跳过**，不碰文件、不改 DB | 不改 |
-| `failed` | 任意 | 任意 | 终态 | 跳过；报告 `stillPending` | 不改 |
+### 7.3 legacy 行规则
 
-`repairArchives` **不修改 `archive_items.active`**：收养、补文件、隔离、冲突都不动 claim；只有 `archiveWriteFile` 的确定性源失败 T2 会把 `active` 置 0（§3.4/§8.6）。这样“prepared 无文件”永远不会被 repair 误释放或误删。
+| 初始状态 | 动作 | 结果 |
+| --- | --- | --- |
+| prepared，无文件 | 保留；报告 `legacy: awaiting-file` | 绝不删除（修正 `store.mjs:537-544`） |
+| prepared，有文件 | 只读检查文件存在/可解析；不改状态 | 报告 `legacy: file-present`；不 markFileWritten |
+| file_written | 只读检查；不推进 | 报告 |
+| indexed | 只读检查；不完成 | 报告 |
+| completed | 跳过/只读 | 不删、不改 |
+| failed | 跳过 | 不删 |
 
-对 legacy 行（`archive_id IS NULL`）额外限制：repair 只做只读检查、DB 状态推进和最终 `completed`，**不创建/移动/删除任何文件，包括旧根里的临时文件**；需要文件修复的 legacy 行一律报告 `conflict`，交人工或 P3。
+legacy 的“一次性完成”只发生在 `archiveWrite` 自己的事务里；`repairArchives` 永不代它完成。
 
-### 7.3 `repairArchives` 的执行模型
+### 7.4 修复动作与数据库状态
 
-- 外层按 `status <> 'completed'` 列出候选（含 `failed`，但 failed 只报告）。
-- **对每个候选单独开 `BEGIN IMMEDIATE`**（不是整个 pass 一个事务）：
-  1. 在事务内**重新读行**；状态/`updated_at` 与候选列表不一致 → 跳过（并发已处理）；
-  2. 在事务内做文件检查/发布/更新；
-  3. COMMIT/ROLLBACK。
-- 这样 repair 与 `archiveWriteFile` 在跨进程上互斥（两者都拿写锁），不会被对方在文件写入中途打断；同时不会长时间阻塞全部写者。
-- 临时文件删除的安全条件（仅 A 行，且临时/最终路径都解析到新根）：
-  - 临时文件名解析出的 `archiveId` 等于当前行；
-  - 本次持有 `BEGIN IMMEDIATE`（没有其它协作进程正在写）；
-  - 临时文件 `mtime` 早于本次 pass 开始时间，或行状态仍是 `prepared` 且最终文件不存在；
-  - 不满足任一条 → 不删，仅报告。
-- 占位隔离（仅 A 行，新根）：`fs.renameSync(final, partialName)`，`partialName` 必须唯一且不存在（`fs.linkSync` 检查或 nonce 重试）；隔离失败 → 报冲突，不删占位。
+- `prepared + 合法最终`：
+  - 先确认 `archive_items.active=1` 且 claim 属于该 name；否则报 conflict，不推进；
+  - 校验：`fileDigest`、`version=1`、`count`、id 集合、逐条 `eventHash`、`ids_digest`；
+  - T3：`UPDATE archives SET status='file_written', digest=?, count=?, updated_at=? WHERE name=? AND status='prepared' AND digest IS NULL`；
+  - `changes=1` → 成功；`changes=0` → 重新读 row，若已 file_written+ 且一致则幂等，否则 conflict；
+  - 不释放 active；不写 archive_events；不删 events。
+- `prepared + temp`：只删匹配 `.<base>.tmp.<pid>.<nonce>` 且能确认属于本归档的 temp；不删最终；不发布 temp。
+- `prepared + 无文件`：`stillPending`，不 failed。
+- `failed`：若 active=1，`UPDATE archive_items SET active=0`（同一事务），但不改 archives 其他字段；不删。
+- 所有写入用 `BEGIN IMMEDIATE` + gate；失败记录 error，不中断其它任务（逐个 try/catch）。
+- 返回结构：`{ recovered, stillPending, conflicts, errors, legacy }`；每项含 `name/archiveId/status/action/code/message`。
+- `error` 字段只在置 failed 时写；repair 不因暂时性错误置 failed。
 
-### 7.4 报告形状与 action 名
+### 7.5 与 `archiveRead`/`archiveInspect` 的边界
 
-报告形状固定为 `{ recovered, stillPending, conflicts, errors }`：`conflicts` 放“可判定但不自动修”的冲突（`name/status/code/reason`），`errors` 只放未预期异常（I/O 抛错、报告构造失败等）；不要把冲突混进 `errors` 让调用方靠字符串猜。保留 `{ recovered, stillPending, errors }` 的向后兼容字段。建议 action：
+| API | 允许 | 禁止 |
+| --- | --- | --- |
+| `archiveWriteFile` | 读 row/manifest/events；发布文件；T3；确定性 failed | 写 archive_events；删热区；推进 C/D |
+| `repairArchives` | 读/验证；T3 到 file_written；清自己的 temp；failed 释放 active | 删 prepared/最终文件；index/complete；legacy 推进 |
+| `archiveRead` | 读 row；解析路径；读文件；验 digest；返回 payload | 改状态/文件；清 temp；读 prepared digest 当权威 |
+| `archiveInspect` | 读 row；报告 status/path/legacy/targetKind/temp/final/digestMatch | 改状态/文件；清理；修复 |
+| `archiveWrite` legacy | 一次性写/收养/完成；释放 active | 接管 A/B 状态机；覆盖旧文件；`INSERT OR REPLACE` |
 
-- `awaiting-file`（prepared 无文件，保留）
-- `cleaned-temp`
-- `adopted-file`（prepared + 合法文件 → `file_written`）
-- `restored-file`（file_written/indexed 缺文件重建）
-- `quarantined-partial`
-- `ok`
-- `conflict`
-- legacy 行保留：`prepared+file → completed`、`file_written → completed`、`indexed → completed`
+`archiveRead` 对 `prepared` 返回 `ARCHIVE_NOT_READY`（A-18/TB-20 修正）；对 `file_written+` 才读文件并验 digest；对 `failed` 返回 `ARCHIVE_FILE_FAILED`；对缺失文件返回 `ARCHIVE_FILE_MISSING`，不自动 repair。
 
-`stillPending` 至少包含 `{name,status,reason}`；`errors` 包含 `{name,status,code,message}`。所有 action 不得再出现 `dropped-empty-prepared`。
-
-### 7.5 与 `archiveRead`/`archiveInspect` 的职责边界
-
-| 函数 | 允许读 | 允许写 | 允许删/改名 | 失败语义 |
-| --- | --- | --- | --- | --- |
-| `archiveRead(name)` | 行 + 文件 | 否 | 否 | `ARCHIVE_NOT_FOUND`、`ARCHIVE_NOT_READY`（digest 为空）、`ARCHIVE_FILE_MISSING`、`ARCHIVE_DIGEST_MISMATCH`、`ARCHIVE_FILE_INVALID` |
-| `archiveInspect(name)` | 行 + 文件元数据 | 否 | 否 | 未知 `status: null`；读失败按 A-10 的 `ARCHIVE_READ_FAILED` |
-| `repairArchives()` | 行 + 文件 | 仅状态推进/补 digest/补文件 | 仅临时文件与“本次创建的坏文件/占位隔离” | 返回报告，不抛整体失败 |
-| `archiveWriteFile(id)` | 行 + 清单 + 热区 + 文件 | 发布文件、推进 `file_written` | 临时文件、可证明本次创建的坏文件 | 抛 `KernelError` |
-
-**legacy 行收窄**：上表是 A 行（`archive_id IS NOT NULL`）的权限。`archive_id IS NULL` 的 legacy 行在 `repairArchives` 中**只能读文件、推进 DB 状态、最终 `completed`**；不得创建/移动/改名/删除任何文件（包括旧根临时文件），缺失/损坏/占位一律 `conflict`（§7.7）。这条收窄优先于上表的“允许写/删”。
-
-`archiveRead` 的修正：
-
-- 解析改用 §2.2；不再直接 `fs.readFileSync(row.path)`（I-5）；
-- `row.digest == null` → `ARCHIVE_NOT_READY`（prepared 不能被当历史读）；
-- `ENOENT` → `ARCHIVE_FILE_MISSING`（带 `absPath`、`legacyCandidate`）；
-- 仍按字节算 digest；不信任 `row.digest` 之外的任何东西。
-
-`archiveInspect` 的扩展（只读）：
-
-- 用统一解析器；
-- 增加 `tempExists`、`tempPath`、`targetKind`（file/dir/symlink/missing）供 repair/诊断；
-- 不解析 payload、不验证清单（A-10 的“只看文件元数据”语义保持）。
-
-### 7.6 现有测试的预期修改（B 实现时）
-
-- `whale/tests/sqlite-adapter.test.mjs:130-135`（I 崩溃：prepared 无文件 → 删任务）必须改为“保留 prepared，报告 awaiting-file”；
-- `:207-220`（indexed 后文件损坏 → repair 置 failed）必须改为“冲突、不覆盖、不改状态”；
-- `whale/tests/kernel-init-contract.test.mjs:192-221`（KI-5）改为 `ARCHIVE_NAME_TAKEN`/幂等语义；
-- `:292-321`（KI-9）改为“无孤儿最终文件、DB 0 行、stage 仍为 archive”；
-- `whale/tests/archive-a.test.mjs:941-960`（A-25）改为 `meta().archiveDir = dir/archive`，并补 `legacyArchiveDir`；
-- 新增 `whale/tests/archive-b.test.mjs` 覆盖 §10。
-
-### 7.7 legacy 行的例外
-
-`store.repairArchives` 同时服务 legacy Adapter 行（`archive_id IS NULL`）。这些行没有 A 的 `archive_id`，其 `prepared → completed` 是 Adapter 旧契约的一部分。B 的分阶段规则是：
-
-- `archive_id IS NOT NULL`（A 行）：repair 最多推进到 `file_written`，绝不 `indexArchive`/`completeArchive`；**只写、只收养新根文件**；旧根同名文件只作为诊断，不读、不移动、不复制；
-- `archive_id IS NULL`（legacy）：在文件验证通过后，允许沿用现有 `markFileWritten → indexArchive → completeArchive`（这是 legacy 自己的 C/D），但**仍然禁止** prepared 无文件删除、禁止覆盖坏文件；legacy 的文件缺失/占位/临时一律只报告，不写旧根。
-
-这是有意的双轨；如果审查认为 legacy 也不应代 C/D，则 B 需要把 legacy 的 repair 也降为只到 `file_written`，并要求 C/D 接手——这属于 §11 的裁决项。
+`archiveInspect` 的 `targetKind`：`absent`/`regular`/`directory`/`symlink`/`reparse`/`other`；`finalExists`、`tempFiles`、`legacy`、`legacyShadowed`、`caseCollision`、`digestMatch`（false/null）；只读，不清理。
 
 ## 8. 幂等与并发
 
-### 8.1 同 `archive_id` 重复执行
+### 8.1 同一 `archive_id` 重复执行
 
-| 调用时状态 | 文件 | 行为 | 返回 |
-| --- | --- | --- | --- |
-| `prepared` | 无 | 正常发布 → `file_written` | `{ status:'file_written', digest, count, adopted:false }` |
-| `prepared` | 有且通过清单 | 收养 → `file_written`（不重写） | `{ status:'file_written', adopted:true }` |
-| `prepared` | 有但不匹配 | 冲突，不覆盖 | `ARCHIVE_FILE_TARGET_EXISTS` |
-| `file_written` | digest 匹配 | 幂等返回 | `{ status:'file_written', already:true }` |
-| `file_written` | 缺失/损坏 | 不重写，报错交 repair | `ARCHIVE_FILE_MISSING` / `ARCHIVE_DIGEST_MISMATCH` |
-| `indexed` | digest 匹配 | 幂等返回（B 不推进） | `{ status:'indexed', already:true }` |
-| `indexed` | 缺失/损坏 | 同 `file_written`，不重写，报错交 repair | `ARCHIVE_FILE_MISSING` / `ARCHIVE_DIGEST_MISMATCH` |
-| `completed` | digest 匹配 | 幂等返回（B 不碰） | `{ status:'completed', already:true }` |
-| `completed` | 缺失 | 报错，不重建（终态只读） | `ARCHIVE_FILE_MISSING` |
-| `failed` | 任意 | `ARCHIVE_FILE_BAD_STATUS` | 错误 |
+| 当前状态 | 第二次调用行为 | 返回 |
+| --- | --- | --- |
+| prepared，无文件 | 正常执行 | `file_written` |
+| prepared，合法文件（上次发布后崩溃） | 收养 + T3，不重写 | `file_written, already:false, recovered:true` |
+| file_written | 若文件/digest/count/ids 一致 → 幂等 | `{status:'file_written', already:true}` |
+| file_written，文件缺失/坏 | 冲突，不覆盖 | `ARCHIVE_FILE_MISSING`/`ARCHIVE_FILE_VERIFY_FAILED` |
+| indexed | 只读幂等（若文件可验） | `{status:'indexed', already:true}` |
+| completed | 只读幂等（若文件可验） | `{status:'completed', already:true}` |
+| failed | 终态 | `ARCHIVE_FILE_FAILED` |
+| 多条非 failed | 冲突 | `ARCHIVE_FILE_ID_AMBIGUOUS` |
+
+幂等返回必须包含 `digest`、`count`、`idsDigest`、`path`、`name`；调用方不能用“返回成功”推断 C/D 已完成。
 
 ### 8.2 不同 `archive_id` 抢同一 path
 
-- 正常情况下，A 的 `archivePrepare` 在写事务内用 `takenName` + `(fp,path)` 已阻止同 path；B 的新 name 规则又消除了大小写变体。
-- 手工构造/legacy 绝对行造成的跨形态冲突，由 §2.6 的 `assertNoForeignTarget` 在 T1 内阻止。
-- 即使预检被绕过，发布阶段的 `link` `EEXIST` 会让第二个发布者进入“已存在判定”：内容不匹配 → `ARCHIVE_FILE_TARGET_EXISTS`，**不覆盖**；第一个文件保持原样。
-- 两个不同 `archive_id` 的清单若恰好内容完全相同（同一批事件），第二个会被“内容收养”吗？**不会**：收养只针对**同一 `archive_id`** 的 prepared 行；不同 `archive_id` 在预检阶段就报 `ARCHIVE_FILE_TARGET_EXISTS`，因为目标文件已有对应行（第一行的行路径解析到同一目标）。收养分支必须先满足“DB 中没有其它行指向该目标”。
+- DB 层：同一 `fp` 由 `ux_archives_fp_path` 阻止；跨 `fp` 由 `assertNoForeignTarget` 阻止；
+- 文件层：`link`/`O_EXCL` 只有一个成功；另一个 `EEXIST`；
+- 失败方：若自己的 row 是 prepared 且目标被占，确定性 `ARCHIVE_FILE_TARGET_OWNED` → failed + active=0；不得收养、不得删对方文件；
+- 两个都 prepared 的 case-alias：gate 内串行。先到者把对方视为 owner，failed；后到者重查时前者已是 failed 死行，允许发布。最终恰好一个 file_written，另一个 failed；若先到者尚未提交 failed，后到者会被预检挡住并重试，不会两个都成功；
+- 若目标文件与自己的 payload 内容相同：仍**不共享**，不同 archive_id 一律冲突（避免两个归档元数据指向一个文件）；
+- 大小写变体：归一化后同一目标，同上；`archiveInspect` 报告 `caseCollision:true`。
 
 ### 8.3 两个进程同时写
 
-- **同 `archive_id`**：两个进程各自 `BEGIN IMMEDIATE`。先拿到锁的发布并提交；后拿到锁的看到 `file_written`，走幂等分支（文件 digest 匹配），返回 `already:true`。只有一个最终文件，只有一次状态推进。
-- **同 name 的 legacy `archiveWrite`**：同样被写锁串行化；第二个看到 `completed` 行，内容相同 → 幂等，不同 → `ARCHIVE_NAME_TAKEN`。
-- **不同 `archive_id` 不同 path**：在 SQLite 写锁上串行，吞吐下降但语义正确；B 不做并行发布（简化正确性）。
-- **进程在持有写锁时崩溃**：SQLite 自动回滚/释放锁；文件残留按 §6 处理。
-- **进程在 BEGIN 前崩溃**：无任何影响。
-- **另一个进程是 C/D**：C/D 的写事务与 B 串行；C 只会在 `file_written` 之后看到行。
+| 场景 | 结果 |
+| --- | --- |
+| 同 archive_id，同 path | 一个 T3 成功；另一个 T3 `changes=0` → 重读，已 file_written 且一致 → 幂等；只有一个文件 |
+| 同 archive_id，一个先发布未提交 | 另一个阶段 C 重读 row 仍 prepared；目标已存在且内容等价 → 收养/T3；若第一个随后提交，T3 changes=0 → 幂等 |
+| 不同 archive_id，同 path | 一个 link 成功；另一个 EEXIST → 冲突；DB 唯一索引/预检兜底 |
+| 不同 archive_id，不同 path | 独立；gate/DB busy 只影响时延 |
+| legacy 与 A 同 path | `assertNoForeignTarget` 查所有 row；legacy 无 row 的孤儿按 §4.5；不共享 |
 
-### 8.4 DB gate / 唯一索引 / 文件锁的分工
+分工：
 
-| 机制 | 覆盖范围 | 在 B 中的职责 | 不负责 |
+- `ConnectionGate`：进程内连接互斥/事务栅栏；不跨进程；
+- SQLite `BEGIN IMMEDIATE` + busy_timeout：跨进程 DB 写互斥；只覆盖阶段 C；
+- `ux_archives_fp_path`、`archives.name` PK、`ux_archive_items_claim`：DB 身份/认领；
+- 文件系统 `link`/`O_EXCL`：跨进程 no-clobber 的最终仲裁；
+- 不新增文件锁：目标级锁会引入死锁/孤儿锁；`link` 已足够。若未来需要，必须独立设计锁文件生命周期（§11 Q6）。
+
+### 8.4 返回值与错误
+
+- 成功：`{ ok:true, status:'file_written', name, archiveId, path, digest, count, idsDigest, already }`；
+- 幂等：`already:true`；`recovered:true` 表示从 prepared+文件收养；
+- 暂时性：抛 `KernelError`，`retryable:true`（或 `info.retryable`），DB 仍 prepared；
+- 确定性失败：抛 `KernelError`，`info.status='failed'`，DB failed/active=0；
+- 冲突：抛 `KernelError`，`info.conflict=true`，DB 不变（除非确定性 failed）；
+- 未知：`ARCHIVE_FILE_TXN_UNKNOWN`，调用方必须重试/查询，不得当成功或失败。
+
+### 8.5 failed 重试与 A 指纹
+
+- 不带 `archiveId`：A 的指纹查询排除 failed，生成新 `archive_id`/name/path；B 看不到旧 failed，旧行保留；
+- 带 `archiveId`：A 复用同一 `archive_id`，但生成新 name/path（`archivePrepare:454-473` 已实现 failed 行让位与新 name；B 不新增 A 逻辑）；B 查到多条 row 时只取非 failed 的唯一一条；旧 failed 不被 B 推进；
+- 若旧 failed 的 path 仍被 `ux_archives_fp_path` 占用，新 attempt 必须新 path；A 的 `newArchiveName` 保证；
+- 若 A 侧未来允许“复用 failed name/path”，B 会因 `assertNoForeignTarget` 与唯一索引拒绝；该变更需另立设计。
+
+## 9. API/实现改动清单（不写代码）
+
+### 9.1 内核 `whale/tools/lib/storage/sqlite-kernel.mjs`
+
+| 项 | 改动 |
+| --- | --- |
+| `archiveDir` | `path.join(dir,'archives')`（`:98`）改为 `archiveRootFor(dbPath)`；新增 `legacyArchiveDir = path.join(dir,'archives')` |
+| `meta()` | `archiveDir` 返回新根；新增 `legacyArchiveDir`；保留 `dir/db/fp` |
+| `archiveWriteFile` | 新增；签名 `async ({ archiveId, deadline } = {})`；返回 §8.4；只处理 A 行 |
+| `reconcileArchiveFile` | 新增；签名 `async ({ archiveId, name, path, digest, count, idsDigest, stage })`；只读，返回 `committed|prepared|failed|absent|mismatch|unavailable` |
+| `commitArchiveFileOrUnknown` | 新增；COMMIT 未知时调用 `reconcileArchiveFile`；不复用 `commitOrUnknownDetailed` 的 prepare 语义 |
+| `archiveWrite` | 重写 legacy：显式 gate、双 wire、内容等价、普通 INSERT、active=0、孤儿收养/冲突、legacy 对账；不接管 A 行 |
+| `archiveRead` | 统一路径解析：A 只新根；legacy 新→旧；绝对只读；prepared 返回 `ARCHIVE_NOT_READY`；不读 prepared digest |
+| `archiveInspect` | 报告 `legacy`、`legacyShadowed`、`targetKind`、`tempFiles`、`digestMatch`；不清理、不修复 |
+| `markPreparedFailed` | 新增内部 helper；同一事务 failed + active=0；只允许无自有最终文件 |
+| `reconcileFailedArchive` | 新增内部 helper；只认 failed + active=0 |
+| `assertNoForeignTarget` | 新增内部 helper；跨 fp、跨根、大小写归一化 |
+| `archiveFileName` | 保持 `store.mjs` 的 legacy 命名；A 不用它分配；B 新 legacy name 若需要则走 `newArchiveName` |
+
+### 9.2 store `whale/tools/lib/sqlite/store.mjs`
+
+| 项 | 改动 |
+| --- | --- |
+| `archivePathFor`（`:125-129`） | 绝对 path 原样；A 相对只新根；legacy 相对新→旧；不得把绝对拼到根后 |
+| `readArchivePayload`（`:131-151`） | 同上；返回 `{bytes,digest,payload,path,legacy}`；不读 prepared digest |
+| `verifyArchive`（`:154-176`） | prepared 不允许 `requireDigest:true`；file_written+ 必须 digest/count/ids；失败抛明确 code |
+| `repairArchives`（`:531-584`） | 重写：A 行只到 file_written；legacy 只读；不删 prepared；不 index/complete；清自己的 temp；failed 释放 active；返回 `recovered/stillPending/conflicts/errors/legacy` |
+| `openStore`（`:104-107`） | 保留新根；新增 `legacyArchivesDir`；`archivesDir` 不再作为 legacy 根 |
+| 其他 store API | 不碰；不改 record/mirror/memory |
+
+### 9.3 路径/哈希 helper
+
+| 文件 | 改动 |
+| --- | --- |
+| `init.mjs` | `archiveRootFor`/`archiveAbsPath`/`archiveRelPath` 保持返回格式；新增 `legacyArchiveRootFor`、`isSafeArchiveName`、`resolveArchiveAbsPath`（A/legacy 两套优先级）；`archiveRelPath` 的宽校验不改（A 兼容），B 入口另收紧 |
+| 新 `archive-wire.mjs`（建议） | `newWire(payload)`、`legacyWire(payload)`、`newWireDigest`、`legacyContentEquivalent`、`projectEvents`；只依赖 `hash.mjs` |
+| `hash.mjs` | 不改算法；`sha256Buffer`/`fileDigest` 已是字节级；B 只用不改 |
+
+### 9.4 测试与工具（未来实现，本轮不写）
+
+- 新增 `whale/tests/archive-b.test.mjs`；
+- 新增 `whale/tests/helpers/archive-b-fixture.mjs`；
+- 新增 `whale/tests/helpers/archive-b-child.mjs`；
+- 更新 `archive-a.test.mjs:949`、`kernel-init-contract.test.mjs:197-201/:312`、`sqlite-adapter.test.mjs:130-135` 的旧断言；
+- 修复 `sqlite-adapter.test.mjs:18` 的 `new URL(import.meta.url).pathname`，改用 `fileURLToPath(import.meta.url)`；`:507` 不再二次 `pathToFileURL` 编码；这是非 ASCII/空格工作区回归的独立修复建议，本轮不改代码。
+
+### 9.5 明确不碰
+
+- 不改 `schema.sql`；不加唯一索引/列；
+- 不改 `migrate.mjs` 默认根（P3）；
+- 不改 `life-archive`、port、调度器、生产目录；
+- 不改 C/D 实现；不改 A 的 `archivePrepare`（failed 身份若需 A 配合，见 §11 Q1）；
+- 不合并、不部署、不恢复桃桃、不开始 B 代码。
+
+## 10. 可执行测试规格
+
+### 10.1 测试 harness 契约
+
+未来实现必须提供以下文件/接口；本节只写规格，不写实现。
+
+**`whale/tests/helpers/archive-b-fixture.mjs`**
+
+- `makeTempDb()`：创建临时目录（含空格/中文路径变体）、init schema、返回 `{dir, dbPath, newRoot, oldRoot, store, kernel}`；
+- `seedEvents(kernel, fp, events)`：插入热区事件，返回 ids；
+- `prepareArchive(kernel, {fp, ids, name?, archiveId?})`：调用 A 的 `archivePrepare`，返回 row；
+- `readRow(db, archiveId)`、`readItems(db, name)`、`readArchiveEvents(db, name)`；
+- `listFiles(root)`：返回相对路径/大小/digest；
+- `fileBytes(path)`、`fileDigest(path)`；
+- `assertRow(db, name, expected)`、`assertFiles(root, expected)`。
+
+**`whale/tests/helpers/archive-b-child.mjs`**
+
+- CLI：`node archive-b-child.mjs --db <path> --archive-id <id> [--mode write|legacy] [--hook <point>]`；
+- 环境：`ARCHIVE_B_READY_FILE`、`ARCHIVE_B_HOOK`、`ARCHIVE_B_SELF_KILL`；
+- 启动后执行 B/legacy 写；在 hook 点写 ready 文件并 `fs.fsyncSync`，然后：
+  - 默认等待父进程 `TerminateProcess`/`SIGKILL`；
+  - `ARCHIVE_B_SELF_KILL=after-commit` 时，在 COMMIT 返回后立即 `process.kill(process.pid,'SIGKILL')`，父进程只能看到异常退出，不能看到返回值；
+- 退出码：0 成功；非 0/信号 表示崩溃；父进程 5s 超时视为失败；
+- **禁止**在 child 内 monkey-patch `db.commit`/`COMMIT` 来伪造未知；未知必须由真实进程终止产生。
+
+**hook 点（未来 B 实现必须可注入，生产默认关闭）**
+
+| hook | 位置 | 用途 |
+| --- | --- | --- |
+| `before-temp` | 创建 temp 前 | CP1 |
+| `mid-temp` | 写入一半、未 fsync | CP2 |
+| `temp-ready` | temp 写完/fsync/close 后、发布前 | CP3 |
+| `after-publish` | link/O_EXCL 成功后、T3 前 | CP4 |
+| `after-update` | T3 UPDATE 后、COMMIT 前 | CP5 |
+| `before-commit` | COMMIT 前 | 未提交的 unknown |
+| `after-commit` | COMMIT 返回后、函数返回前 | 已提交的 unknown；child 自杀 |
+
+### 10.2 测试矩阵
+
+字段固定：**初始 DB / 初始文件 / 操作 / 故障/ready/exit / 预期 DB / 预期文件 / 断言**。所有测试用独立临时库，互不共享。为避免重复：纯 API 测试若未单列“故障/exit”，表示“无故障注入；同步返回或退出码 0”；若未单列“初始文件”，表示“无最终文件、无 temp”。涉及真实子进程的条目**不得**省略 ready hook 与退出条件。
+
+#### A. 正常写与 digest
+
+**TB-01 正常 A 行写文件**
+
+- 初始 DB：A `prepared` 行，`digest NULL`，`count NULL`，items active=1；热区事件 N 条。
+- 初始文件：无。
+- 操作：`archiveWriteFile(archiveId)`。
+- 故障/exit：无；返回 0。
+- 预期 DB：`file_written`，`digest=sha256(file)`，`count=N`，`ids_digest` 不变，`active=1`，`archive_events=0`，`events=N`。
+- 预期文件：`newRoot/<name>.json` 存在；`newWire` 字节；无 temp。
+- 断言：digest 对字节；JSON `version=1`；排序 `(at,id)`；逐条 `eventHash`；`idsDigest`；无旧根写入；C/D 字段未变。
+
+**TB-02 写根与新/旧根隔离**
+
+- 初始 DB：同 TB-01；旧根预置一个同名文件。
+- 初始文件：`oldRoot/<name>.json` 旧内容。
+- 操作：`archiveWriteFile`。
+- 预期：新根新文件；旧根字节不变；A 行不读旧根；`meta.archiveDir=newRoot`。
+- 断言：旧根 digest 前后一致；新根文件存在；`archiveRead` 读新根。
+
+**TB-03 同 archive_id 幂等**
+
+- 初始 DB：TB-01 成功后。
+- 初始文件：新根完整文件。
+- 操作：再次 `archiveWriteFile`。
+- 预期 DB：不变；`already:true`；`digest/count` 不变。
+- 预期文件：字节不变；mtime 不变（可选）；无 temp。
+- 断言：返回值 `already:true`；文件 digest 不变；不重复写。
+
+**TB-04 file_written 缺文件**
+
+- 初始 DB：`file_written` + digest/count。
+- 初始文件：删掉最终文件。
+- 操作：`archiveWriteFile`。
+- 预期 DB：不变；抛 `ARCHIVE_FILE_MISSING`/`ARCHIVE_FILE_VERIFY_FAILED`；不 failed。
+- 预期文件：仍缺；不创建。
+- 断言：错误 `retryable?` 按设计；不覆盖、不收养。
+
+**TB-05 file_written 坏文件/digest 不符**
+
+- 初始 DB：同 TB-04；文件存在但改一个字节/改 digest 列。
+- 操作：`archiveWriteFile`。
+- 预期：`ARCHIVE_FILE_VERIFY_FAILED`/`ARCHIVE_FILE_RECONCILE_MISMATCH`；DB 不变；文件不被覆盖。
+- 断言：错误含 `expectedDigest/actualDigest`；文件字节不变。
+
+**TB-06 prepared + 孤儿文件（确定性失败）**
+
+- 初始 DB：A prepared；`active=1`；目标 path 没有任何 DB 行（`ux_archives_fp_path` 也允许）。
+- 初始文件：目标 path 有旧内容，digest 不同（来源是旧进程 hard kill 或外部放置）。
+- 操作：`archiveWriteFile`。
+- 预期 DB：`failed`，`error` 含 `ARCHIVE_FILE_ORPHAN`，`active=0`；`archive_items` 保留；`count/digest NULL`。
+- 预期文件：旧文件字节不变；无新文件。
+- 断言：失败事务同一 `COMMIT`；`archive_items.active=0`；旧文件不被删/覆盖；C/D 不接手。
+
+**TB-07 目标非普通文件**
+
+- 初始 DB：A prepared。
+- 初始文件：目标为目录/符号链接/reparse。
+- 操作：`archiveWriteFile`。
+- 预期：`ARCHIVE_FILE_TARGET_NOT_REGULAR` → failed + active=0；不跟随链接、不写链接目标。
+- 断言：链接目标未被写；目录未变。
+
+**TB-08 非法 path/保留名/超长**
+
+- 初始 DB：A prepared，path 为 `../x`、绝对路径、`CON`、超长。
+- 操作：`archiveWriteFile`。
+- 预期：`ARCHIVE_FILE_PATH_INVALID`/`NAME_RESERVED`/`PATH_TOO_LONG` → failed + active=0；无文件。
+- 断言：错误含 path/reason；不碰根外。
+
+#### B. TA-9 与 legacy 一次性
+
+**TB-09 legacy 同名同内容幂等**
+
+- 初始 DB：legacy completed row（archive_id NULL），digest/count；items active=1（模拟旧泄漏）。
+- 初始文件：旧 `legacyWire` 文件。
+- 操作：`archiveWrite(name, samePayload)`（payload 的 key 顺序可不同）。
+- 预期 DB：仍 completed；`active=0`；无新 row；不重复 archive_events。
+- 预期文件：字节不变；不覆盖；mtime 不变。
+- 断言：返回 `already:true`；内容等价按 count+ids+eventHash，不按 newWire digest。
+
+**TB-10 legacy 同名不同内容**
+
+- 初始 DB/file：同 TB-09；payload 改一条 text。
+- 操作：`archiveWrite`。
+- 预期：`ARCHIVE_NAME_TAKEN`；DB 不变；文件不变；不 failed（legacy 一次性通道）。
+- 断言：旧 digest/内容不变；不 `INSERT OR REPLACE`。
+
+**TB-11 legacy 无 row、无文件**
+
+- 初始 DB：无 row；events 热区。
+- 操作：`archiveWrite` 新 name。
+- 预期 DB：completed row，`digest/count`，items active=0，archive_events=N；events 删除（legacy 一次性语义，非 B A 行）。
+- 预期文件：新根 `legacyWire`；无 temp。
+- 断言：`archive_items.active=0`；`archive_events.archive_name=name`；无覆盖。
+
+**TB-12 legacy 无 row、文件等价收养**
+
+- 初始 DB：无 row；文件存在、是 `legacyWire`、内容等价。
+- 操作：`archiveWrite`。
+- 预期 DB：completed row；items active=0；archive_events 插入；文件不重写。
+- 预期文件：字节不变。
+- 断言：`adopted:true`；若文件带 `version:1`（A 的 newWire）不收养；若事件已被其它 active claim → `ARCHIVE_EVENT_CLAIMED`，不收养。
+
+**TB-13 legacy 无 row、文件不等价/孤儿**
+
+- 初始 DB：无 row；文件存在不同内容。
+- 操作：`archiveWrite`。
+- 预期：`ARCHIVE_FILE_ORPHAN`/`ARCHIVE_NAME_TAKEN`；DB 无 row；文件不删/不改。
+- 断言：冲突；不自动清理。
+
+**TB-14 legacy `archive_events` 归属保护**
+
+- 初始 DB：`archive_events` 已有 id=event1，archive_name=other；无 row。
+- 初始文件：无。
+- 操作：`archiveWrite` 包含 event1。
+- 预期：`ARCHIVE_EVENT_ALREADY_ARCHIVED`；事务回滚；新文件（若已写）删除；other 行不变。
+- 断言：`other.archive_name` 不变；无 `REPLACE` 痕迹。
+
+**TB-15 legacy 完成释放 claim**
+
+- 初始 DB：legacy row completed，items active=1；文件存在。
+- 操作：`archiveWrite` 同内容。
+- 预期：`active=0`；completed 不变。
+- 断言：`ux_archive_items_claim` 不再泄漏；同事件可被新归档 claim。
+
+**TB-16 legacy gate 超时**
+
+- 初始 DB：另一连接/任务持有 gate 超过 deadline。
+- 操作：`archiveWrite`。
+- 预期：`ARCHIVE_FILE_LOCK_TIMEOUT`；无文件/DB 变化。
+- 断言：legacy 显式 acquire；不绕过。
+
+**TB-17 legacy hard kill 孤儿**
+
+- 初始 DB：无 row。
+- 操作：child 调 `archiveWrite`，hook 在文件发布后、DB 前；父 TerminateProcess。
+- 预期 DB：无 row；文件存在（孤儿）。
+- 重启：同内容 `archiveWrite` → 收养 completed；不同内容 → 冲突；不删除。
+- 断言：退出异常；孤儿字节完整；收养只一次。
+
+#### C. 路径读取
+
+**TB-18 legacy 相对 path 新根优先**
+
+- 初始 DB：legacy completed，path 相对；新根与旧根都有文件（内容不同）。
+- 操作：`archiveRead`/`inspect`。
+- 预期：读新根；`legacyShadowed:true`；旧根不读。
+- 断言：返回新根内容；旧根字节不变。
+
+**TB-19 legacy 旧根回退与绝对路径**
+
+- 初始 DB：legacy row，相对 path 仅旧根有文件；另一 row 绝对 path。
+- 操作：`archiveRead`。
+- 预期：相对回退旧根；绝对原样；不拼根。
+- 断言：digest 匹配；绝对路径不变。
+
+**TB-20 A 行不回落旧根**
+
+- 初始 DB：A prepared/file_written，path 相对；仅旧根有同名文件。
+- 操作：`archiveRead` 与 `archiveWriteFile` 分别执行。
+- 预期：`archiveRead` 只查新根 → `ARCHIVE_FILE_MISSING`；`archiveWriteFile` 在新根正常发布/幂等，不读/不收养旧根；旧根文件永不参与 A 行。
+- 断言：旧根文件字节不变；A 行成功路径只产生新根文件；prepared 不因旧根文件成功。
+
+**TB-21 prepared 读取不读 digest**
+
+- 初始 DB：A prepared，digest NULL。
+- 操作：`archiveRead`。
+- 预期：`ARCHIVE_NOT_READY`；不读文件、不返回 digest。
+- 断言：不把 NULL 当 mismatch；不触发文件访问。
+
+#### D. 修复
+
+**TB-22 prepared 无文件 repair**
+
+- 初始 DB：A prepared；无文件/temp。
+- 操作：`repairArchives`。
+- 预期 DB：仍 prepared；items 保留；`stillPending: awaiting-file`。
+- 预期文件：无。
+- 断言：不 DELETE；不 failed；不完成。
+
+**TB-23 prepared + temp repair**
+
+- 初始 DB：A prepared；temp 存在（部分/完整）。
+- 操作：`repairArchives`。
+- 预期 DB：仍 prepared；temp 被删（仅自己的）；无最终。
+- 断言：不发布 temp；不删最终；报告 `temp-cleaned`。
+
+**TB-24 prepared + 合法最终 repair**
+
+- 初始 DB：A prepared，digest NULL；最终文件完整合法。
+- 操作：`repairArchives`。
+- 预期 DB：`file_written`，digest/count 写入；active=1；`archive_events=0`；events 未删。
+- 预期文件：字节不变。
+- 断言：只到 file_written；不 index/complete；T3 changes=1；不重写。
+
+**TB-25 prepared + 损坏最终 repair**
+
+- 初始 DB：A prepared；最终文件 partial/corrupt。
+- 操作：`repairArchives`。
+- 预期 DB：仍 prepared；`conflicts: file-mismatch`；不 failed、不删。
+- 预期文件：损坏文件保留。
+- 断言：不覆盖、不删除、不完成。
+
+**TB-26 file_written/indexed 缺文件/坏文件 repair**
+
+- 初始 DB：file_written（缺/坏）、indexed（缺/坏）；completed 正常。
+- 操作：`repairArchives`。
+- 预期 DB：file_written/indexed 不变；conflicts；completed 跳过。
+- 预期文件：不创建/不覆盖。
+- 断言：不 failed、不降级、不删。
+
+**TB-27 legacy prepared 无文件 repair**
+
+- 初始 DB：legacy prepared；无文件。
+- 操作：`repairArchives`。
+- 预期 DB：仍 prepared；不删；报告 `legacy: awaiting-file`。
+- 预期文件：无。
+- 断言：修正 `store.mjs:537-544`；legacy 只读。
+
+**TB-28 legacy prepared/file_written/indexed 不被完成**
+
+- 初始 DB：三种 legacy 状态；文件合法。
+- 操作：`repairArchives`。
+- 预期 DB：状态不变；不 index/complete；不删 events。
+- 断言：legacy 只读；无 `completeArchive` 调用。
+
+#### E. 崩溃（真实子进程）
+
+**TB-29 CP1 写文件前 kill**
+
+- 初始 DB：A prepared；无文件。
+- 操作：child `archiveWriteFile`，hook `before-temp` ready → 父 TerminateProcess。
+- 预期 DB：prepared；digest NULL；active=1。
+- 预期文件：无最终/temp。
+- 断言：退出异常；重启重试成功；无 failed。
+
+**TB-30 CP2 临时写入中 kill**
+
+- 初始 DB：同 TB-29。
+- 操作：hook `mid-temp` ready → 父 kill。
+- 预期 DB：prepared；temp 部分。
+- 预期文件：部分 temp，无最终。
+- 断言：重试删自己 temp；不发布 partial；最终只在新一次写完。
+
+**TB-31 CP3 临时完成、发布前 kill**
+
+- 初始 DB：同 TB-29。
+- 操作：hook `temp-ready` ready → 父 kill。
+- 预期 DB：prepared；temp 完整；无最终。
+- 预期文件：完整 temp；无最终。
+- 断言：重试不把 temp 当最终；清理后重新写。
+
+**TB-32 CP4 发布后、DB 前 kill**
+
+- 初始 DB：A prepared；无文件。
+- 操作：hook `after-publish` ready → 父 kill（Windows TerminateProcess）。
+- 预期 DB：prepared；digest NULL；active=1。
+- 预期文件：完整最终；无 temp。
+- 断言：重启 `archiveWriteFile` 收养 → file_written；文件不重写；digest 正确；只有一份文件。
+
+**TB-33 CP5 UPDATE 后、COMMIT 前 kill**
+
+- 初始 DB：A prepared。
+- 操作：hook `after-update` ready → 父 kill。
+- 预期 DB：prepared（SQLite 回滚）；digest NULL；active=1。
+- 预期文件：完整最终。
+- 断言：同 TB-32；恢复后 file_written；不重复发布。
+
+**TB-34 CP6 COMMIT 已提交、调用方未知**
+
+- 初始 DB：A prepared。
+- 操作：child 写；hook `after-commit`；child `process.kill(pid,'SIGKILL')`；父看到异常退出。
+- 预期 DB：`file_written`；digest/count/ids 正确。
+- 预期文件：完整最终；无 temp。
+- 断言：父调 `reconcileArchiveFile` → `committed`；`archiveWriteFile` 幂等；真实 COMMIT 未知，不用 fake。
+
+**TB-35 CP6 COMMIT 未提交、调用方未知**
+
+- 初始 DB：A prepared。
+- 操作：hook `before-commit`；child self-kill。
+- 预期 DB：prepared；digest NULL。
+- 预期文件：完整最终（发布已完成）。
+- 断言：`reconcileArchiveFile` → `prepared`（不判成功）；T3 重做 → file_written；不 failed。
+
+**TB-36 发布后 DB 失败**
+
+- 初始 DB：A prepared。
+- 操作：hook 在 T3 前注入一个 DB 错误（非 COMMIT），让事务回滚；不 fake COMMIT。
+- 预期 DB：prepared；digest NULL；active=1。
+- 预期文件：完整最终。
+- 断言：文件不删（A 行）；返回冲突/暂时性；重试收养；不 failed。
+
+#### F. 并发与幂等
+
+**TB-37 两进程同 archive_id**
+
+- 初始 DB：A prepared。
+- 操作：两个 child 同时 `archiveWriteFile`（不同连接）。
+- 预期 DB：file_written；只有一行；digest 一致；无 archive_events。
+- 预期文件：只有一份；无 temp。
+- 断言：一个成功、一个幂等/重试；无重复写；无 `SQLITE_BUSY` 泄漏。
+
+**TB-38 两进程不同 archive_id、大小写别名同目标**
+
+- 初始 DB：两 A prepared，同一 fp，path 分别为 `name.json` 与 `NAME.json`（DB 字符串不同，唯一索引允许；Windows 文件系统上是同一目标）。
+- 操作：两个 child 同时 `archiveWriteFile`（不同连接）。
+- 预期 DB：恰好一个 `file_written`；另一个确定性 `failed`（`ARCHIVE_FILE_TARGET_OWNED`/`TARGET_EXISTS`，active=0）；不共享；失败方不得被重试成第二个 file_written，除非新 attempt 换 path。
+- 预期文件：Windows 下只有一个文件；内容属于胜者；不覆盖；另一行不得指向同一文件。
+- 断言：大小写归一化预检 + `link`/`O_EXCL` 兜底；失败方不删文件；POSIX 用例跳过或按两个不同文件断言（平台分支显式）。
+
+**TB-39 大小写变体**
+
+- 初始 DB：A prepared path `Arc-X.json`；另一 row `arc-x.json`/旧根同文件。
+- 操作：写/读。
+- 预期：归一化同一目标；冲突；不产生两个文件。
+- 断言：`caseCollision`；Windows 下只有一个文件。
+
+**TB-40 锁/deadline 隔离**
+
+- 初始 DB：A prepared；另一无关写者。
+- 操作：hook 让 fsync 慢于 `B_DEADLINE_MS`（模拟慢 I/O），同时另一连接写 events。
+- 预期：B 超时 `ARCHIVE_FILE_IO_TIMEOUT`；无关写者成功；DB 仍 prepared；无文件/只 temp。
+- 断言：编码/fsync 不在 gate/DB 写锁内；不把 30s 总 deadline 拖垮无关写。
+
+#### G. 确定性失败与重试身份
+
+**TB-41 prepared→failed + active 释放**
+
+- 初始 DB：A prepared；目标 path 存在孤儿文件（无 DB 行）且内容不同。
+- 操作：`archiveWriteFile`。
+- 预期 DB：failed + error（`ARCHIVE_FILE_ORPHAN`）+ active=0；items 保留；同一事务。
+- 断言：`archive_items.active=0` 与 failed 同 COMMIT；文件不变。
+
+**TB-42 failed 后 A 重试新 attempt**
+
+- 初始 DB：TB-41 后 failed。
+- 操作：A `archivePrepare` 同 ids（不带 archiveId / 带 archiveId 两种）。
+- 预期：不带 id → 新 archive_id/name/path；带 id → 同 archive_id 新 name/path；旧 failed 保留；指纹查询不命中 failed。
+- 断言：B 只认非 failed 新行；旧 failed 不被推进；新 path 不撞旧 path。
+
+**TB-43 failed COMMIT 未知**
+
+- 初始 DB：A prepared，确定性失败条件。
+- 操作：`markPreparedFailed` 后 hook `before-commit` kill（真实）。
+- 预期：DB 仍 prepared（未提交）或 failed（已提交但未知）；重启 `reconcileFailedArchive` 只认 failed+active=0；未提交则重做失败事务。
+- 断言：不把 prepared 当 failed；不删文件。
+
+#### H. Windows 与非 ASCII
+
+**TB-44 Windows 真实 TerminateProcess**
+
+- 初始 DB：A prepared。
+- 操作：child 在 `after-publish`/`after-commit` 被父 TerminateProcess；父用 Windows API/Node `process.kill`（真实进程终止）。
+- 预期：无僵尸锁；临时文件可清理；最终文件完整或缺失；DB 状态按 CP4/CP6；重试/repair 成功。
+- 断言：不假设“进程会清理”；不留下无法识别的占位；文件句柄释放后 retry 成功。
+
+**TB-45 非 ASCII/空格工作区回归**
+
+- 初始 DB：临时目录含中文/空格；`sqlite-adapter.test.mjs` 用 `fileURLToPath`。
+- 操作：跑 `archive-b.test.mjs` + 现有 N/X/AF/AG。
+- 预期：路径解析正确；B 文件路径可写；无双重编码。
+- 断言：`new URL(...).pathname` 已替换；`:507` 不二次编码；测试在非 ASCII 路径通过。
+
+**TB-46 repair 孤儿/legacy 只读**
+
+- 初始 DB：legacy 各状态 + A 各状态；孤儿文件。
+- 操作：`repairArchives`。
+- 预期：A prepared 无文件保留；A prepared+合法 → file_written；A file_written/indexed 不变；legacy 全不变；孤儿只报；completed 跳过。
+- 断言：无删除、无 complete、无 index；报告结构完整。
+
+### 10.3 覆盖映射
+
+| 用户要求 | 测试 |
+| --- | --- |
+| TA-9 同名 | TB-06、TB-09、TB-10、TB-12、TB-13、TB-39 |
+| 正常写入/digest | TB-01、TB-02、TB-03 |
+| 四个崩溃点 | TB-29（CP1）、TB-32（CP4）、TB-33（CP5）、TB-34（CP6） |
+| 重复/并发 | TB-03、TB-37、TB-38、TB-39 |
+| 旧/新路径读取 | TB-18、TB-19、TB-20、TB-21 |
+| prepared 无文件 repair | TB-22、TB-27 |
+| 缺文件/损坏/digest 不匹配 | TB-04、TB-05、TB-25、TB-26 |
+| Windows 真实子进程崩溃 | TB-32、TB-34、TB-44 |
+| 确定性失败 | TB-06、TB-07、TB-08、TB-41、TB-42、TB-43 |
+| legacy 泄漏/归属/gate/孤儿 | TB-11、TB-14、TB-15、TB-16、TB-17 |
+| 锁/deadline | TB-40 |
+
+## 11. 未决问题（只列需要裁决的）
+
+以下问题本文已给出默认决定；如果用户/ChatGPT 不裁决，按“默认”执行，但必须在实现前确认。
+
+| 编号 | 问题 | 本文默认 | 需要谁裁决 |
 | --- | --- | --- | --- |
-| A 的进程内 `gate` | 同一个内核实例 | 串行化同进程的 prepare/write/inspect | 跨进程 |
-| SQLite `BEGIN IMMEDIATE` | 同 DB 的所有协作进程 | **跨进程互斥**；覆盖“读清单→写文件→UPDATE→COMMIT”整个窗口 | 非协作进程（手工脚本、外部编辑器） |
-| `archives.name` PK / `(fp,path)` / `archive_id` 部分唯一 / claim 唯一 | DB 行 | 身份、claim、raw path 的唯一性 | 绝对 vs 相对、大小写、跨 `fp` 的物理同文件 |
-| 写事务内 `assertNoForeignTarget` | DB 行 + 解析后的物理路径 | 补上上一条的缺口 | 非协作进程 |
-| `link` no-clobber | 文件系统 | 最后一道“不覆盖”保护 | 半写窗口（fallback 占位方案有，但由 DB 提交点兜底） |
-| 文件锁（`*.lock`） | — | **B 不引入** | — |
+| Q1 | B 是否可以在 B 阶段就把内核 `archiveDir`/`meta().archiveDir` 从旧根切到新根，并同步改 A-25 断言？ | 可以；B 不改 C/D，但内核根切换是 B 的前置；A-25 断言在 B 测试更新 | 用户/架构 |
+| Q2 | failed 行保留多久？是否要 TTL/GC？ | 永久保留，不自动 GC；审计/重试诊断优先 | 用户/运维 |
+| Q3 | prepared + 损坏/部分最终文件：repair 应保留 prepared 报冲突，还是自动置 failed 释放 claim？ | 保留 prepared + conflict；只有发布前确定性错误才 failed | 用户/架构 |
+| Q4 | legacy 无 row 的孤儿文件，是否允许 `archiveWrite` 自动收养同内容文件？ | 允许，仅 legacyWire 内容等价且无 active claim；A 行一律不收养 | 用户/安全 |
+| Q5 | `archive_events` 已存在同 id、不同 archive_name 时，legacy 写应失败还是静默跳过？ | 失败 `ARCHIVE_EVENT_ALREADY_ARCHIVED`，回滚，不抢归属 | 用户/数据一致性 |
+| Q6 | 是否加全局 `UNIQUE(path)` 索引/文件锁来彻底禁止跨 fp 同目标？ | 不加；路径随机 + 全表预检 + no-clobber；残余竞态记录在案 | 用户/架构 |
+| Q7 | Windows 无 hard link 时，是否接受 `O_EXCL` 直接写最终文件（崩溃可能留下 partial 最终文件）？ | 接受；no-clobber 优先；repair 报冲突不覆盖 | 用户/Windows 负责人 |
+| Q8 | C/D 对 `file_written` 的读取是否必须重新验 digest，还是信任 B？ | 必须重验；B 的返回值不作为 C/D 的信任凭证 | C/D 设计者 |
 
-为什么不用文件锁：
+## 12. 边界与交付声明
 
-- 文件锁需要处理 stale lock、PID 复用、Windows 共享模式、锁文件本身被 AV 占用等一整套问题；
-- SQLite 写锁已经提供跨进程互斥，且进程死亡自动释放；
-- `link` 的 `EEXIST` 已经保证即使锁失效也不会覆盖；
-- 若未来出现非 SQLite 写入者，再单独评估文件锁，不塞进 B。
-
-代价：B 在 `fsync`/`link` 期间持有 DB 写锁。缓解：
-
-- payload 由 A 的批量上限约束（A 的 prepare 输入规模已有界；B 不放大）；
-- 文件写在本地同目录，避免网络盘；
-- 其它写者用现有 `busy_timeout`/deadline 重试；B 的错误 `stage` 可区分“等锁”与“写文件”。
-
-### 8.5 返回值
-
-`archiveWriteFile` 成功返回：
-
-```
-{
-  archiveId, name,
-  status: 'file_written' | 'indexed' | 'completed',  // 幂等命中时是实际状态；B 自己推进时是 file_written
-  path: row.path,            // A 行=相对路径；B 主入口不接受 legacy 行
-  absPath,                   // 实际命中的绝对路径（A 行 = 新根）
-  digest, count,
-  adopted: boolean,          // 是否复用了已存在文件
-  already: boolean,          // 调用前已是 file_written/indexed/completed
-  warnings: []               // 例如 tempLeftover、durability best-effort
-}
-```
-
-`archiveWrite` 成功返回：
-
-```
-{ file, digest, count, idempotent?: true, legacyPath?: true, adopted?: true, warnings?: [] }
-```
-
-错误一律抛 `KernelError`（`code`、`info`），不返回半成功对象。
-
-### 8.6 确定性失败时的 claim 释放
-
-`ARCHIVE_SOURCE_MISSING` / `ARCHIVE_SOURCE_CHANGED` / `ARCHIVE_SOURCE_COUNT_MISMATCH` 表示“A 固定的清单已经不能代表热区内容”。B 的处理（T2，单独事务）：
-
-1. `UPDATE archives SET status='failed', error=?, updated_at=? WHERE name=? AND status='prepared'`；
-2. `UPDATE archive_items SET active=0 WHERE archive_name=?`；
-3. COMMIT。
-
-为什么 `active=0`：`ux_archive_items_claim`（`schema.sql:150`）按 `active=1` 阻止同一事件被另一个未完成任务认领；失败的意图不应永久占住事件。置 `failed` + `active=0` 后，A 可以用同一 `archive_id` 重新 prepare（`ux_archives_fp_archive_id` 的条件是 `status <> 'failed'`）。
-
-注意：这**不删除任何热区事件**，也不删除 `archive_items` 行（保留审计），符合“failed 绝不删除热区”（`schema.sql:115`）。
-
-## 9. API / 实现改动清单（不写代码）
-
-### 9.1 拟改文件与函数
-
-| 文件 | 函数/位置 | 改动 | 类型 |
-| --- | --- | --- | --- |
-| `whale/tools/lib/storage/sqlite-kernel.mjs` | `createSqliteKernel` 的 `archiveDir`（`:98-99`） | 改为 `archiveRootFor(dbPath)`；只 mkdir 新根；记录 `legacyArchiveDir` | 修改 |
-| 同上 | `meta()`（`:594`） | `archiveDir` 新根；新增 `legacyArchiveDir` | 修改 |
-| 同上 | `archiveWrite`（`:355-393`） | 重写为 §4.3：事务内预检、临时文件、no-clobber、canonical `eventHash`、幂等/冲突、补偿 | 重写 |
-| 同上 | 新增 `archiveWriteFile(archiveId)` | §3 的 B 主入口 | 新增 |
-| 同上 | `archiveRead`（`:582-593`） | 统一解析器；`ARCHIVE_NOT_READY`/`ARCHIVE_FILE_MISSING`；字节 digest | 修改 |
-| 同上 | `archiveInspect`（`:538-581`） | 统一解析器；增加 `tempExists/tempPath/targetKind`（只读） | 修改 |
-| 同上 | 内部 helpers | `isSafeArchiveName`、`resolveArchiveAbsPath`、`resolveArchiveCandidates`、`assertNoForeignTarget`、`loadManifest`、`loadSourceEvents`、`encodePayload`、`writeTempArchive`、`publishNoClobber`、`verifyArchiveFile`、`adoptExistingFile`、`advanceToFileWritten`、`reconcileCommit`、`publishArchiveFile`（repair 补文件复用） | 新增 |
-| `whale/tools/lib/sqlite/init.mjs` | `archiveRelPath`（`:115-121`） | **保持原样**（A 的 prepare 依赖它；B 不在 A 的输入校验里加严）；新增 `isSafeArchiveName` 由 B 入口调用，保留名/长度/单段规则不反向改变 A 已接受的名字 | 新增 helper |
-| 同上 | 新增 `resolveArchiveAbsPath(root, p)` | §2.2 的唯一实现，供 kernel/store 共用 | 新增 |
-| `whale/tools/lib/sqlite/store.mjs` | `repairArchives`（`:531-584`） | 按 §7 重写；删除 `dropped-empty-prepared`；A 行止于 `file_written`；逐行事务；占位隔离 | 重写 |
-| 同上 | `readArchivePayload`（`:131-151`） / `archivePathFor`（`:125-129`） | 统一解析器；修正 `archivePathFor` 的绝对路径拼接或删除未用函数 | 修改 |
-| `whale/tests/archive-b.test.mjs` | 新增 | §10 的 TB 用例 | 新增 |
-| `whale/tests/archive-a.test.mjs` 等 | 见 §7.6 | 更新旧行为断言 | 修改（B 实现时） |
-
-### 9.2 不改什么
-
-- **不改** `whale/docs/phase2/schema.sql`：B 不新增列/索引/触发器。现有 `archives` 的字段足够（`status`、`digest`、`count`、`path`、`archive_id`、`expected_count`）；`archive_items` 足够。
-- **不改** `whale/tools/lib/sqlite/migrate.mjs`：旧根导入、`verify` 的 `path.join`（`:923`）属于 P3；B 只标注。
-- **不改** `whale/tools/lib/storage/port.mjs`：port 没有 `archivePrepare`/`archiveWriteFile` 的暴露；B 不扩 port。
-- **不改** `whale/tools/lib/life-archive.mjs`：它写 JSON 状态的 `archive/`，与 SQLite 内核是不同存储；B 不碰。
-- **不碰** C/D 的 `indexArchive`/`completeArchive` 语义（除了 `repairArchives` 对 A 行的阶段限制）。
-- **不碰** 生产目录、部署、桃桃、`main`。
-
-### 9.3 是否需要 schema 变更
-
-不需要。理由：
-
-- `file_written` 已在 CHECK 中（`schema.sql:121`）；
-- `digest`、`count`、`path`、`archive_id`、`expected_count` 已存在；
-- `archive_items` 已能表达清单；
-- 规范化路径唯一性用应用层预检（§2.6），不引入需要回填的列。
-
-若审查要求 DB 级规范化路径唯一，建议另开“schema vNext”工单（新增 `path_key` + 回填 + 唯一索引），不要混进 B。
-
-## 10. 完整测试矩阵
-
-说明：所有 TB 用例都在临时目录创建独立 DB；涉及真实崩溃的用 `child_process.spawn` 启动子进程，子进程在指定 hook 点被父进程 `kill('SIGKILL')`（Windows 上为 `TerminateProcess`），而不是在进程内 `throw` 模拟。每组都断言 DB 行、最终文件字节、临时文件、以及 `archiveRead` 的可用性。
-
-| ID | 初始状态 | 操作 | 故障注入 | 预期 DB | 预期文件 | 关键断言 |
-| --- | --- | --- | --- | --- | --- | --- |
-| TB-01 | A prepare 成功，热区完整 | `archiveWriteFile(id)` | 无 | `file_written`，digest/count 正确，`archive_events` 0 行，`events` 仍在 | 新根下文件存在，payload `{version:1,events}`，顺序 `(at,id)` | digest 等于字节 sha256；逐条 hash 等于 items；`archiveRead` 可读；C/D 未发生 |
-| TB-02 | TB-01 成功后 | 再次 `archiveWriteFile(id)` | 无 | 仍 `file_written` | 文件字节/mtime 不变 | 返回 `already:true`；无新临时文件 |
-| TB-03 | 一个 completed 归档 `a1`，旧文件字节 B | `archiveWrite('a1', 不同payload)` | 无 | 行不变 | 文件字节仍 B、digest 不变 | 抛 `ARCHIVE_NAME_TAKEN`；`archiveRead` 仍成功；无临时文件 |
-| TB-04 | 同上 | `archiveWrite('a1', 相同payload)` | 无 | 行不变 | 文件字节不变，未被重写 | 返回 `idempotent:true`；inode/mtime 不变 |
-| TB-05 | TB-01 后 | 手工改文件一个字节 | 无 | 行 `file_written` digest 不变 | 被改 | `archiveRead` → `ARCHIVE_DIGEST_MISMATCH`；`archiveInspect` 显示 fileDigest 不同 |
-| TB-06 | prepared，无文件 | 子进程在 `BEGIN` 后、临时文件前被杀 | SIGKILL | prepared | 无文件/无临时 | 重试成功；无 failed |
-| TB-07 | prepared | 子进程在临时文件写到一半被杀 | SIGKILL | prepared | 部分临时，无最终 | repair 清理临时；prepared 保留；重试成功 |
-| TB-08 | prepared | 子进程在临时 fsync 后、发布前被杀 | SIGKILL | prepared | 完整临时，无最终 | repair 清理/保留临时；重试成功 |
-| TB-09 | prepared | 子进程在 `link` 成功、`unlink(tmp)` 前被杀 | SIGKILL | prepared | 最终合法 + 临时（同 inode） | 重试收养 → `file_written`；临时被清理；digest 一致 |
-| TB-10 | prepared | 子进程在发布后、UPDATE 前被杀 | SIGKILL | prepared | 最终合法 | 重试收养 → `file_written`；不重写文件 |
-| TB-11 | prepared | 子进程在 UPDATE 后、COMMIT 前被杀 | SIGKILL | prepared（回滚） | 最终合法 | 重试收养；无重复行 |
-| TB-12 | prepared | 注入 COMMIT 未知（父进程在 commit 边界杀/或 fake） | 进程崩溃 | 可能是 prepared 或 file_written | 最终合法 | 重启后只读重读能判定；`safeToRetry`；最终 `archiveRead` 成功 |
-| TB-13 | prepared | 两个子进程同时 `archiveWriteFile(同一id)` | 并发 | 一行 `file_written` | 一个最终文件 | 两个结果都成功（一个 `already:true`）；无第二个文件/无临时残留 |
-| TB-14 | 手工构造两个 prepared 行指向同一目标（不同 archive_id） | 对第二个调用 | 无 | 两行仍 prepared（或第一行推进） | 第一行文件不动 | 第二个抛 `ARCHIVE_FILE_TARGET_EXISTS`；文件字节不变 |
-| TB-15 | 旧 `archiveWrite` 绝对路径行 + 文件在旧根 | `archiveRead`/`archiveInspect` | 无 | 不变 | 旧文件不动 | 读取成功；`legacy:true`；`absPath` 原样 |
-| TB-16 | A prepared 行，新根文件 | 把 `process.cwd()` 改到任意目录后 `archiveRead` | 无 | 不变 | 新根文件 | 仍能读；证明不依赖 CWD |
-| TB-17 | `completed` 行，相对 path，仅旧根有合法文件（历史内核行） | `archiveRead`/`archiveInspect` | 无 | 不变 | 旧文件不动；新根不创建 | 读取成功且 `legacy:true`；`absPath` 指向旧根；不迁移、不复制 |
-| TB-17b | A `prepared` 行，相对 path，新根无文件、旧根有合法同名文件 | `archiveWriteFile(id)` | 无 | `file_written` | 新根生成新文件；旧根文件字节/mtime 不变 | 不从旧根收养（`legacyPath` 不存在）；`archiveRead` 读新根；旧根只作为 `legacyCandidate` 诊断；不迁移 |
-| TB-17c | `completed` 行，相对 path，新根有损坏文件、旧根有合法文件 | `archiveRead` | 无 | 不变 | 两处文件都不动 | 报 `ARCHIVE_DIGEST_MISMATCH`/`ARCHIVE_FILE_INVALID`，**不回退旧根**、不覆盖新根 |
-| TB-18 | prepared，无文件，无临时 | `repairArchives()` | 无 | 仍 prepared | 无 | 报告 `awaiting-file`；**不得**出现 `dropped-empty-prepared`；行/items 仍在 |
-| TB-19 | prepared，文件合法（模拟崩溃后） | `repairArchives()`（A 行） | 无 | `file_written`，不 `indexed`/`completed` | 文件不变 | `archive_events` 0 行；`events` 仍在；action `adopted-file` |
-| TB-20 | prepared，文件内容与清单不符（外来） | `repairArchives()` | 无 | 仍 prepared | 文件字节不变 | 报告 `conflict`；不删除/不改名；`archiveRead` 仍报 digest/missing |
-| TB-21 | `file_written`，文件被删 | `repairArchives()` | 无 | 状态不变 `file_written` | 从热区重建，digest 等于 `row.digest` | action `restored-file`；不推进 C/D |
-| TB-22 | `file_written`，文件被改（digest 不符） | `repairArchives()` | 无 | 状态不变 | 文件不被覆盖 | 报告 `conflict`；`archiveRead` 报 digest mismatch |
-| TB-23 | `indexed` 缺文件/坏文件；`completed` 坏文件；`failed` | `repairArchives()` | 无 | indexed 按 TB-21/22；completed/failed 跳过 | 不碰 completed 文件 | completed 文件字节不变；failed 无动作 |
-| TB-24 | A prepare 后热区事件被改（hash 变） | `archiveWriteFile(id)` | 无 | `failed`，`error=ARCHIVE_SOURCE_CHANGED`，items `active=0` | 无最终文件 | 热区事件仍在；A 可重新 prepare；`archiveRead` 不返回旧内容 |
-| TB-25 | prepared | Windows 真实子进程在四个点分别被 `TerminateProcess` | 4 次 | 按 §6 矩阵 | 按 §6 矩阵 | 每次重启后 `archiveWriteFile` 或 repair 收敛；旧 completed 归档始终可读且 digest 不变 |
-| TB-26 | 任意 | `archiveWrite` 传入 `../x`、`C:\x`、`CON`、`A1`（大写）、超长名 | 无 | 无行 | 无文件 | 各 `ARCHIVE_FILE_NAME_INVALID`/`ARCHIVE_PATH_*` code 正确；不产生越界文件；不静默转小写 |
-| TB-33 | 两个 A prepared 行：`name='A1'` 与 `name='a1'`（显式大写，手工构造） | `archiveWriteFile(A1)`，再 `archiveWriteFile(a1)` | 无 | A1 推进 `file_written`；a1 保持 prepared | 新根 `A1.json`；无 `a1.json`（大小写同一文件） | 大写被接受；a1 的目标预检报 `ARCHIVE_FILE_TARGET_EXISTS`，不覆盖 |
-| TB-34 | 旧 `archiveWrite` completed 行（绝对路径，旧根文件） | `archiveWrite(name, 相同payload)` | 无 | 不变 | 旧文件字节/mtime 不变；新根不出现同名文件 | 返回 `idempotent:true, legacyPath:true`；不迁移、不重写；`archiveRead` 仍读旧文件 |
-| TB-27 | prepared，子进程正在写临时 | 另一个进程 `repairArchives()` | 并发 | 等锁后看到 `file_written` 或 prepared | 不删除活跃临时 | repair 不破坏进行中的发布；无重复文件 |
-| TB-28 | 新 name，无行 | `archiveWrite` 在 DB 阶段注入失败 | 失败注入 | 无行 | 本次新建最终文件被补偿删除 | 旧归档不受影响；无孤儿（或报告 cleanup 失败） |
-| TB-29 | 外部进程持有 SQLite 写锁 | `archiveWrite('a-lock', ...)` | 外部锁 | 0 行 | 新根无 `a-lock.json` | `MEMORY_DB_BUSY` + `stage='archive'`；不再有孤儿（反转 KI-9） |
-| TB-30 | prepared | 在发布后、UPDATE 前把最终文件改坏（hook） | 篡改 | prepared | 文件被改 | `ARCHIVE_FILE_VERIFY_FAILED`；不写 digest；坏文件按 §5.7 处理 |
-| TB-31 | prepared + 0 字节最终占位 + 同 owner 完整临时 | `repairArchives()` | 模拟 fallback 占位后崩溃 | 仍 prepared | 占位被改名为 `.partial.*`；临时被清理 | action `quarantined-partial`；不删 prepared；不覆盖任何既有文件 |
-| TB-32 | `completed` 行 `a1`，文件存在但被改坏 | `archiveWrite('a1', 相同payload)` | 无 | 行不变 | 坏文件字节不变、不被“幂等修复” | 抛 `ARCHIVE_DIGEST_MISMATCH`；不返回幂等成功；不覆盖 |
-
-覆盖检查：
-
-- 正常写入/digest：TB-01/02/05；
-- TA-9：TB-03/04；
-- 四个崩溃点：TB-06（前）、TB-07/08（临时）、TB-09/10（发布后）、TB-11（UPDATE 后）；
-- 重复/并发：TB-02/13/14/27/29；
-- 旧/新路径读取：TB-15/16/17/17b/17c（A 行不回退旧根、legacy 行旧根回退、新根损坏不回退）；
-- prepared 无文件 repair：TB-18；
-- 缺文件/损坏/digest 不匹配：TB-21/22/23/05；
-- 占位隔离与幂等前文件验证：TB-31/32；
-- A 大写名的写路径与冲突：TB-33；
-- 旧根同名幂等（不迁移）：TB-34；
-- Windows 真实子进程崩溃：TB-25。
-
-测试纪律：
-
-- 不得用“进程内 throw”替代真实崩溃；至少 TB-06/09/11 必须走子进程 hard kill。
-- 每个崩溃用例结束后，除了检查当前操作，还要**先创建一个已完成的旧归档**，断言旧文件字节与 digest 未变（R5 硬约束 6）。
-- 断言使用文件原始字节，不用 `fs.readFileSync(path,'utf8')` 后再 hash（`hash.mjs:59-71` 的字节契约）。
-
-## 11. 未决问题（只列需要 ChatGPT/用户裁决的）
-
-1. **根切换的破坏性**：B 计划把 `meta().archiveDir` 和 `archiveWrite` 都切到新根 `<dbDir>/archive`，这会改变 A-25、KI-5、KI-9 与 `sqlite-adapter` 的断言，并让旧调用方拿到的 `file` 路径变化。是否批准这个破坏性切换？若不批准，备选是“`archiveWrite` 继续写旧根、只有 A 行写新根”，但两套写根会长期并存（我不推荐）。
-2. **写锁跨文件 I/O 的取舍**：B 为了跨进程互斥，计划在 `BEGIN IMMEDIATE` 内完成 `fsync`/`link`/重读。是否接受写锁被文件 I/O 占用（同 DB 的其它写者在此期间等 `busy_timeout`）？若不可接受，需要改用文件锁方案，并接受 stale-lock/Windows 共享模式的额外复杂度。
-3. **prepared 的废弃/GC**：B 明确不删除“prepared 无文件”，但也没有 TTL/abandon API。长期废弃的 prepared 行由谁清理（C/D、运维、还是新增显式 `archiveAbandon`）？B 不在本轮扩权。
-4. **repair 对 legacy 行的处理**：§7.7 允许 `archive_id IS NULL` 的 legacy 行继续 `prepared → completed`，而 A 行只到 `file_written`。是否接受这个双轨？还是 legacy 也降为只到 `file_written`、由 C/D 统一推进？
-5. **损坏文件的处置**：B 选择“永不覆盖、只报告冲突”，即使热区仍在、理论上可以重建。是否接受“保留证据优先于自动恢复”？若要求自动恢复，需要明确隔离/备份策略（`.corrupt-*`）与操作审计。
-6. **payload 契约**：B 计划写 `{version:1, events:[...]}`，事件字段不含 `hash`，`data` 保持原始字符串。C/D 是否同意这是权威文件格式？若 C/D 需要 `archive_id`/`name`/`count` 等元数据，必须现在定，避免 B 写完再改 digest。
-7. **大小写/保留名规则**：B 对 `archiveWrite` 的新 name 拒绝大写、拒绝 Windows 保留名；`archiveWriteFile` 接受 A 已持久化的大写名（用预检把大小写变体变成冲突）。A 的 `archivePrepare` 目前不校验这些，是否由 A 后续提交前移校验？现有 legacy 调用方是否有人依赖大写 `archiveWrite` 名称？若有，需要兼容方案，不能静默改名。
-8. **DB 级规范化路径唯一索引**：B 用“写事务内全表预检”代替 schema 唯一索引。是否接受？若架构审查要求 DB 级不变量，需要另立 schema 变更（`path_key` + 回填 + 唯一索引）并评估历史数据，不能混入 B。
-9. **`archiveRead` 对 prepared 的语义**：B 计划 `digest IS NULL` 时返回 `ARCHIVE_NOT_READY`，而不是尝试读已存在的 prepared 文件。是否同意“历史读取只服务 `file_written` 及之后”？若产品需要“prepare 后立刻可读”，需要单独定义。
-10. **B 的调用方**：B 只提供内核方法，不接 port/调度器/生产。谁在 A 之后、C 之前调用 `archiveWriteFile`（定时任务、写路径尾部、还是恢复工具）？若本轮就要确定集成点，需要额外设计；否则默认留给 C/D 集成。
-
-## 12. 本轮不做
-
-- 不实现任何 `.mjs` 改动；
-- 不改 `schema.sql`；
-- 不改任何测试；
-- 不迁移旧文件；
-- 不 push `main`、不合并、不部署、不恢复桃桃；
-- 不宣称设计已批准。
-
-后续若要进入 B 实现，建议顺序：先做 TB-01/03/18（无崩溃的语义与 TA-9/repair），再做 TB-06/09/11 的真实崩溃，最后做 TB-13/27 的并发与 TB-25 的 Windows 矩阵。
+- 本文只改设计文档；不新增/修改任何 `.mjs`、`.sql`、测试、schema、init、store、main、生产目录、`plugins-src`。
+- 不启动 B 代码，不建库，不合并，不部署，不恢复桃桃。
+- 本文不宣称设计已通过；它只是待架构审查的修订稿。
+- 本轮提交信息：`docs(phase22): revise B archive file design after dual review`。
+- 实现顺序建议：先 TB-01/02/03/22/24，再 TB-06/07/08/41/42，再 TB-29…35，再 TB-37…40，最后 TB-44/45。
