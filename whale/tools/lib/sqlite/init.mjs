@@ -159,38 +159,62 @@ function assertArchiveIdIndexShape(db, entry) {
 
 /**
  * 行为探针：文本形状正确不等于 SQLite 真按预期执行。
- * 同一 (fp, archive_id)：prepared 第二条必须失败；failed 必须可与 prepared 共存；再 prepared 必须失败。
- * 探针在 SAVEPOINT 内完成并回滚，不留下任何行。
+ * 同一 (fp, archive_id)：四种非 failed 状态两两都必须被 UNIQUE 拒绝；failed 允许共存，
+ * 且 failed 之后再插任一非 failed 状态仍必须被拒绝。
+ * 只接受具体 `UNIQUE constraint failed: archives.fp, archives.archive_id`，
+ * 不能把任意插入失败都算作“约束生效”。
+ * 探针在 SAVEPOINT 内完成并回滚；清理失败必须传播，禁止静默提交迁移。
  */
+function isUniqueArchiveIdError(e) {
+  const message = String(e?.message ?? e ?? '')
+  return /UNIQUE constraint failed:\s*archives\.fp,\s*archives\.archive_id/i.test(message)
+}
+
 function assertArchiveIdIndexBehavior(db) {
   const tag = `${Date.now()}-${Math.random().toString(16).slice(2)}`
   const aid = `arcid-00000000-0000-0000-0000-${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`
-  const insert = (n, status) => db.prepare(`INSERT INTO archives
+  let serial = 0
+  const insert = status => db.prepare(`INSERT INTO archives
     (name, fp, status, expected_count, indexed_count, path, created_at, updated_at, archive_id)
-    VALUES(?, ?, ?, 0, 0, ?, 1, 1, ?)`).run(`__probe_${tag}_${n}`, '__probe__', status, `__probe_${tag}_${n}.json`, aid)
-  let secondPreparedFailed = false
-  let failedInserted = false
-  let fourthPreparedFailed = false
+    VALUES(?, ?, ?, 0, 0, ?, 1, 1, ?)`).run(
+    `__probe_${tag}_${serial++}`, '__probe__', status, `__probe_${tag}_${serial}.json`, aid,
+  )
   const conflict = why => storeError('ARCHIVE_ID_INDEX_CONFLICT', `archive_id 索引行为不符：${why}`, {
     index: ARCHIVE_ID_INDEX, why,
   })
+  const nonFailed = ['prepared', 'file_written', 'indexed', 'completed']
+  const expectUnique = status => {
+    let error = null
+    try { insert(status) } catch (e) { error = e }
+    if (!error) throw conflict(`同 (fp, archive_id) 的 ${status} 没有被 UNIQUE 拒绝`)
+    if (!isUniqueArchiveIdError(error)) {
+      throw conflict(`${status} 的插入失败不是 archive_id UNIQUE 约束：${String(error?.message ?? error)}`)
+    }
+  }
+
+  let bodyError = null
   db.exec('SAVEPOINT archive_id_index_probe')
   try {
-    insert(1, 'prepared')
-    try { insert(2, 'prepared') } catch { secondPreparedFailed = true }
-    if (!secondPreparedFailed) throw conflict('两个 prepared 行可以共用同一 (fp, archive_id)')
-    insert(3, 'failed')
-    failedInserted = true
-    try { insert(4, 'prepared') } catch { fourthPreparedFailed = true }
-    if (!fourthPreparedFailed) throw conflict('failed 行没有让出 (fp, archive_id)')
+    insert('prepared')
+    for (const status of nonFailed) expectUnique(status)
+    insert('failed')
+    for (const status of nonFailed) expectUnique(status)
   } catch (e) {
-    if (e?.code === 'ARCHIVE_ID_INDEX_CONFLICT') throw e
-    throw conflict(`探针插入失败：${String(e?.message ?? e)}`)
+    bodyError = e
   } finally {
-    try { db.exec('ROLLBACK TO archive_id_index_probe') } catch { /* 已回滚 */ }
-    try { db.exec('RELEASE archive_id_index_probe') } catch { /* 已释放 */ }
+    const cleanup = []
+    try { db.exec('ROLLBACK TO archive_id_index_probe') } catch (e) { cleanup.push(`ROLLBACK TO 失败：${String(e?.message ?? e)}`) }
+    try { db.exec('RELEASE archive_id_index_probe') } catch (e) { cleanup.push(`RELEASE 失败：${String(e?.message ?? e)}`) }
+    if (cleanup.length > 0) {
+      // 清理失败时绝不允许提交迁移；保留 bodyError 信息帮助定位。
+      const suffix = bodyError ? `；原探针错误：${String(bodyError?.message ?? bodyError)}` : ''
+      throw conflict(`SAVEPOINT 清理失败：${cleanup.join('；')}${suffix}`)
+    }
   }
-  if (!failedInserted) throw conflict('failed 行未能插入')
+  if (bodyError) {
+    if (bodyError?.code === 'ARCHIVE_ID_INDEX_CONFLICT') throw bodyError
+    throw conflict(`探针执行失败：${String(bodyError?.message ?? bodyError)}`)
+  }
 }
 
 /**

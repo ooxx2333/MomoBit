@@ -528,33 +528,48 @@ export function createSqliteKernel(opts = {}) {
       } finally { release() }
     },
     archiveInspect: async name => {
-      assertNotPoisoned()
-      const key = String(name ?? '').replace(/\.json$/, '')
-      const row = db.prepare('SELECT * FROM archives WHERE name = ? AND fp = ?').get(key, fp)
-      if (!row) throw new KernelError('ARCHIVE_NOT_FOUND', `归档不存在：${key}`, { name: key })
-      const absPath = archiveAbsPath(archiveRootFor(dbPath), row.path)
-      const f = inspectFile(absPath)
-      if (f.error) {
-        throw new KernelError('ARCHIVE_READ_FAILED', `归档文件不可读（${f.error}）：${absPath}`, {
-          name: key, absPath, causeCode: f.error, cause: f.message,
-        })
-      }
-      return {
-        status: row.status,
-        archiveId: row.archive_id ?? null,
-        name: row.name,
-        path: row.path,
-        absPath,
-        fileExists: f.fileExists,
-        fileBytes: f.fileBytes,
-        fileDigest: f.fileDigest,
-        expectedCount: row.expected_count,
-        indexedCount: row.indexed_count,
-        attempt: row.archive_id ? attemptOf(row.archive_id) : 1,
-        idsDigest: row.ids_digest ?? null,
-        completed: row.status === 'completed',
-        legacy: row.archive_id === null,
-      }
+      // P1-1：观察也必须走 ConnectionGate，不能绕过事务栅栏去读同连接里未提交的行。
+      const release = await gate.acquire(clock() + OP_DEADLINE_MS, 'gate')
+      try {
+        // 获取 gate 后再检查 poison：等待期间连接可能已被其它失败路径关闭。
+        assertNotPoisoned()
+        const key = String(name ?? '').replace(/\.json$/, '')
+        const row = db.prepare('SELECT * FROM archives WHERE name = ? AND fp = ?').get(key, fp)
+        // A-18：与 JSON 后端统一——未知归档不是错误，返回 status:null + 文件证据；
+        // 非法 name 仍由 archiveRelPath 拒绝。archiveRead 保持原有语义不变。
+        const relPath = row?.path ?? archiveRelPath(key)
+        const absPath = archiveAbsPath(archiveRootFor(dbPath), relPath)
+        const f = inspectFile(absPath)
+        if (f.error) {
+          throw new KernelError('ARCHIVE_READ_FAILED', `归档文件不可读（${f.error}）：${absPath}`, {
+            name: key, absPath, causeCode: f.error, cause: f.message,
+          })
+        }
+        if (!row) {
+          return {
+            status: null, archiveId: null, name: key, path: key, absPath,
+            fileExists: f.fileExists, fileBytes: f.fileBytes, fileDigest: f.fileDigest,
+            expectedCount: null, indexedCount: null, attempt: 1, idsDigest: null,
+            completed: null, legacy: true,
+          }
+        }
+        return {
+          status: row.status,
+          archiveId: row.archive_id ?? null,
+          name: row.name,
+          path: row.path,
+          absPath,
+          fileExists: f.fileExists,
+          fileBytes: f.fileBytes,
+          fileDigest: f.fileDigest,
+          expectedCount: row.expected_count,
+          indexedCount: row.indexed_count,
+          attempt: row.archive_id ? attemptOf(row.archive_id) : 1,
+          idsDigest: row.ids_digest ?? null,
+          completed: row.status === 'completed',
+          legacy: row.archive_id === null,
+        }
+      } finally { release() }
     },
     archiveRead: async name => {
       const release = await gate.acquire(clock() + OP_DEADLINE_MS)

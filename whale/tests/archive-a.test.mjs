@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { createSqliteKernel } from '../tools/lib/storage/sqlite-kernel.mjs'
-import { ARCHIVE_ID_INDEX } from '../tools/lib/sqlite/init.mjs'
+import { ARCHIVE_ID_INDEX, migrateArchiveId } from '../tools/lib/sqlite/init.mjs'
 import { eventHash } from '../tools/lib/sqlite/hash.mjs'
 
 const NODE = process.execPath
@@ -161,20 +161,61 @@ test('A-5 输入/冲突零写入：EMPTY/DUPLICATE/ID_INVALID/NAME_INVALID/NAME_
   k.close()
 })
 
-test('A-6 并发首建：6 个子进程各 prepare 不同清单，全部成功且清单完整', async () => {
+test('A-6 并发首建：6 个真实子进程 barrier 同时 prepare，逐归档核对，失败进程零残留', async () => {
   const dir = tmp('conc')
-  const runs = Array.from({ length: 6 }, (_, i) => new Promise((resolve, reject) => {
-    const c = spawn(NODE, [CHILD, 'prepare', dir, `c${i}`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const tags = Array.from({ length: 6 }, (_, i) => `c${i}`)
+  const waitFile = async (file, label) => {
+    const deadline = Date.now() + 20000
+    while (!fs.existsSync(file)) {
+      if (Date.now() > deadline) throw new Error(`等待 ${label} 超时`)
+      await new Promise(r => setTimeout(r, 10))
+    }
+  }
+  const runChild = (args) => new Promise((resolve) => {
+    const c = spawn(NODE, [CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''; let err = ''
     c.stdout.on('data', d => { out += d })
     c.stderr.on('data', d => { err += d })
-    c.on('exit', code => code === 0 ? resolve(JSON.parse(out.trim())) : reject(new Error(`child ${i} exit ${code}: ${err}`)))
-  }))
-  const all = await Promise.all(runs)
+    c.on('exit', code => resolve({ code, out, err }))
+  })
+
+  const children = tags.map(tag => runChild(['prepare-barrier', dir, tag]))
+  await Promise.all(tags.map(tag => waitFile(path.join(dir, `started-${tag}`), `started-${tag}`)))
+
+  // 失败进程：同一目录、同一真实 SQLite；它必须在 go 之前失败，且不留下 archives/items。
+  const failed = await runChild(['prepare-fail', dir])
+  assert.notEqual(failed.code, 0)
+  assert.match(failed.err, /ARCHIVE_EVENT_MISSING/)
+
+  fs.writeFileSync(path.join(dir, 'go'), '1')
+  const results = await Promise.all(children)
+  for (const [i, r] of results.entries()) {
+    assert.equal(r.code, 0, `child ${i} exit ${r.code}: ${r.err}`)
+  }
+  const all = results.map(r => JSON.parse(r.out.trim()))
   assert.equal(new Set(all.map(r => r.name)).size, 6)
+
   const k = createSqliteKernel({ dir })
   assert.equal(rows(k, "SELECT count(*) AS n FROM archives WHERE status = 'prepared'")[0].n, 6)
   assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 12)
+  for (const [i, r] of all.entries()) {
+    const ids = [`${tags[i]}-a`, `${tags[i]}-b`]
+    const row = rows(k, 'SELECT * FROM archives WHERE name = ?', r.name)[0]
+    assert.ok(row, `归档 ${r.name} 存在`)
+    assert.equal(row.archive_id, r.archiveId)
+    assert.equal(row.expected_count, 2)
+    assert.equal(row.ids_digest, sha256([...ids].sort().join('\n')))
+    const got = items(k, r.name)
+    assert.deepEqual(got.map(x => x.event_id).sort(), [...ids].sort())
+    assert.ok(got.every(x => x.active === 1))
+    for (const [j, id] of ids.entries()) {
+      assert.equal(got.find(x => x.event_id === id).event_hash,
+        eventHash({ id, fp: 'default', at: 1700000000000 + j, kind: 'test', text: id }))
+    }
+  }
+  // 失败进程没有残留：没有 arc-* 之外的 archives，也没有 missing-event 的清单。
+  assert.equal(rows(k, "SELECT count(*) AS n FROM archives WHERE name LIKE 'arc-fail%'")[0].n, 0)
+  assert.equal(rows(k, "SELECT count(*) AS n FROM archive_items WHERE event_id = 'missing-event'")[0].n, 0)
   k.close()
 })
 
@@ -226,30 +267,52 @@ test('A-8 COMMIT 已落盘但抛错：回滚无活动事务 → 视为 committed
   k.close()
 })
 
-test('A-9 SIGKILL：prepare 后强杀，重开只能看到 0 行或完整 prepared（2 条清单）', async () => {
-  const dir = tmp('kill')
-  const child = spawn(NODE, [CHILD, 'prepare-hold', dir], { stdio: ['ignore', 'pipe', 'pipe'] })
-  const ready = path.join(dir, 'ready.json')
-  const deadline = Date.now() + 20000
-  while (!fs.existsSync(ready)) {
-    if (Date.now() > deadline) throw new Error('child 未就绪')
-    await new Promise(r => setTimeout(r, 50))
+test('A-9 SIGKILL 三轮：COMMIT 后与 COMMIT 前，独立目录，重开验证原子性', async () => {
+  const waitFile = async (file, label) => {
+    const deadline = Date.now() + 20000
+    while (!fs.existsSync(file)) {
+      if (Date.now() > deadline) throw new Error(`等待 ${label} 超时`)
+      await new Promise(r => setTimeout(r, 10))
+    }
   }
-  assert.equal(child.exitCode, null, '写 ready 后子进程必须仍存活')
-  assert.equal(child.kill('SIGKILL'), true, 'SIGKILL 应被接受')
-  const [code, signal] = await new Promise(r => child.on('exit', (c, s) => r([c, s])))
-  if (process.platform === 'win32') assert.notEqual(code, 0, `Windows 强杀应非 0 退出（code=${code}, signal=${signal}）`)
-  else assert.equal(signal, 'SIGKILL')
-  const k = createSqliteKernel({ dir })
-  const row = rows(k, "SELECT * FROM archives WHERE name = 'arc-kill'")[0]
-  assert.ok(row, 'prepare 已 COMMIT 并写 ready，重开必须看到 prepared 行')
-  assert.equal(row.status, 'prepared')
-  assert.equal(items(k, 'arc-kill').length, 2)
-  assert.ok(items(k, 'arc-kill').every(i => i.active === 1))
-  const insp = await k.archiveInspect('arc-kill')
-  assert.equal(insp.status, 'prepared')
-  assert.equal(insp.fileExists, false)
-  k.close()
+  const killAt = async (child, ready, label) => {
+    await waitFile(ready, label)
+    assert.equal(child.exitCode, null, `${label}：写 ready 后子进程必须仍存活`)
+    const exited = new Promise(r => child.on('exit', (c, s) => r([c, s])))
+    assert.equal(child.kill('SIGKILL'), true, `${label}：SIGKILL 应被接受`)
+    const [code, signal] = await exited
+    if (process.platform === 'win32') assert.notEqual(code, 0, `${label}：Windows 强杀应非 0 退出（code=${code}, signal=${signal}）`)
+    else assert.equal(signal, 'SIGKILL', `${label}：必须是真实 SIGKILL`)
+  }
+
+  for (let round = 0; round < 3; round++) {
+    // 1) COMMIT 已完成后强杀：重开必须看到完整 prepared + 2 条 active 清单。
+    const afterDir = tmp(`kill-after-${round}`)
+    const afterChild = spawn(NODE, [CHILD, 'prepare-hold', afterDir], { stdio: ['ignore', 'pipe', 'pipe'] })
+    await killAt(afterChild, path.join(afterDir, 'ready.json'), `after-${round}`)
+    const kAfter = createSqliteKernel({ dir: afterDir })
+    const row = rows(kAfter, "SELECT * FROM archives WHERE name = 'arc-kill'")[0]
+    assert.ok(row, `after-${round}：重开必须看到已提交的 prepared 行`)
+    assert.equal(row.status, 'prepared')
+    assert.equal(items(kAfter, 'arc-kill').length, 2)
+    assert.ok(items(kAfter, 'arc-kill').every(i => i.active === 1))
+    const inspAfter = await kAfter.archiveInspect('arc-kill')
+    assert.equal(inspAfter.status, 'prepared')
+    assert.equal(inspAfter.fileExists, false)
+    kAfter.close()
+
+    // 2) COMMIT 之前强杀：事务未提交，重开必须是 0 行/0 清单，不能有半份。
+    const beforeDir = tmp(`kill-before-${round}`)
+    const beforeChild = spawn(NODE, [CHILD, 'prepare-commit-hold', beforeDir], { stdio: ['ignore', 'pipe', 'pipe'] })
+    await killAt(beforeChild, path.join(beforeDir, 'ready-commit.json'), `before-${round}`)
+    const kBefore = createSqliteKernel({ dir: beforeDir })
+    assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM archives')[0].n, 0, `before-${round}：未提交事务不能留下 archives`)
+    assert.equal(rows(kBefore, 'SELECT count(*) AS n FROM archive_items')[0].n, 0, `before-${round}：未提交事务不能留下清单`)
+    const miss = await kBefore.archiveInspect('arc-kill')
+    assert.equal(miss.status, null)
+    assert.equal(miss.fileExists, false)
+    kBefore.close()
+  }
 })
 
 test('A-10 archiveInspect 四态 + legacy 绝对 path：文件证据真实，不伪造状态', async () => {
@@ -301,10 +364,15 @@ test('A-11 archiveRead 完全不变：legacy 绝对 path + digest 匹配返回 p
   k.close()
 })
 
-test('A-12 archiveInspect 错误边界：未知 name；目录 → EISDIR；fileBytes/digest 为 null 时不抛', async () => {
+test('A-12 archiveInspect 错误边界：未知 name 返回 status:null；目录 → EISDIR', async () => {
   const dir = tmp('edge')
   const k = createSqliteKernel({ dir })
-  await assert.rejects(k.archiveInspect('nope'), e => e.code === 'ARCHIVE_NOT_FOUND')
+  const miss = await k.archiveInspect('nope')
+  assert.equal(miss.status, null)
+  assert.equal(miss.archiveId, null)
+  assert.equal(miss.fileExists, false)
+  assert.equal(miss.legacy, true)
+  assert.equal(miss.absPath, path.join(dir, 'archive', 'nope.json'))
   k._raw.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, ids_digest, created_at, updated_at, archive_id)
     VALUES('dirrow', 'default', 'prepared', 0, 0, 'dirrow.json', ?, 1, 1, 'arcid-11111111-1111-1111-1111-111111111111')`).run(sha256(''))
   fs.mkdirSync(path.join(dir, 'archive', 'dirrow.json'), { recursive: true })
@@ -312,7 +380,7 @@ test('A-12 archiveInspect 错误边界：未知 name；目录 → EISDIR；fileB
   k.close()
 })
 
-test('A-13 JSON：只有 archiveInspect，没有 archiveRead；status:null，文件证据真实', async () => {
+test('A-13 JSON Storage 只有 archiveInspect；JSON Kernel 保留 legacy archiveRead', async () => {
   const { createJsonStorage } = await import('../tools/lib/storage/json.mjs')
   const { createJsonKernel } = await import('../tools/lib/storage/json-kernel.mjs')
   const dir = tmp('json')
@@ -471,14 +539,27 @@ test('A-17 file_written/indexed 文件缺失：inspect 返回元数据 + fileExi
   k.close()
 })
 
-test('A-18 JSON 无状态记录：archiveInspect 返回 status:null + 文件证据，不抛 ARCHIVE_NOT_FOUND', async () => {
+test('A-18 archiveInspect 未知归档跨后端一致：JSON/SQLite 都返回 status:null + 文件证据', async () => {
   const { createJsonStorage } = await import('../tools/lib/storage/json.mjs')
-  const dir = tmp('json-miss')
-  fs.mkdirSync(path.join(dir, 'archive'), { recursive: true })
-  const store = createJsonStorage({ life: { dir, read: () => ({ archives: [] }) } })
-  const miss = await store.events.archiveInspect('never')
-  assert.equal(miss.status, null)
-  assert.equal(miss.fileExists, false)
+  const jsonDir = tmp('json-miss')
+  fs.mkdirSync(path.join(jsonDir, 'archive'), { recursive: true })
+  const store = createJsonStorage({ life: { dir: jsonDir, read: () => ({ archives: [] }) } })
+  const jsonMiss = await store.events.archiveInspect('never')
+
+  const sqliteDir = tmp('sqlite-miss')
+  const k = createSqliteKernel({ dir: sqliteDir })
+  const sqliteMiss = await k.archiveInspect('never')
+
+  for (const [backend, miss] of [['json', jsonMiss], ['sqlite', sqliteMiss]]) {
+    assert.equal(miss.status, null, `${backend} status`)
+    assert.equal(miss.archiveId, null, `${backend} archiveId`)
+    assert.equal(miss.fileExists, false, `${backend} fileExists`)
+    assert.equal(miss.legacy, true, `${backend} legacy`)
+  }
+  // archiveRead 的既有语义不随 inspect 统一而改变：JSON Storage 从未提供；SQLite 未知归档仍是 ARCHIVE_NOT_FOUND。
+  assert.equal(typeof store.events.archiveRead, 'undefined')
+  await assert.rejects(k.archiveRead('never'), e => e.code === 'ARCHIVE_NOT_FOUND')
+  k.close()
 })
 
 test('A-19 旧错误索引（缺 failed 谓词）：迁移确定性失败 ARCHIVE_ID_INDEX_CONFLICT，不静默重建', () => {
@@ -508,4 +589,135 @@ test('A-20 索引文本正确但行为错误（AND 1=0）：行为探针确定�
     () => createSqliteKernel({ dir }),
     e => e.code === 'KERNEL_INIT_FAILED' && e.info.stage === 'migration' && e.info.causeCode === 'ARCHIVE_ID_INDEX_CONFLICT',
   )
+})
+
+test('A-21 archiveInspect 经 ConnectionGate：异步事务暂停期间不读未提交行', async () => {
+  const dir = tmp('inspect-gate')
+  const k = createSqliteKernel({ dir })
+  let entered
+  const enteredP = new Promise(r => { entered = r })
+  let releasePause
+  const pause = new Promise(r => { releasePause = r })
+  const txP = k.tx(state => { state.count = 1 }, {
+    afterMutate: async () => {
+      k._raw.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, created_at, updated_at)
+        VALUES('uncommitted', 'default', 'prepared', 0, 0, 'uncommitted.json', 1, 1)`).run()
+      entered()
+      await pause
+    },
+  })
+  await enteredP
+  let settled = false
+  const inspP = k.archiveInspect('uncommitted').then(v => { settled = true; return v })
+  try {
+    await new Promise(r => setTimeout(r, 100))
+    assert.equal(settled, false, '事务未提交时 inspect 必须被 gate 挡住')
+  } finally {
+    releasePause()
+  }
+  await txP
+  const insp = await inspP
+  assert.equal(insp.status, 'prepared')
+  assert.equal(insp.legacy, true)
+  assert.equal(insp.fileExists, false)
+  k.close()
+})
+
+test('A-22 索引行为探针覆盖四态：prepared/file_written/indexed/completed 任意两条都撞 UNIQUE', () => {
+  const dir = tmp('idx-four')
+  const file = legacyDbPath(dir)
+  const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
+  const raw = new DatabaseSync(file)
+  raw.exec(schema)
+  raw.close()
+  const k = createSqliteKernel({ dir })
+  const db = k._raw
+  const aid = 'arcid-33333333-3333-3333-3333-333333333333'
+  const add = (name, status) => db.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, created_at, updated_at, archive_id)
+    VALUES(?, 'default', ?, 0, 0, ?, 1, 1, ?)`).run(name, status, `${name}.json`, aid)
+  db.exec('SAVEPOINT four_state_probe')
+  try {
+    add('p0', 'prepared')
+    let seen = 0
+    for (const status of ['prepared', 'file_written', 'indexed', 'completed']) {
+      let err = null
+      try { add(`p-${status}`, status) } catch (e) { err = e }
+      assert.ok(err, `${status} 必须被 UNIQUE 拒绝`)
+      assert.match(String(err.message), /UNIQUE constraint failed: archives\.fp, archives\.archive_id/, `${status} 必须是 archive_id UNIQUE`)
+      seen++
+    }
+    assert.equal(seen, 4)
+    add('f0', 'failed')
+    for (const status of ['prepared', 'file_written', 'indexed', 'completed']) {
+      let err = null
+      try { add(`after-failed-${status}`, status) } catch (e) { err = e }
+      assert.ok(err, `failed 之后的 ${status} 必须被 UNIQUE 拒绝`)
+      assert.match(String(err.message), /UNIQUE constraint failed: archives\.fp, archives\.archive_id/)
+    }
+  } finally {
+    db.exec('ROLLBACK TO four_state_probe')
+    db.exec('RELEASE four_state_probe')
+    k.close()
+  }
+})
+
+test('A-23 仅约束 prepared 的错误部分索引：文本形状能过、行为探针必须拒绝', () => {
+  const dir = tmp('idx-partial-prepared')
+  const file = legacyDbPath(dir)
+  const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
+  const raw = new DatabaseSync(file)
+  raw.exec(schema)
+  raw.exec(`CREATE UNIQUE INDEX ${ARCHIVE_ID_INDEX} ON archives(fp, archive_id)
+    WHERE archive_id IS NOT NULL AND status <> 'failed' AND status = 'prepared'`)
+  raw.close()
+  assert.throws(
+    () => createSqliteKernel({ dir }),
+    e => e.code === 'KERNEL_INIT_FAILED' && e.info.stage === 'migration' &&
+      e.info.causeCode === 'ARCHIVE_ID_INDEX_CONFLICT' && /行为不符/.test(e.message),
+  )
+})
+
+test('A-24 SAVEPOINT 清理失败必须传播：ROLLBACK TO / RELEASE 失败都让迁移失败并回滚', () => {
+  const schema = fs.readFileSync(new URL('../docs/phase2/schema.sql', import.meta.url), 'utf8')
+  for (const op of ['ROLLBACK TO', 'RELEASE']) {
+    const dir = tmp(`cleanup-${op.replace(/\s+/g, '-').toLowerCase()}`)
+    const raw = new DatabaseSync(path.join(dir, 'momo.sqlite'))
+    raw.exec(schema)
+    const orig = raw.exec.bind(raw)
+    raw.exec = function (sql) {
+      const s = String(sql).trim()
+      if (new RegExp(`^${op}`, 'i').test(s)) throw new Error(`forced ${op} failure`)
+      return orig(sql)
+    }
+    assert.throws(
+      () => migrateArchiveId(raw),
+      e => e.code === 'ARCHIVE_ID_INDEX_CONFLICT' && /清理失败/.test(e.message) && new RegExp(`forced ${op}`).test(e.message),
+      `${op} 失败必须传播`,
+    )
+    raw.exec = orig
+    // migrateArchiveId 的外层 catch 已 ROLLBACK；探针行不能留下。
+    assert.equal(Number(raw.prepare('SELECT count(*) AS n FROM archives').get().n), 0)
+    raw.close()
+  }
+})
+
+test('A-25 路径协议：新 A 相对 path 解析 dir/archive；旧 archiveWrite 绝对 path 仍可读；meta 仍是 dir/archives', async () => {
+  const dir = tmp('paths')
+  const k = createSqliteKernel({ dir })
+  seed(k, ['e1'])
+  const p = await k.archivePrepare({ ids: ['e1'] })
+  const insp = await k.archiveInspect(p.name)
+  assert.equal(insp.path, `${p.name}.json`)
+  assert.equal(insp.absPath, path.join(dir, 'archive', `${p.name}.json`))
+  assert.equal(k.meta().archiveDir, path.join(dir, 'archives'))
+
+  const abs = path.join(dir, 'archives', 'legacy.json')
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  fs.writeFileSync(abs, '{"legacy":true}\n')
+  k._raw.prepare(`INSERT INTO archives(name, fp, status, expected_count, indexed_count, path, digest, created_at, updated_at)
+    VALUES('legacy-path', 'default', 'completed', 0, 0, ?, ?, 1, 1)`).run(abs, sha256(fs.readFileSync(abs)))
+  const lg = await k.archiveInspect('legacy-path')
+  assert.equal(lg.absPath, abs)
+  assert.equal(lg.fileExists, true)
+  k.close()
 })

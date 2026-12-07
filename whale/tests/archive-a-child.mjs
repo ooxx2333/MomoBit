@@ -25,13 +25,48 @@ if (mode === 'prepare') {
   const res = await k.archivePrepare({ ids, name: `arc-${tag}` })
   process.stdout.write(JSON.stringify(res) + '\n')
   k.close()
+} else if (mode === 'prepare-barrier') {
+  const tag = String(rest[0] ?? 'x')
+  const ids = [`${tag}-a`, `${tag}-b`]
+  // 真实多进程起跑 barrier：先报到，等父进程写 go 文件后一起进入 prepare。
+  fs.writeFileSync(path.join(dir, `started-${tag}`), '1')
+  const go = path.join(dir, 'go')
+  while (!fs.existsSync(go)) await new Promise(r => setTimeout(r, 10))
+  seed(db, ids)
+  const res = await k.archivePrepare({ ids, name: `arc-${tag}` })
+  process.stdout.write(JSON.stringify(res) + '\n')
+  k.close()
+} else if (mode === 'prepare-fail') {
+  try {
+    await k.archivePrepare({ ids: ['missing-event'] })
+    process.stderr.write('unexpected success\n')
+    process.exit(3)
+  } catch (e) {
+    process.stderr.write(`${e.code ?? 'ERR'}: ${e.message}\n`)
+    process.exit(1)
+  }
 } else if (mode === 'prepare-hold') {
   const ids = ['kill-a', 'kill-b']
   seed(db, ids)
   const res = await k.archivePrepare({ ids, name: 'arc-kill' })
   fs.writeFileSync(path.join(dir, 'ready.json'), JSON.stringify(res))
-  // 保活：让 SIGKILL 一定发生在 prepare 之后；不做任何写入。
+  // 保活：让 SIGKILL 一定发生在 COMMIT 之后；不做任何写入。
   setInterval(() => {}, 1000)
+} else if (mode === 'prepare-commit-hold') {
+  const ids = ['kill-a', 'kill-b']
+  seed(db, ids)
+  const orig = db.exec.bind(db)
+  db.exec = function (sql) {
+    if (/^COMMIT/i.test(String(sql).trim())) {
+      fs.writeFileSync(path.join(dir, 'ready-commit.json'), '1')
+      // 卡在 COMMIT 之前，让父进程在事务未提交时 SIGKILL。
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000)
+    }
+    return orig(sql)
+  }
+  await k.archivePrepare({ ids, name: 'arc-kill' })
+  process.stderr.write('unexpected commit completion\n')
+  process.exit(3)
 } else {
   process.stderr.write(`unknown mode ${mode}\n`)
   process.exit(2)
