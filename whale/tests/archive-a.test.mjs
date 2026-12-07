@@ -213,19 +213,27 @@ test('A-3d 输入边界：ids=[1,"1"]、数字 archiveId、events.data 不可规
   })
   assert.equal(begins, 1)
   assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0)
-  db.exec = origExec
 
   seed(k, ['e1'])
   k._raw.prepare("UPDATE events SET data = '1e999' WHERE id = 'e1'").run()
+  const before = rows(k, 'SELECT * FROM events WHERE id = ?', 'e1')[0]
+  begins = 0
   await assert.rejects(k.archivePrepare({ ids: ['e1'] }), e => {
     assert.equal(e.code, 'ARCHIVE_EVENT_INVALID')
     assert.equal(e.info.stage, 'event')
     assert.equal(e.info.causeCode, 'CANONICAL_JSON_INVALID')
     return true
   })
+  assert.equal(begins, 1, 'CANONICAL_JSON_INVALID BEGIN 次数')
   assert.equal(rows(k, 'SELECT count(*) AS n FROM archives')[0].n, 0)
   assert.equal(rows(k, 'SELECT count(*) AS n FROM archive_items')[0].n, 0)
   assert.equal(rows(k, 'SELECT count(*) AS n FROM events')[0].n, 1)
+  assert.deepEqual(rows(k, 'SELECT * FROM events WHERE id = ?', 'e1')[0], before, 'events 原记录不得被修改')
+  for (const sub of ['archive', 'archives']) {
+    const p = path.join(dir, sub)
+    assert.deepEqual(fs.existsSync(p) ? fs.readdirSync(p) : [], [], `${sub}/ 不得生成归档文件`)
+  }
+  db.exec = origExec
   k.close()
 })
 
