@@ -6,7 +6,7 @@
 - 设计提交：`2061fe45d68c46b9aca086ab48c735cb94647050`
 - 分支：`impl/archive-state-machine-a`
 - 执行环境：Windows / Node `v24.21.0`（`C:\Users\123\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe`）
-- 工作区：干净；未 push（交付时由主协调 push）
+- 工作区：干净；已 push 到 `origin/impl/archive-state-machine-a`（远端 `081deabd2046f36cc051c49158dfafd690faaece`）
 
 ## 1. 修改文件
 
