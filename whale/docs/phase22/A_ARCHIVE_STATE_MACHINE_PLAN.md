@@ -1,7 +1,7 @@
 # A 阶段归档状态机设计（A-05 裁决：archiveInspect）
 
-> 状态：设计修订 R-A11（docs-only 同步 `bf1a0d2` 的 P1-1/A-18 实现）。基线 `4854504`；上一版 R-A10 见历史。A-05 聚焦双审确认方案 2 通过，但指出 3 个 P1 与真实代码不符；本轮按用户 2026-12-07 裁决：`archiveInspect` **必须经 ConnectionGate**、取 gate 后检查 poison、未知归档统一 `status:null`（JSON/SQLite 一致），`archiveRead` 语义不变。本修订只同步文档，不改代码。
-> 本次文档同步只改本文件：不改 `.mjs/.sql`、不建库、不实现 A/B/C/D、不重跑 TA。`schema.sql` / `init.mjs` 的实现 diff 仍需单独审查。
+> 状态：设计修订 R-A12（A-6b/A-6c 与 `archivePrepare` 事务内输入校验的实现同步）。基线 `4854504`；R-A11 记录 `bf1a0d2` 的 P1-1/A-18 实现。本轮按用户 2026-12-07 裁决：五类输入校验必须在 `BEGIN IMMEDIATE` 之后，统一 `ARCHIVE_EVENT_INVALID(causeCode)` + `info.stage`；A-6b 用 8 进程同 ID/同 20 ids，A-6c 用显式 name 证明四表/文件零残留。`archiveRead` 路径问题归 B，A 不改。
+> 本修订只同步：`sqlite-kernel.mjs` 的输入校验位置/错误码、A 测试与子进程；不改 `.mjs` 的其它行为、不建库、不实现 B/C/D。`schema.sql` / `init.mjs` 的迁移 diff 不变。
 > 方向不变：`archive_id` 与 `name` 分离；A 只写 `prepared` + 完整清单（单事务）；禁 `INSERT OR REPLACE`；COMMIT 未知禁止盲目重放。
 > 上游硬约束：`R5_ACCEPTANCE_RECORD.md` §2（六条）与 `R5_REVIEW_RECORD.md` §6（A 阶段五条）。
 > 证据分级：附录 A 标注“实测/静态推理/未复跑”。第八轮（A-05 裁决）未新增探针；TA 测试仍以实现轮真实执行为准。
@@ -286,8 +286,9 @@ archiveInspect(name):                         // 新增，只读观察，不要�
 |---|---|
 | ids 空 / 重复 | `ARCHIVE_EMPTY` / `ARCHIVE_IDS_DUPLICATE` |
 | `archiveId` 非 `arcid-` 前缀/非字符串形状 | `ARCHIVE_ID_INVALID` |
-| 事件不存在或 fp 不符 | `ARCHIVE_EVENT_MISSING` |
-| 事件不可确定性序列化（`at`/字段非法） | `ARCHIVE_EVENT_INVALID`（`causeCode='CANONICAL_JSON_INVALID'`） |
+| 事件不存在或 fp 不符 | `ARCHIVE_EVENT_MISSING`（`info.stage='event'`） |
+| 事件 `at` 不是有限数字 | `ARCHIVE_EVENT_INVALID`（`causeCode='EVENT_AT_INVALID'`、`info.stage='event'`） |
+| 事件不可确定性序列化（字段非法） | `ARCHIVE_EVENT_INVALID`（`causeCode='CANONICAL_JSON_INVALID'`、`info.stage='event'`） |
 | 热区 hash 与清单不一致 | `ARCHIVE_HASH_MISMATCH` |
 | 同事件已被别的 active 清单占用 | `ARCHIVE_EVENT_CLAIMED`（带 eventId） |
 | 同 ID 的 ids 集合/计数/清单不一致 | `ARCHIVE_ID_CONFLICT` |
@@ -515,6 +516,8 @@ reconcile(archiveId):
 | TA-3 | 同 ID：同内容 → recovered、行数/attempt 不变；ids 集合变 → `ARCHIVE_ID_CONFLICT`；乱序 ids → 同 digest、recovered；同 ids 文本变（hash-only）→ recovered（已知边界，文档记录）；每次 recovered 返回后**原连接可立即 `BEGIN IMMEDIATE` 并 `ROLLBACK`**（第五轮 P1-1，证明只读事务已 COMMIT） | 幂等/冲突轴 + 事务收尾 | 否 |
 | TA-3b | completed 行三用例（T05/M6/M10）：(a) raw 改 `expected_count`；(b) raw 改 `ids_digest`；(c) raw **删 1 条 item**——必须在 **guards 之前**用 raw `DatabaseSync` 建 completed 行/items、先删行，再 `applyWritableContract`/开 kernel（completed 行的 `trg_archive_items_no_delete` 会拦截 DELETE；本文选“guards 前删除”，不采用 DROP TRIGGER）。**不要写“置 active=0”**（completed 的 items 本就 active=0，见 TA-FP-4）。三者均 `ARCHIVE_ID_CONFLICT`、零写入、行/items 不变；另 prepared 行改 `ids_digest` **或** `expected_count` → 同样冲突（§2.4 已纳入） | completed/prepared 完整性 | 否 |
 | TA-INPUT-1…5 | 五类零写入输入错误各一用例：`ARCHIVE_EMPTY`（ids=[]）、`ARCHIVE_IDS_DUPLICATE`（含 `[1,'1']` 归一化后重复，A-09）、`ARCHIVE_ID_INVALID`（`arcid-x`/number）→ 这三类 `info.stage='archive-prepare'`（与 §3.3 一致）；`ARCHIVE_EVENT_MISSING`（ids 含不存在 id）、`ARCHIVE_EVENT_INVALID`（`at` 为字符串或 `1e999`（SQLite REAL Inf）→ `EVENT_AT_INVALID`；`events.data='1e999'` → `CANONICAL_JSON_INVALID`；**不要用 `undefined`**——它不能作为 SQLite 绑定值入库）→ 这两类 `info.stage='event'`；全部零行零文件、`BEGIN` 计数 1、不重试 | 输入错误零写入 | 否 |
+
+> 实现落点：`A-6b` = TA-4 的 8 进程同 ID/同 20 ids 用例（`archive-a.test.mjs`）；`A-6c` = 显式 name 的失败子进程 + 控制行证明查询可命中 + 四表/文件/重开/WAL 逻辑零残留。五类输入错误由 `A-3c` 覆盖，均断言顶层码、`info.stage`、`causeCode` 与零残留。
 | TA-EVENT-FP | 种 `events(id='e1', fp='A')`；用第二个 `createSqliteKernel({dir, fp:'B'})`（同一库）调用 `archivePrepare({ids:['e1']})` → `ARCHIVE_EVENT_MISSING`、零写入；删掉事件查询 `AND fp=?` 的变异因此可杀 | 事件 fp 绑定（M21） | 否 |
 | TA-4 | 父用 A schema 预建库、种 20 disjoint events → 8 子进程同 ID 同 ids，stdin barrier 同时 prepare → 库 1 行、items 恰 20（集合==ids）、8 个子进程都返回同一 name/同一 ID 且 `recovered` 至少 7 个为 true、无 `ARCHIVE_NAME_TAKEN`/原始 UNIQUE（不比较 attempt，因为并发顺序不可控） | 并发幂等 | 是 |
 | TA-5 | 8 子进程不同 ID、同一组 20 events、barrier → 恰 1 成功，7 个 `ARCHIVE_EVENT_CLAIMED`（eventId 正确）、各自两表 0 行、成功者 20 items、失败者未改成功者 active | claim 唯一 | 是 |
