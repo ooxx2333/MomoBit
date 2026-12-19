@@ -62,6 +62,7 @@ HISTORY_TTL_SEC = 3600  # 超过 1 小时的旧对话不再注入提示词（防
 
 # 定时任务（jobs.py）：电脑休眠/刚唤醒时网络往往还没好，别把任务判死
 JOB_TICK_SEC = 20  # 每 20 秒扫一次到点的定时任务
+JOB_PREARM_SEC = 25  # 会议室任务提前 25 秒唤醒，做飞书时钟校准 / TLS 预热 / 预建日程
 JOB_LATE_SEC = 60  # 迟到超过 60 秒＝多半是休眠唤醒，先等网络再执行
 JOB_START_GRACE_SEC = 60  # 会议开始超过这么久还轮到它，就算睡过头、不再去订
 JOB_STALE_HOURS = 12  # 迟到超过这么多小时就跳过并问主人，别按错日期瞎办
@@ -2631,15 +2632,29 @@ class Bridge:
             waited += 3
 
     def _job_loop(self) -> None:
-        """每 20 秒看一次到点的定时任务；电脑休眠醒来后立刻补跑错过的任务。"""
+        """动态睡眠调度定时任务；会议室任务提前 JOB_PREARM_SEC 唤醒预热，休眠醒来立刻补跑。"""
         while True:
             try:
                 self._run_due_jobs()
             except Exception:  # noqa: BLE001
                 log("job loop failed:\n" + traceback.format_exc())
+            sleep_sec = float(JOB_TICK_SEC)
+            try:
+                now = time.time()
+                for job in _jobs.pending():
+                    retry_at = float(job.get("retry_at") or 0)
+                    if retry_at:
+                        target = retry_at
+                    else:
+                        fire_at = float(job.get("fire_at") or 0)
+                        target = fire_at - JOB_PREARM_SEC if job.get("kind") == "meeting" else fire_at
+                    sleep_sec = min(sleep_sec, target - now)
+                sleep_sec = max(0.2, sleep_sec)
+            except Exception:  # noqa: BLE001
+                sleep_sec = float(JOB_TICK_SEC)
             before = time.time()
-            time.sleep(JOB_TICK_SEC)
-            extra = time.time() - before - JOB_TICK_SEC
+            time.sleep(sleep_sec)
+            extra = time.time() - before - sleep_sec
             if extra > 30:
                 log(f"定时任务线程多睡了 {extra:.0f}s（电脑休眠/挂起过），醒来立刻补跑")
                 try:
@@ -2649,7 +2664,7 @@ class Bridge:
 
     def _run_due_jobs(self) -> None:
         """跑到点的任务；迟到很久的先等网络就绪，免得拿 DNS 错误把任务判死。"""
-        due = _jobs.due()
+        due = _jobs.due(lead_meeting=JOB_PREARM_SEC)
         if not due:
             return
         stale, fresh = [], []
@@ -2765,7 +2780,10 @@ class Bridge:
         ok, result = False, ""
         try:
             if job.get("kind") == "meeting":
-                result = _meeting.handle_text(text)
+                result = _meeting.handle_text(
+                    text,
+                    fire_at=float(job.get("fire_at") or 0) or None,
+                )
             else:
                 result = run_agent(self.s, build_prompt(
                     self.s, text, [], [], mode="work",

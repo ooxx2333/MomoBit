@@ -68,18 +68,25 @@ def add(fire_at: float, text: str, chat: str, kind: str = "meeting") -> dict:
     return job
 
 
-def due(now: float | None = None) -> list[dict]:
-    """到点该跑的任务。带 retry_at 且还没到重试时间的先跳过（等下一轮）。"""
+def due(now: float | None = None, *, lead_meeting: float = 0.0) -> list[dict]:
+    """到点该跑的任务。带 retry_at 且还没到重试时间的先跳过（等下一轮）。
+
+    lead_meeting > 0 时，会议室任务会提前这么久唤醒以做时钟校准/预热/预建日程。
+    """
     now = time.time() if now is None else now
     out = []
     for job in load():
         if job.get("done"):
             continue
-        if float(job.get("fire_at") or 0) > now:
-            continue
         retry_at = float(job.get("retry_at") or 0)
-        if retry_at and retry_at > now:
-            continue
+        if retry_at:
+            if retry_at > now:
+                continue
+        else:
+            fire_at = float(job.get("fire_at") or 0)
+            lead = max(0.0, float(lead_meeting)) if job.get("kind") == "meeting" else 0.0
+            if fire_at - lead > now:
+                continue
         out.append(job)
     return out
 

@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import email.utils
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -919,11 +922,506 @@ def book_many(text: str) -> str:
     return "\n".join(lines)
 
 
-def handle_text(text: str) -> str:
+def _race_requested(text: str) -> bool:
+    """这句话是不是要「并行齐射抢房，抢到任一间立即释放其余」。"""
+    if re.search(r"并行|齐射|竞速|同时抢|抢任一", text):
+        return True
+    return _only_one(text) and len(find_rooms(text)) >= 2
+
+
+_EXPIRED_TOKEN_CODES = {99991661, 99991663, 99991668, 99991677}
+
+
+class _FastUserCal:
+    """直连 Keep-Alive 的用户身份日历客户端（绕过系统代理，压低单次 RTT）。
+
+    严格只用 user_access_token；绝不回退到 tenant/bot token。
+    """
+
+    def __init__(self, fs, shared_token: dict, token_lock: threading.Lock) -> None:
+        import httpx
+
+        self.fs = fs
+        self._shared = shared_token
+        self._lock = token_lock
+        self._http = httpx.Client(
+            base_url="https://open.feishu.cn",
+            trust_env=False,
+            timeout=10.0,
+        )
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _get_token(self, *, force: bool = False) -> str:
+        from feishu_client import FeishuError
+
+        with self._lock:
+            tok = self._shared.get("token")
+            if force or not tok:
+                tok = self.fs.user_token(force=force)
+                self._shared["token"] = tok
+            if not tok:
+                raise FeishuError(
+                    "NO_USER_TOKEN",
+                    "没有拿到你本人的授权，这么订会把会议记在 MomoBit 名下——先发 /授权 让我用你的身份订",
+                )
+            return tok
+
+    def warm(self) -> tuple[float, float, dict]:
+        """预热 TCP+TLS 并返回 (t_send, t_recv, headers)。"""
+        t_send = time.time()
+        resp = self._http.get("/open-apis/auth/v3/tenant_access_token/internal")
+        t_recv = time.time()
+        return t_send, t_recv, dict(resp.headers)
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        *,
+        body=None,
+        params=None,
+        refresh: bool = True,
+    ) -> tuple[dict, dict]:
+        from feishu_client import FeishuError
+
+        tok = self._get_token()
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        resp = self._http.request(method, path, json=body, params=params, headers=headers)
+        resp_headers = dict(resp.headers)
+        try:
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            raise FeishuError(
+                resp.status_code,
+                f"响应非 JSON: {resp.text[:160]}",
+                path=path,
+            ) from exc
+        code = payload.get("code", 0)
+        if code == 0:
+            return payload.get("data", payload), resp_headers
+        if refresh and code in _EXPIRED_TOKEN_CODES:
+            tok = self._get_token(force=True)
+            headers["Authorization"] = f"Bearer {tok}"
+            resp = self._http.request(method, path, json=body, params=params, headers=headers)
+            resp_headers = dict(resp.headers)
+            payload = resp.json()
+            code = payload.get("code", 0)
+            if code == 0:
+                return payload.get("data", payload), resp_headers
+        raise FeishuError(code, payload.get("msg", "接口错误"), path=path, payload=payload)
+
+
+def _header_server_ts(headers: dict) -> float | None:
+    date_hdr = headers.get("date") or headers.get("Date")
+    if not date_hdr:
+        return None
+    try:
+        return email.utils.parsedate_to_datetime(date_hdr).timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _calibrate_clock(fast_cal: _FastUserCal) -> tuple[str, float]:
+    """预热连接、拿到主日历 ID，并通过 HTTP Date 跳秒校准 local_time - server_time。"""
+    t_send0 = time.time()
+    data, hdr0 = fast_cal.call("GET", "/open-apis/calendar/v4/calendars/primary")
+    t_recv0 = time.time()
+    cal_id = data["calendar_id"]
+    s0 = _header_server_ts(hdr0)
+    if s0 is None:
+        return cal_id, 0.0
+    fallback_offset = (t_send0 + t_recv0) / 2.0 - (s0 + 0.5)
+    for _ in range(35):
+        time.sleep(0.035)
+        try:
+            t_send, t_recv, hdr = fast_cal.warm()
+        except Exception:  # noqa: BLE001
+            continue
+        s1 = _header_server_ts(hdr)
+        if s1 is not None and s1 > s0:
+            return cal_id, (t_send + t_recv) / 2.0 - float(s1)
+    return cal_id, fallback_offset
+
+
+def _proactive_user_token(fs) -> str | None:
+    """开抢前检查授权剩余有效期，不足 10 分钟主动刷新。"""
+    cached = fs._read_user_cache() or {}
+    if cached.get("refresh_token") and cached.get("expire_at"):
+        if float(cached["expire_at"]) - time.time() < 600:
+            tok = fs.user_token(force=True)
+            if tok:
+                return tok
+    return fs.user_token()
+
+
+def race_book(
+    text: str,
+    *,
+    fire_at: float | None = None,
+    dry_run_cleanup: bool = False,
+) -> str:
+    """并行齐射抢房：预热直连 + 校准飞书时钟 + 预建日程，准点同时抢，抢到任一间立即释放其余。"""
+    from feishu_client import FeishuClient
+
+    when = parse_when(text)
+    rooms = _rooms_in_text_order(text, find_rooms(text))
+    if not when:
+        cands = "、".join(room_label(r) for r in rooms[:6]) or "11 楼那几间"
+        return f"时间没听出来，{cands} 我可以并行去抢，告诉我哪天几点。"
+    if not rooms:
+        return "没听清是哪几间会议室。"
+    start, end = when
+    if start < datetime.now() - timedelta(minutes=5):
+        return f"{_fmt_when(start, end)} 已经过去了，换一个将来的时间吧。"
+
+    fs = FeishuClient.from_env()
+    try:
+        tok = _proactive_user_token(fs)
+    except Exception:  # noqa: BLE001
+        tok = None
+    if not tok:
+        return (
+            "⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n\n"
+            + auth_help()
+        )
+
+    title = _clean_title(text)
+    for r in rooms:
+        name = r.get("name") or ""
+        if name:
+            title = title.replace(name, " ")
+    title = _strip_fillers(title)
+    if len(title) < 2:
+        title = "会议室预订"
+
+    n = len(rooms)
+    shared_token: dict = {"token": tok}
+    token_lock = threading.Lock()
+    clients = [_FastUserCal(fs, shared_token, token_lock) for _ in range(n)]
+    created_eids: set[str] = set()
+    eids_lock = threading.Lock()
+    cal_id = ""
+    offset_sec = 0.0
+    winner: dict | None = None
+    winner_lock = threading.Lock()
+    won_event = threading.Event()
+    extra_accepts: list[dict] = []
+    room_reports: dict[int, dict] = {}
+    released_ok = 0
+    released_fail = 0
+    event_body = {
+        "summary": title,
+        "description": "由 MomoBit 并发抢房预定，如需取消跟机器人说一声。",
+        "start_time": {"timestamp": str(int(start.timestamp())), "timezone": TZ},
+        "end_time": {"timestamp": str(int(end.timestamp())), "timezone": TZ},
+    }
+
+    def _create_event(cli: _FastUserCal) -> tuple[str, str]:
+        ev, _ = cli.call(
+            "POST",
+            f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events",
+            body=event_body,
+            params={"user_id_type": "open_id"},
+        )
+        e = ev["event"]
+        eid, link = e["event_id"], e.get("app_link", "")
+        with eids_lock:
+            created_eids.add(eid)
+        return eid, link
+
+    def _delete_event(cli: _FastUserCal, eid: str) -> bool:
+        for attempt in range(2):
+            try:
+                cli.call(
+                    "DELETE",
+                    f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}",
+                )
+                return True
+            except Exception:  # noqa: BLE001
+                if attempt == 0:
+                    time.sleep(0.2)
+        return False
+
+    try:
+        # 1) 校准飞书时钟 + 拿主日历 + 并行预热其余 TLS 连接
+        cal_id, offset_sec = _calibrate_clock(clients[0])
+        if n > 1:
+            with ThreadPoolExecutor(max_workers=n - 1) as ex:
+                futs = [ex.submit(clients[i].warm) for i in range(1, n)]
+                for f in futs:
+                    try:
+                        f.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # 2) 并行预建 N 个空日程骨架
+        pre_events: list[tuple[str, str] | None] = [None] * n
+        pre_errors: dict[int, str] = {}
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            fut_map = {ex.submit(_create_event, clients[i]): i for i in range(n)}
+            for f in as_completed(fut_map):
+                idx = fut_map[f]
+                try:
+                    pre_events[idx] = f.result()
+                except Exception as exc:  # noqa: BLE001
+                    pre_errors[idx] = f"{type(exc).__name__} {str(exc)[:80]}"
+
+        # 3) 同步倒计时到服务器放号时刻 +15ms（仅当 fire_at 在未来 120s 内）
+        if fire_at:
+            target_local = float(fire_at) + 0.015 + offset_sec
+            remain = target_local - time.time()
+            if 0 < remain <= 120:
+                target_mono = time.perf_counter() + remain
+                if remain > 0.12:
+                    time.sleep(remain - 0.12)
+                while time.perf_counter() < target_mono:
+                    time.sleep(0.002)
+
+        active_indices = [i for i in range(n) if pre_events[i] is not None]
+        if not active_indices:
+            errs = "；".join(f"{room_label(rooms[i])}={pre_errors[i]}" for i in range(n) if i in pre_errors)
+            return f"❌ 📅 {_fmt_when(start, end)} 预建并发日程失败：{errs}"
+
+        barrier = threading.Barrier(len(active_indices))
+        wave_delays = (0.0, 0.30, 0.85)
+        rsvp_delays = (0.15, 0.20, 0.25, 0.35, 0.50, 0.70)
+        race_t0_mono = time.perf_counter()
+
+        def _worker(idx: int) -> None:
+            nonlocal winner
+            room = rooms[idx]
+            cli = clients[idx]
+            eid, link = pre_events[idx]  # type: ignore[misc]
+            rep: dict = {
+                "room": room_label(room),
+                "waves": 0,
+                "status": "unknown",
+                "fire_delta_ms": None,
+                "attach_ms": None,
+                "rsvp_ms": None,
+                "won": False,
+                "extra_accept": False,
+                "error": "",
+            }
+            try:
+                barrier.wait(timeout=5.0)
+            except threading.BrokenBarrierError:
+                pass
+
+            for wave_idx, delay_s in enumerate(wave_delays):
+                if won_event.is_set():
+                    if wave_idx == 0:
+                        rep["status"] = "skipped_won"
+                    break
+                if wave_idx > 0:
+                    # 上一波 decline 后等微脉冲窗口，删旧建新再试
+                    target_w = race_t0_mono + delay_s
+                    while not won_event.is_set() and time.perf_counter() < target_w:
+                        time.sleep(0.01)
+                    if won_event.is_set():
+                        break
+                    _delete_event(cli, eid)
+                    with eids_lock:
+                        created_eids.discard(eid)
+                    try:
+                        eid, link = _create_event(cli)
+                    except Exception as exc:  # noqa: BLE001
+                        rep["error"] = f"wave{wave_idx + 1}建日程失败: {type(exc).__name__} {str(exc)[:60]}"
+                        break
+                rep["waves"] = wave_idx + 1
+                t_fire_local = time.time()
+                t_fire_mono = time.perf_counter()
+                if fire_at and rep["fire_delta_ms"] is None:
+                    rep["fire_delta_ms"] = (t_fire_local - offset_sec - float(fire_at)) * 1000.0
+                try:
+                    cli.call(
+                        "POST",
+                        f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
+                        body={"attendees": [{"type": "resource", "room_id": room["id"]}]},
+                        params={"user_id_type": "open_id"},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    rep["error"] = f"{type(exc).__name__} {msg[:80]}"
+                    rep["status"] = "error"
+                    if "NO_USER_TOKEN" in msg:
+                        break
+                    continue
+                rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
+
+                status = "needs_action"
+                label = room_label(room)
+                for p_delay in rsvp_delays:
+                    if won_event.is_set():
+                        status = "aborted_won"
+                        break
+                    time.sleep(p_delay)
+                    if won_event.is_set():
+                        status = "aborted_won"
+                        break
+                    try:
+                        d, _ = cli.call(
+                            "GET",
+                            f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
+                            params={"user_id_type": "open_id", "page_size": 20},
+                        )
+                    except Exception:  # noqa: BLE001
+                        continue
+                    items = d.get("items") or []
+                    res_item = next((x for x in items if x.get("type") == "resource"), None)
+                    if res_item:
+                        status = res_item.get("rsvp_status") or "unknown"
+                        label = res_item.get("display_name") or label
+                        if status != "needs_action":
+                            break
+                rep["status"] = status
+                if status == "accept":
+                    rep["rsvp_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
+                    with winner_lock:
+                        if winner is None:
+                            winner = {
+                                "event_id": eid,
+                                "link": link,
+                                "label": label,
+                                "room": room,
+                                "fire_delta_ms": rep["fire_delta_ms"],
+                                "attach_ms": rep["attach_ms"],
+                                "rsvp_ms": rep["rsvp_ms"],
+                                "waves": rep["waves"],
+                            }
+                            won_event.set()
+                            rep["won"] = True
+                        else:
+                            extra_accepts.append({"event_id": eid, "label": label})
+                            rep["extra_accept"] = True
+                    break
+                if status == "aborted_won":
+                    break
+            room_reports[idx] = rep
+
+        for i in range(n):
+            if i in pre_errors:
+                room_reports[i] = {
+                    "room": room_label(rooms[i]),
+                    "waves": 0,
+                    "status": "pre_error",
+                    "error": pre_errors[i],
+                    "won": False,
+                    "extra_accept": False,
+                }
+
+        threads = [
+            threading.Thread(target=_worker, args=(i,), name=f"race-{i}", daemon=True)
+            for i in active_indices
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    finally:
+        # 4) 无论胜负，立刻并行释放其余并发日程（dry_run_cleanup=True 时连赢家也一并删掉）
+        if cal_id:
+            with eids_lock:
+                if dry_run_cleanup or winner is None:
+                    to_delete = list(created_eids)
+                else:
+                    to_delete = [eid for eid in created_eids if eid != winner["event_id"]]
+            if to_delete:
+                with ThreadPoolExecutor(max_workers=len(to_delete)) as ex:
+                    futs = [
+                        ex.submit(_delete_event, clients[k % len(clients)], eid)
+                        for k, eid in enumerate(to_delete)
+                    ]
+                    for f in futs:
+                        if f.result():
+                            released_ok += 1
+                        else:
+                            released_fail += 1
+        for cli in clients:
+            cli.close()
+
+    head = f"📅 {_fmt_when(start, end)}"
+    clock_info = f"时钟校准 local-server={offset_sec:+.2f}s"
+    detail_lines = []
+    for i in range(n):
+        rep = room_reports.get(i, {})
+        tag = "🏆" if rep.get("won") else ("♻️额外抢到已释放" if rep.get("extra_accept") else "·")
+        parts = [f"{tag} {rep.get('room', room_label(rooms[i]))}: {rep.get('status', '?')}"]
+        if rep.get("waves"):
+            parts.append(f"w{rep['waves']}")
+        if rep.get("fire_delta_ms") is not None:
+            parts.append(f"发={rep['fire_delta_ms']:+.0f}ms")
+        if rep.get("attach_ms") is not None:
+            parts.append(f"att={rep['attach_ms']:.0f}ms")
+        if rep.get("rsvp_ms") is not None:
+            parts.append(f"rsvp={rep['rsvp_ms']:.0f}ms")
+        if rep.get("error"):
+            parts.append(rep["error"])
+        detail_lines.append("  " + " | ".join(parts))
+
+    release_line = f"已立即释放其余 {released_ok} 个并发日程/会议室"
+    if released_fail:
+        release_line += f"（⚠️ 释放失败 {released_fail} 个，请检查日历）"
+    if extra_accepts:
+        names = "、".join(x["label"] for x in extra_accepts)
+        release_line += f"（同时接受的 {names} 也已释放）"
+
+    if not winner:
+        return (
+            f"❌ {head} 并行抢房（{n} 间）一间都没抢到（{clock_info}）。\n"
+            + release_line
+            + "\n"
+            + "\n".join(detail_lines)
+        )
+
+    if not dry_run_cleanup:
+        rec = {
+            "event_id": winner["event_id"],
+            "link": winner["link"],
+            "summary": title,
+            "room": winner["label"],
+            "start": start.strftime("%Y-%m-%d %H:%M"),
+            "end": end.strftime("%H:%M"),
+            "created": datetime.now().isoformat(timespec="seconds"),
+        }
+        _remember(rec)
+
+    timing = f"attach={winner['attach_ms']:.0f}ms, rsvp={winner['rsvp_ms']:.0f}ms"
+    if winner.get("fire_delta_ms") is not None:
+        timing = f"发枪偏差={winner['fire_delta_ms']:+.0f}ms, " + timing
+    if dry_run_cleanup:
+        return (
+            f"🧪 {head} 并行抢房实测成功（已全量清理，无残留）：{winner['label']}\n"
+            f"{clock_info}｜{timing}\n"
+            f"清理统计：共删除 {released_ok} 个测试日程（失败 {released_fail} 个）\n"
+            + "\n".join(detail_lines)
+        )
+    return (
+        f"✅ {head} 并行抢到：{winner['label']}\n"
+        f"{clock_info}｜{timing}\n"
+        + (f"打开：{winner['link']}\n" if winner["link"] else "")
+        + release_line
+        + "\n"
+        + "\n".join(detail_lines)
+        + "\n这个会记在你飞书日历里（组织者是你本人），要取消或改时间说一声。"
+    )
+
+
+def handle_text(text: str, *, fire_at: float | None = None) -> str:
     """把一句中文变成动作，返回要回复给主人的话。"""
     if re.search(r"取消|退订|不订了", text):
         m = re.search(r"(\d{1,2})", text)
         return cancel(int(m.group(1))) if m else cancel(1)
+    if _race_requested(text) and find_rooms(text):
+        return race_book(text, fire_at=fire_at)
     if (_multi_requested(text) or _only_one(text)) and find_rooms(text):
         return book_many(text)
     when = parse_when(text)
@@ -1019,6 +1517,37 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "book":
         print(handle_text(" ".join(argv[2:])))
+        return 0
+    if cmd == "race":
+        args = argv[2:]
+        delay_sec: float | None = None
+        cleanup = False
+        parts: list[str] = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--in" and i + 1 < len(args):
+                delay_sec = float(args[i + 1])
+                i += 2
+            elif args[i] == "--cleanup":
+                cleanup = True
+                i += 1
+            else:
+                parts.append(args[i])
+                i += 1
+        fire_at: float | None = None
+        if delay_sec is not None:
+            from feishu_client import FeishuClient
+
+            fs = FeishuClient.from_env()
+            shared = {"token": fs.user_token()}
+            cli = _FastUserCal(fs, shared, threading.Lock())
+            try:
+                _, off = _calibrate_clock(cli)
+            finally:
+                cli.close()
+            fire_at = (time.time() - off) + delay_sec
+            print(f"[race] scheduled in {delay_sec:.1f}s (server_ts={fire_at:.3f}, offset={off:+.2f}s, cleanup={cleanup})")
+        print(race_book(" ".join(parts), fire_at=fire_at, dry_run_cleanup=cleanup))
         return 0
     if cmd == "list":
         print(listing())
