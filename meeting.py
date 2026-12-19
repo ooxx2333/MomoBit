@@ -1199,8 +1199,9 @@ def race_book(
         # 1) 校准飞书时钟 + 拿主日历
         cal_id, offset_sec = _calibrate_clock(clients[0])
         scheduled_snipe = bool(fire_at and (float(fire_at) + offset_sec - time.time()) > -2.0)
-        # B+C 双波错峰并发齐射：主波 T+0.03s，错峰补波 T+0.35s（失败再走 Wave C T+1.80s 兜底）
-        wave_offsets = (0.030, 0.350) if scheduled_snipe else (0.0,)
+        # 提前 25ms 发射抵消 ~23ms 单程网络延迟（请求约 08:00:00.000 抵达飞书）；
+        # Wave B +0.080s 紧跟兜底防早拒，Wave C +1.00s 兜底放号延迟
+        wave_offsets = (-0.025, 0.080) if scheduled_snipe else (0.0,)
         num_waves = len(wave_offsets)
         total_slots = num_waves * n
         while len(clients) < total_slots:
@@ -1362,11 +1363,11 @@ def race_book(
                     return
             rep["status"] = status
 
-            # Wave C 兜底补枪：末波若被 decline/error 且仍无人胜出，等 T+1.80s（或即刻 +0.3s）删旧建新再打一次
+            # Wave C 兜底补枪：末波若被 decline/error 且仍无人胜出，等 T+1.00s（或即刻 +0.3s）删旧建新再打一次
             is_last_wave = w == num_waves - 1
             if is_last_wave and status in ("decline", "error") and not won_event.is_set():
                 if scheduled_snipe and fire_at:
-                    _sleep_until_local(float(fire_at) + 1.80 + offset_sec)
+                    _sleep_until_local(float(fire_at) + 1.00 + offset_sec)
                 else:
                     time.sleep(0.30)
                 if not won_event.is_set():
