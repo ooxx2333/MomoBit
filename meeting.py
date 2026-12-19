@@ -847,7 +847,34 @@ def _strip_fillers(title: str) -> str:
     return re.sub(r"\s{2,}", " ", title).strip()
 
 
-def book_many(text: str) -> str:
+def _notify_owner(body: str) -> bool:
+    """抢到会议室后通过 MomoBit 机器人私聊通知主人（失败不影响订房结果）。"""
+    try:
+        from feishu_client import FeishuClient, load_env
+
+        load_env()
+        target = (
+            os.environ.get("NOTIFY_OPEN_ID")
+            or os.environ.get("OWNER_OPEN_ID")
+            or os.environ.get("DEFAULT_OPEN_ID")
+            or ""
+        ).strip()
+        if not target:
+            try:
+                import roles
+
+                target = roles.owner_id() or ""
+            except Exception:  # noqa: BLE001
+                target = ""
+        if not target:
+            return False
+        FeishuClient.from_env().send_text(target, body, id_type="open_id")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def book_many(text: str, *, notify: bool = True) -> str:
     """一句话订好几间：按点名的顺序一间一间去抢，订不上的跳过并单独报告。
 
     说了「只订一间」就只占优先级最高的那间，抢到即停。
@@ -865,7 +892,7 @@ def book_many(text: str) -> str:
     if not user_mode():
         return ("⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n\n"
                 + auth_help())
-    title = _clean_title(text)
+    title = _clean_title(_strip_fillers(text))
     for r in rooms:  # 标题里别把另外几间的名字也带进去
         name = r.get("name") or ""
         if name:
@@ -911,7 +938,10 @@ def book_many(text: str) -> str:
             lines.append("前面试过没成：" + "、".join(f"{n}（{w}）" for n, w in bad))
         lines.append("后面几间没再去占（你说只订一间）。")
         lines.append("这个会记在你飞书日历里（组织者是你本人），要取消或改时间说一声。")
-        return "\n".join(lines)
+        reply = "\n".join(lines)
+        if notify:
+            _notify_owner(reply)
+        return reply
     lines = [f"✅ {head} 抢到 {len(got)} 间："]
     for n, link in got:
         lines.append(f"· {n}" + (f"\n  {link}" if link else ""))
@@ -919,7 +949,10 @@ def book_many(text: str) -> str:
         lines.append("没抢到：" + "、".join(n for n, _ in bad))
         lines.append("（" + "；".join(w for _, w in bad) + "）")
     lines.append("这些会都记在你飞书日历里（组织者是你本人），要取消或改时间说一声。")
-    return "\n".join(lines)
+    reply = "\n".join(lines)
+    if notify:
+        _notify_owner(reply)
+    return reply
 
 
 def _race_requested(text: str) -> bool:
@@ -1067,6 +1100,7 @@ def race_book(
     *,
     fire_at: float | None = None,
     dry_run_cleanup: bool = False,
+    notify: bool = True,
 ) -> str:
     """并行齐射抢房：预热直连 + 校准飞书时钟 + 预建日程，准点同时抢，抢到任一间立即释放其余。"""
     from feishu_client import FeishuClient
@@ -1093,7 +1127,7 @@ def race_book(
             + auth_help()
         )
 
-    title = _clean_title(text)
+    title = _clean_title(_strip_fillers(text))
     for r in rooms:
         name = r.get("name") or ""
         if name:
@@ -1464,7 +1498,7 @@ def race_book(
             f"清理统计：共删除 {released_ok} 个测试日程（失败 {released_fail} 个）\n"
             + "\n".join(detail_lines)
         )
-    return (
+    reply = (
         f"✅ {head} {mode_tag}抢到：{winner['label']}\n"
         f"{clock_info}｜{timing}\n"
         + (f"打开：{winner['link']}\n" if winner["link"] else "")
@@ -1473,17 +1507,20 @@ def race_book(
         + "\n".join(detail_lines)
         + "\n这个会记在你飞书日历里（组织者是你本人），要取消或改时间说一声。"
     )
+    if notify:
+        _notify_owner(reply)
+    return reply
 
 
-def handle_text(text: str, *, fire_at: float | None = None) -> str:
+def handle_text(text: str, *, fire_at: float | None = None, notify: bool = True) -> str:
     """把一句中文变成动作，返回要回复给主人的话。"""
     if re.search(r"取消|退订|不订了", text):
         m = re.search(r"(\d{1,2})", text)
         return cancel(int(m.group(1))) if m else cancel(1)
     if _race_requested(text) and find_rooms(text):
-        return race_book(text, fire_at=fire_at)
+        return race_book(text, fire_at=fire_at, notify=notify)
     if (_multi_requested(text) or _only_one(text)) and find_rooms(text):
-        return book_many(text)
+        return book_many(text, notify=notify)
     when = parse_when(text)
     rooms = find_rooms(text)
     blocked_asked = [
@@ -1542,11 +1579,14 @@ def handle_text(text: str, *, fire_at: float | None = None) -> str:
             extra = ""
             if len(tried) > 1:
                 extra = f"\n（前面 {'、'.join(tried[:-1])} 这个时段被占了）"
-            return (f"✅ 订好了：{res['label']}\n"
-                    f"时间：{_fmt_when(start, end)}"
-                    + f"{extra}\n打开：{res['link']}\n"
-                    "这条会议记在你的飞书日历里（组织者是你本人，你能直接改时间、拉人）\n"
-                    "要改时间或取消，说一声。")
+            reply = (f"✅ 订好了：{res['label']}\n"
+                     f"时间：{_fmt_when(start, end)}"
+                     + f"{extra}\n打开：{res['link']}\n"
+                     "这条会议记在你的飞书日历里（组织者是你本人，你能直接改时间、拉人）\n"
+                     "要改时间或取消，说一声。")
+            if notify:
+                _notify_owner(reply)
+            return reply
         last = res
     hint = ""
     # 平台侧的硬规则：会议室最远只放到「会前第 3 天」，超了就整层都 decline，

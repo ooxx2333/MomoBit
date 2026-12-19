@@ -2409,7 +2409,7 @@ class Bridge:
                     if opens > datetime.now():
                         self._create_job(msg_id, chat_id, opens, arg)
                         return
-                body = _meeting.handle_text(arg)
+                body = _meeting.handle_text(arg, notify=False)
             except Exception as exc:  # noqa: BLE001
                 log(f"meeting book failed: {exc}")
                 body = f"订会议室出错了：{exc}"
@@ -2783,6 +2783,7 @@ class Bridge:
                 result = _meeting.handle_text(
                     text,
                     fire_at=float(job.get("fire_at") or 0) or None,
+                    notify=False,
                 )
             else:
                 result = run_agent(self.s, build_prompt(
