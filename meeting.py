@@ -38,9 +38,9 @@ TZ = "Asia/Shanghai"
 TZINFO = ZoneInfo(TZ)
 ROOM_TTL_SEC = 12 * 3600  # 会议室清单 12 小时刷新一次
 
-# 主人说过「除了望雪楼，11 楼的你都可以订」——这一间永远跳过（env 里可用逗号分隔改）
+# 不订的会议室黑名单（逗号分隔，默认留空；需要屏蔽时在 env ROOM_BLOCKLIST 里配）
 BLOCKED_ROOM_NAMES = tuple(
-    n.strip() for n in os.environ.get("ROOM_BLOCKLIST", "望雪楼").split(",") if n.strip()
+    n.strip() for n in os.environ.get("ROOM_BLOCKLIST", "").split(",") if n.strip()
 )
 # 首选房间被占时，允许在同一层里换的楼层（默认只有 11 楼那层 A11F）
 FALLBACK_FLOORS = tuple(
@@ -288,7 +288,13 @@ GENERIC_ROOM_NAMES = ("会议室", "会客室", "会议", "Meeting Room", "Confe
 
 
 def _blocked(r: dict) -> bool:
-    return (r.get("name") or "").strip() in BLOCKED_ROOM_NAMES
+    raw = os.environ.get("ROOM_BLOCKLIST")
+    blocked = (
+        tuple(n.strip() for n in raw.split(",") if n.strip())
+        if raw is not None
+        else BLOCKED_ROOM_NAMES
+    )
+    return (r.get("name") or "").strip() in blocked
 
 
 def horizon_ok(start: datetime) -> bool:
@@ -810,11 +816,116 @@ def _fallback_rooms(primary: list[dict]) -> list[dict]:
     return out
 
 
+def _multi_requested(text: str) -> bool:
+    """这句话是不是要「好几间一起订」。"""
+    return bool(re.search(r"多间|每一间|每间都|全部|都订|都要|都抢|一起订|依次", text))
+
+
+def _rooms_in_text_order(text: str, rooms: list[dict]) -> list[dict]:
+    """按房间名在句子里出现的先后排序；没点名的排最后，保持原有顺序。"""
+
+    def pos(r: dict) -> int:
+        name = r.get("name") or ""
+        idx = text.find(name) if name else -1
+        return idx if idx >= 0 else 10 ** 6
+
+    return sorted(rooms, key=pos)
+
+
+def _only_one(text: str) -> bool:
+    """这句话是不是「按优先级只订一间」。"""
+    return bool(re.search(r"只订一间|只订一个|只订一?下?一间|抢一间|一间就够|一间就行|就订一间|最多一间|订一间就行", text))
+
+
+def _strip_fillers(title: str) -> str:
+    """标题里剔掉「多间/只订一间」这类指令词和多余空格。"""
+    title = re.sub(r"多间|每一间|每间都|全部|都订|都要|都抢|一起订|依次", " ", title)
+    title = re.sub(r"只订一间|只订一个|只订|抢一间|一间就够|一间就行|就订一间|最多一间", " ", title)
+    return re.sub(r"\s{2,}", " ", title).strip()
+
+
+def book_many(text: str) -> str:
+    """一句话订好几间：按点名的顺序一间一间去抢，订不上的跳过并单独报告。
+
+    说了「只订一间」就只占优先级最高的那间，抢到即停。
+    """
+    when = parse_when(text)
+    rooms = _rooms_in_text_order(text, find_rooms(text))
+    if not when:
+        cands = "、".join(room_label(r) for r in rooms[:6]) or "11 楼那几间"
+        return f"时间没听出来，{cands} 我可以一起去抢，告诉我哪天几点。"
+    if not rooms:
+        return "没听清是哪几间会议室。"
+    start, end = when
+    if start < datetime.now() - timedelta(minutes=5):
+        return f"{_fmt_when(start, end)} 已经过去了，换一个将来的时间吧。"
+    if not user_mode():
+        return ("⚠ 我这份没拿到你本人的授权，这么订会把会议记在 MomoBit 名下，我就不订了。\n\n"
+                + auth_help())
+    title = _clean_title(text)
+    for r in rooms:  # 标题里别把另外几间的名字也带进去
+        name = r.get("name") or ""
+        if name:
+            title = title.replace(name, " ")
+    title = _strip_fillers(title)
+    if len(title) < 2:  # 剥完只剩一个「都」字这种，就别当主题了
+        title = "会议室预订"
+    limit = 1 if _only_one(text) else len(rooms)
+    got: list[tuple[str, str]] = []
+    bad: list[tuple[str, str]] = []
+    for i, r in enumerate(rooms):
+        if len(got) >= limit:  # 只要一间的话，抢到就停，别去占别人家的
+            break
+        if i:
+            time.sleep(1.5)  # 一间一间来，但别把接口打得太急
+        last = ""
+        for attempt in range(3):
+            try:
+                res = book(r, start, end, title=title)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                if "NO_USER_TOKEN" in msg or "没有拿到你本人的授权" in msg:
+                    return ("⚠ 你的授权刚好过期了（或者刷新失败），这次一间都没订。\n"
+                            + auth_help())
+                bad.append((room_label(r), f"{type(exc).__name__} {msg[:80]}"))
+                break
+            if res["ok"]:
+                got.append((room_label(r), res.get("link", "")))
+                break
+            last = str(res.get("status") or "?")
+            if attempt < 2:
+                time.sleep(4)  # 刚开抢那几秒房间状态常常还没稳定，隔几秒再试
+        else:
+            bad.append((room_label(r), f"status={last or '?'}"))
+    head = f"📅 {_fmt_when(start, end)}"
+    if not got:
+        why = "\n".join(f"· {n}：{w}" for n, w in bad)
+        return f"❌ {head} 一间都没抢到。\n{why}\n要我隔几分钟再试一次就说一声。"
+    if limit == 1:
+        name, link = got[0]
+        lines = [f"✅ {head} 按优先级订到 1 间：", f"· {name}" + (f"\n  {link}" if link else "")]
+        if bad:
+            lines.append("前面试过没成：" + "、".join(f"{n}（{w}）" for n, w in bad))
+        lines.append("后面几间没再去占（你说只订一间）。")
+        lines.append("这个会记在你飞书日历里（组织者是你本人），要取消或改时间说一声。")
+        return "\n".join(lines)
+    lines = [f"✅ {head} 抢到 {len(got)} 间："]
+    for n, link in got:
+        lines.append(f"· {n}" + (f"\n  {link}" if link else ""))
+    if bad:
+        lines.append("没抢到：" + "、".join(n for n, _ in bad))
+        lines.append("（" + "；".join(w for _, w in bad) + "）")
+    lines.append("这些会都记在你飞书日历里（组织者是你本人），要取消或改时间说一声。")
+    return "\n".join(lines)
+
+
 def handle_text(text: str) -> str:
     """把一句中文变成动作，返回要回复给主人的话。"""
     if re.search(r"取消|退订|不订了", text):
         m = re.search(r"(\d{1,2})", text)
         return cancel(int(m.group(1))) if m else cancel(1)
+    if (_multi_requested(text) or _only_one(text)) and find_rooms(text):
+        return book_many(text)
     when = parse_when(text)
     rooms = find_rooms(text)
     blocked_asked = [
