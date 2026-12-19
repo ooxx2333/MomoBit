@@ -566,7 +566,7 @@ def book(room: dict, start: datetime, end: datetime, title: str = "", descriptio
     summary = title or f"{room['name']} 会议"
     body = {
         "summary": summary,
-        "description": description or "由 MomoBit 预定，如需取消跟机器人说一声。",
+        "description": description or "",
         "start_time": {"timestamp": str(int(start.timestamp())), "timezone": TZ},
         "end_time": {"timestamp": str(int(end.timestamp())), "timezone": TZ},
     }
@@ -1155,7 +1155,7 @@ def race_book(
     released_fail = 0
     event_body = {
         "summary": title,
-        "description": "由 MomoBit 并发抢房预定，如需取消跟机器人说一声。",
+        "description": "",
         "start_time": {"timestamp": str(int(start.timestamp())), "timezone": TZ},
         "end_time": {"timestamp": str(int(end.timestamp())), "timezone": TZ},
     }
