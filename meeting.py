@@ -1103,6 +1103,16 @@ def _proactive_user_token(fs) -> str | None:
     return fs.user_token()
 
 
+# 与 MomobitCli (0.000, 0.050, 0.120, 0.240, 0.420, 0.700, 1.100, 1.700, 2.600, 3.800, 5.200, 6.800 /
+#                9.5, 13.5, 18.5, 25.0, 33.0, 43.0) 精准前移交错：每一波都卡在 Cli 对应波次之前、零毫秒撞车
+_RACE_EARLY_OFFSETS = (-0.025, 0.085, 0.180, 0.330, 0.560, 0.900)
+_RACE_JIT_OFFSETS = (1.400, 2.150, 3.200, 4.500, 6.000, 8.2, 11.5, 16.0, 22.0, 29.0, 38.0)
+
+
+def _race_wave_name(w: int) -> str:
+    return chr(ord("A") + w) if w < 26 else f"W{w + 1}"
+
+
 def race_book(
     text: str,
     *,
@@ -1153,7 +1163,12 @@ def race_book(
     cal_id = ""
     offset_sec = 0.0
     scheduled_snipe = False
+    early_offsets: tuple[float, ...] = (0.0,)
+    jit_offsets: tuple[float, ...] = ()
     wave_offsets: tuple[float, ...] = (0.0,)
+    early_count = 1
+    num_waves = 1
+    slots: list[tuple[int, int]] = []
     winner: dict | None = None
     winner_lock = threading.Lock()
     won_event = threading.Event()
@@ -1201,7 +1216,7 @@ def race_book(
         if 0 < remain <= 120:
             target_mono = time.perf_counter() + remain
             if remain > 0.12:
-                time.sleep(remain - 0.12)
+                won_event.wait(timeout=remain - 0.12)
             while not won_event.is_set() and time.perf_counter() < target_mono:
                 time.sleep(0.002)
 
@@ -1209,32 +1224,35 @@ def race_book(
         # 1) 校准飞书时钟 + 拿主日历
         cal_id, offset_sec = _calibrate_clock(clients[0])
         scheduled_snipe = bool(fire_at and (float(fire_at) + offset_sec - time.time()) > -2.0)
-        # 复盘 12-20 08:00 实战：飞书开闸存在 0~4.5s 抖动，4 波预建密铺覆盖 0.02s~3.0s（Wave E +4.50s 兜底）
-        wave_offsets = (0.020, 0.750, 1.750, 3.000) if scheduled_snipe else (0.0,)
+        early_offsets = _RACE_EARLY_OFFSETS if scheduled_snipe else (0.0,)
+        jit_offsets = _RACE_JIT_OFFSETS if scheduled_snipe else ()
+        wave_offsets = early_offsets + jit_offsets
+        early_count = len(early_offsets)
         num_waves = len(wave_offsets)
-        total_slots = num_waves * n
-        while len(clients) < total_slots:
+        slots = [(w, r_idx) for w in range(num_waves) for r_idx in range(n)]
+        early_slots = [(w, r_idx) for w in range(early_count) for r_idx in range(n)]
+        early_total = len(early_slots)
+        while len(clients) < early_total:
             clients.append(_FastUserCal(fs, shared_token, token_lock))
 
-        # 并行预热其余 TLS 连接
-        if total_slots > 1:
-            with ThreadPoolExecutor(max_workers=min(8, total_slots - 1)) as ex:
-                futs = [ex.submit(clients[i].warm) for i in range(1, total_slots)]
+        # 并行预热早期波次的 TLS 连接（JIT 波次未赢才临时建连接）
+        if early_total > 1:
+            with ThreadPoolExecutor(max_workers=min(8, early_total - 1)) as ex:
+                futs = [ex.submit(clients[i].warm) for i in range(1, early_total)]
                 for f in futs:
                     try:
                         f.result()
                     except Exception:  # noqa: BLE001
                         pass
 
-        # 2) 分批并行预建所有波次的空日程骨架（每批最多 8 个，间隔 0.25s 防突发限流）
+        # 2) 分批并行预建早期波次的空日程骨架（每批最多 8 个，间隔 0.30s 防突发限流）
         pre_events: dict[tuple[int, int], tuple[str, str]] = {}
         pre_errors: dict[tuple[int, int], str] = {}
-        slots = [(w, r_idx) for w in range(num_waves) for r_idx in range(n)]
         batch_size = 8
-        for b_start in range(0, len(slots), batch_size):
+        for b_start in range(0, early_total, batch_size):
             if b_start > 0:
-                time.sleep(0.25)
-            batch = slots[b_start : b_start + batch_size]
+                time.sleep(0.30)
+            batch = early_slots[b_start : b_start + batch_size]
             with ThreadPoolExecutor(max_workers=min(batch_size, len(batch))) as ex:
                 fut_map = {
                     ex.submit(_create_event, clients[w * n + r_idx]): (w, r_idx)
@@ -1249,17 +1267,19 @@ def race_book(
 
         if not pre_events:
             errs = "；".join(
-                f"W{w + 1}-{room_label(rooms[i])}={msg}"
+                f"{_race_wave_name(w)}-{room_label(rooms[i])}={msg}"
                 for (w, i), msg in pre_errors.items()
             )
             return f"❌ 📅 {_fmt_when(start, end)} 预建并发日程失败：{errs}"
 
-        rsvp_delays = (0.15, 0.20, 0.25, 0.35, 0.50, 0.70)
+        rsvp_delays = (0.15, 0.20, 0.25, 0.35, 0.50, 0.70, 1.00)
         wave_barriers: dict[int, threading.Barrier] = {}
-        for w in range(num_waves):
+        for w in range(early_count):
             cnt = sum(1 for r_idx in range(n) if (w, r_idx) in pre_events)
             if cnt > 0:
                 wave_barriers[w] = threading.Barrier(cnt)
+        for w in range(early_count, num_waves):
+            wave_barriers[w] = threading.Barrier(n)
 
         def _poll_and_claim(
             cli: _FastUserCal,
@@ -1319,11 +1339,11 @@ def race_book(
 
         def _worker(w: int, idx: int) -> None:
             room = rooms[idx]
-            cli = clients[w * n + idx]
-            eid, link = pre_events[(w, idx)]
-            wave_name = ("A", "B", "C", "D")[w] if w < 4 else f"W{w + 1}"
+            is_jit = w >= early_count
+            wave_name = _race_wave_name(w)
             rep: dict = {
                 "wave": wave_name,
+                "offset_s": wave_offsets[w],
                 "room": room_label(room),
                 "status": "unknown",
                 "fire_delta_ms": None,
@@ -1333,93 +1353,111 @@ def race_book(
                 "extra_accept": False,
                 "error": "",
             }
-
-            if scheduled_snipe and fire_at:
-                _sleep_until_local(float(fire_at) + wave_offsets[w] + offset_sec)
-
-            if won_event.is_set():
-                rep["status"] = "skipped_won"
-                slot_reports[(w, idx)] = rep
-                return
-
-            bar = wave_barriers.get(w)
-            if bar is not None:
-                try:
-                    bar.wait(timeout=3.0)
-                except threading.BrokenBarrierError:
-                    pass
-
-            if won_event.is_set():
-                rep["status"] = "skipped_won"
-                slot_reports[(w, idx)] = rep
-                return
-
-            t_fire_local = time.time()
-            t_fire_mono = time.perf_counter()
-            if fire_at:
-                rep["fire_delta_ms"] = (t_fire_local - offset_sec - float(fire_at)) * 1000.0
+            local_cli: _FastUserCal | None = None
             try:
-                cli.call(
-                    "POST",
-                    f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
-                    body={"attendees": [{"type": "resource", "room_id": room["id"]}]},
-                    params={"user_id_type": "open_id"},
-                )
-                rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
-                status = _poll_and_claim(cli, room, eid, link, wave_name, t_fire_mono, rep)
-            except Exception as exc:  # noqa: BLE001
-                msg = str(exc)
-                rep["error"] = f"{type(exc).__name__} {msg[:80]}"
-                status = "error"
-                if "NO_USER_TOKEN" in msg:
-                    rep["status"] = status
-                    slot_reports[(w, idx)] = rep
-                    return
-            rep["status"] = status
-
-            # Wave E 兜底补枪：末波（D）若被 decline/error 且仍无人胜出，等 T+4.50s（或即刻 +0.3s）删旧建新再打一次
-            is_last_wave = w == num_waves - 1
-            if is_last_wave and status in ("decline", "error") and not won_event.is_set():
-                if scheduled_snipe and fire_at:
-                    _sleep_until_local(float(fire_at) + 4.50 + offset_sec)
-                else:
-                    time.sleep(0.30)
-                if not won_event.is_set():
-                    _delete_event(cli, eid)
-                    with eids_lock:
-                        created_eids.discard(eid)
+                if is_jit:
+                    if scheduled_snipe and fire_at:
+                        _sleep_until_local(float(fire_at) + wave_offsets[w] - 0.35 + offset_sec)
+                    if won_event.is_set():
+                        rep["status"] = "skipped_won"
+                        slot_reports[(w, idx)] = rep
+                        return
+                    local_cli = _FastUserCal(fs, shared_token, token_lock)
+                    cli = local_cli
                     try:
                         eid, link = _create_event(cli)
                     except Exception as exc:  # noqa: BLE001
-                        rep["error"] = f"WaveE建日程失败: {type(exc).__name__} {str(exc)[:60]}"
-                    else:
-                        rep["wave"] = f"{wave_name}→E"
-                        t_fire_local = time.time()
-                        t_fire_mono = time.perf_counter()
-                        if fire_at:
-                            rep["fire_delta_ms"] = (t_fire_local - offset_sec - float(fire_at)) * 1000.0
-                        try:
-                            cli.call(
-                                "POST",
-                                f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
-                                body={"attendees": [{"type": "resource", "room_id": room["id"]}]},
-                                params={"user_id_type": "open_id"},
-                            )
-                            rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
-                            rep["status"] = _poll_and_claim(
-                                cli, room, eid, link, "E", t_fire_mono, rep
-                            )
-                            rep["error"] = ""
-                        except Exception as exc:  # noqa: BLE001
-                            rep["error"] = f"WaveE: {type(exc).__name__} {str(exc)[:70]}"
-                            rep["status"] = "error"
+                        rep["status"] = "jit_error"
+                        rep["error"] = f"{type(exc).__name__} {str(exc)[:60]}"
+                        slot_reports[(w, idx)] = rep
+                        return
+                else:
+                    cli = clients[w * n + idx]
+                    eid, link = pre_events[(w, idx)]
 
-            slot_reports[(w, idx)] = rep
+                if scheduled_snipe and fire_at:
+                    _sleep_until_local(float(fire_at) + wave_offsets[w] + offset_sec)
+
+                if won_event.is_set():
+                    rep["status"] = "skipped_won"
+                    slot_reports[(w, idx)] = rep
+                    return
+
+                bar = wave_barriers.get(w)
+                if bar is not None:
+                    try:
+                        bar.wait(timeout=1.5 if is_jit else 3.0)
+                    except threading.BrokenBarrierError:
+                        pass
+
+                if won_event.is_set():
+                    rep["status"] = "skipped_won"
+                    slot_reports[(w, idx)] = rep
+                    return
+
+                t_fire_local = time.time()
+                t_fire_mono = time.perf_counter()
+                if fire_at is not None:
+                    target = float(fire_at) + wave_offsets[w]
+                    rep["fire_delta_ms"] = (t_fire_local - offset_sec - target) * 1000.0
+                try:
+                    cli.call(
+                        "POST",
+                        f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
+                        body={"attendees": [{"type": "resource", "room_id": room["id"]}]},
+                        params={"user_id_type": "open_id"},
+                    )
+                    rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
+                    status = _poll_and_claim(cli, room, eid, link, wave_name, t_fire_mono, rep)
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    rep["error"] = f"{type(exc).__name__} {msg[:80]}"
+                    status = "error"
+                    if "NO_USER_TOKEN" in msg:
+                        rep["status"] = status
+                        slot_reports[(w, idx)] = rep
+                        return
+                rep["status"] = status
+
+                # 非定时（即刻 /订）单波被 decline/error 时快速补打 1 次
+                if not scheduled_snipe and status in ("decline", "error") and not won_event.is_set():
+                    time.sleep(0.30)
+                    if not won_event.is_set():
+                        _delete_event(cli, eid)
+                        with eids_lock:
+                            created_eids.discard(eid)
+                        try:
+                            eid, link = _create_event(cli)
+                        except Exception as exc:  # noqa: BLE001
+                            rep["error"] = f"retry建日程失败: {type(exc).__name__} {str(exc)[:60]}"
+                        else:
+                            rep["wave"] = f"{wave_name}→R"
+                            t_fire_mono = time.perf_counter()
+                            try:
+                                cli.call(
+                                    "POST",
+                                    f"/open-apis/calendar/v4/calendars/{_q(cal_id)}/events/{eid}/attendees",
+                                    body={"attendees": [{"type": "resource", "room_id": room["id"]}]},
+                                    params={"user_id_type": "open_id"},
+                                )
+                                rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
+                                rep["status"] = _poll_and_claim(
+                                    cli, room, eid, link, "R", t_fire_mono, rep
+                                )
+                                rep["error"] = ""
+                            except Exception as exc:  # noqa: BLE001
+                                rep["error"] = f"retry: {type(exc).__name__} {str(exc)[:70]}"
+                                rep["status"] = "error"
+
+                slot_reports[(w, idx)] = rep
+            finally:
+                if local_cli is not None:
+                    local_cli.close()
 
         for (w, i), msg in pre_errors.items():
-            wave_name = ("A", "B", "C", "D")[w] if w < 4 else f"W{w + 1}"
             slot_reports[(w, i)] = {
-                "wave": wave_name,
+                "wave": _race_wave_name(w),
+                "offset_s": wave_offsets[w],
                 "room": room_label(rooms[i]),
                 "status": "pre_error",
                 "error": msg,
@@ -1427,9 +1465,12 @@ def race_book(
                 "extra_accept": False,
             }
 
+        run_slots = list(pre_events.keys()) + [
+            (w, i) for w in range(early_count, num_waves) for i in range(n)
+        ]
         threads = [
             threading.Thread(target=_worker, args=(w, i), name=f"race-w{w}-{i}", daemon=True)
-            for (w, i) in pre_events.keys()
+            for (w, i) in run_slots
         ]
         for th in threads:
             th.start()
@@ -1458,16 +1499,22 @@ def race_book(
             cli.close()
 
     head = f"📅 {_fmt_when(start, end)}"
-    mode_tag = "4波密铺并发" if scheduled_snipe else "并行并发"
+    mode_tag = "交错饱和并发" if scheduled_snipe else "并行并发"
     clock_info = f"时钟校准 local-server={offset_sec:+.2f}s"
     detail_lines = []
+    skipped_cnt = 0
     for w, i in slots:
         rep = slot_reports.get((w, i), {})
+        st = rep.get("status", "?")
+        if st == "skipped_won":
+            skipped_cnt += 1
+            continue
         tag = "🏆" if rep.get("won") else ("♻️额外抢到已释放" if rep.get("extra_accept") else "·")
-        wv = rep.get("wave", f"W{w + 1}")
-        parts = [f"{tag} [{wv}] {rep.get('room', room_label(rooms[i]))}: {rep.get('status', '?')}"]
+        wv = rep.get("wave", _race_wave_name(w))
+        off_tag = f"@{wave_offsets[w]:+.3f}s" if scheduled_snipe else ""
+        parts = [f"{tag} [{wv}{off_tag}] {rep.get('room', room_label(rooms[i]))}: {st}"]
         if rep.get("fire_delta_ms") is not None:
-            parts.append(f"发={rep['fire_delta_ms']:+.0f}ms")
+            parts.append(f"偏={rep['fire_delta_ms']:+.0f}ms")
         if rep.get("attach_ms") is not None:
             parts.append(f"att={rep['attach_ms']:.0f}ms")
         if rep.get("rsvp_ms") is not None:
@@ -1475,6 +1522,8 @@ def race_book(
         if rep.get("error"):
             parts.append(rep["error"])
         detail_lines.append("  " + " | ".join(parts))
+    if skipped_cnt:
+        detail_lines.append(f"  （已跳过 {skipped_cnt} 个未发射后续槽位）")
 
     release_line = f"已立即释放其余 {released_ok} 个并发日程/会议室"
     if released_fail:
