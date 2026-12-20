@@ -1063,7 +1063,7 @@ def _header_server_ts(headers: dict) -> float | None:
 
 
 def _calibrate_clock(fast_cal: _FastUserCal) -> tuple[str, float]:
-    """预热连接、拿到主日历 ID，并通过 HTTP Date 跳秒校准 local_time - server_time。"""
+    """预热连接、拿到主日历 ID，并通过 HTTP Date 区间交集校准 local_time - server_time。"""
     t_send0 = time.time()
     data, hdr0 = fast_cal.call("GET", "/open-apis/calendar/v4/calendars/primary")
     t_recv0 = time.time()
@@ -1071,16 +1071,24 @@ def _calibrate_clock(fast_cal: _FastUserCal) -> tuple[str, float]:
     s0 = _header_server_ts(hdr0)
     if s0 is None:
         return cal_id, 0.0
+    lo = t_send0 - (s0 + 1.0)
+    hi = t_recv0 - float(s0)
     fallback_offset = (t_send0 + t_recv0) / 2.0 - (s0 + 0.5)
-    for _ in range(35):
-        time.sleep(0.035)
+    for _ in range(45):
+        time.sleep(0.025)
         try:
             t_send, t_recv, hdr = fast_cal.warm()
         except Exception:  # noqa: BLE001
             continue
         s1 = _header_server_ts(hdr)
-        if s1 is not None and s1 > s0:
-            return cal_id, (t_send + t_recv) / 2.0 - float(s1)
+        if s1 is None:
+            continue
+        lo = max(lo, t_send - (s1 + 1.0))
+        hi = min(hi, t_recv - float(s1))
+        if s1 > s0 and (hi - lo) <= 0.08 and lo < hi:
+            return cal_id, (lo + hi) / 2.0
+    if lo < hi:
+        return cal_id, (lo + hi) / 2.0
     return cal_id, fallback_offset
 
 
@@ -1174,7 +1182,7 @@ def race_book(
         return eid, link
 
     def _delete_event(cli: _FastUserCal, eid: str) -> bool:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 cli.call(
                     "DELETE",
@@ -1183,7 +1191,9 @@ def race_book(
                 return True
             except Exception:  # noqa: BLE001
                 if attempt == 0:
-                    time.sleep(0.2)
+                    time.sleep(0.25)
+                elif attempt == 1:
+                    time.sleep(0.6)
         return False
 
     def _sleep_until_local(target_local: float) -> None:
@@ -1199,9 +1209,8 @@ def race_book(
         # 1) 校准飞书时钟 + 拿主日历
         cal_id, offset_sec = _calibrate_clock(clients[0])
         scheduled_snipe = bool(fire_at and (float(fire_at) + offset_sec - time.time()) > -2.0)
-        # 提前 25ms 发射抵消 ~23ms 单程网络延迟（请求约 08:00:00.000 抵达飞书）；
-        # Wave B +0.080s 紧跟兜底防早拒，Wave C +1.00s 兜底放号延迟
-        wave_offsets = (-0.025, 0.080) if scheduled_snipe else (0.0,)
+        # 复盘 12-20 08:00 实战：飞书开闸存在 0~4.5s 抖动，4 波预建密铺覆盖 0.02s~3.0s（Wave E +4.50s 兜底）
+        wave_offsets = (0.020, 0.750, 1.750, 3.000) if scheduled_snipe else (0.0,)
         num_waves = len(wave_offsets)
         total_slots = num_waves * n
         while len(clients) < total_slots:
@@ -1217,21 +1226,26 @@ def race_book(
                     except Exception:  # noqa: BLE001
                         pass
 
-        # 2) 并行预建所有波次的空日程骨架
+        # 2) 分批并行预建所有波次的空日程骨架（每批最多 8 个，间隔 0.25s 防突发限流）
         pre_events: dict[tuple[int, int], tuple[str, str]] = {}
         pre_errors: dict[tuple[int, int], str] = {}
         slots = [(w, r_idx) for w in range(num_waves) for r_idx in range(n)]
-        with ThreadPoolExecutor(max_workers=min(8, total_slots)) as ex:
-            fut_map = {
-                ex.submit(_create_event, clients[w * n + r_idx]): (w, r_idx)
-                for w, r_idx in slots
-            }
-            for f in as_completed(fut_map):
-                key = fut_map[f]
-                try:
-                    pre_events[key] = f.result()
-                except Exception as exc:  # noqa: BLE001
-                    pre_errors[key] = f"{type(exc).__name__} {str(exc)[:80]}"
+        batch_size = 8
+        for b_start in range(0, len(slots), batch_size):
+            if b_start > 0:
+                time.sleep(0.25)
+            batch = slots[b_start : b_start + batch_size]
+            with ThreadPoolExecutor(max_workers=min(batch_size, len(batch))) as ex:
+                fut_map = {
+                    ex.submit(_create_event, clients[w * n + r_idx]): (w, r_idx)
+                    for w, r_idx in batch
+                }
+                for f in as_completed(fut_map):
+                    key = fut_map[f]
+                    try:
+                        pre_events[key] = f.result()
+                    except Exception as exc:  # noqa: BLE001
+                        pre_errors[key] = f"{type(exc).__name__} {str(exc)[:80]}"
 
         if not pre_events:
             errs = "；".join(
@@ -1307,7 +1321,7 @@ def race_book(
             room = rooms[idx]
             cli = clients[w * n + idx]
             eid, link = pre_events[(w, idx)]
-            wave_name = ("A", "B")[w] if w < 2 else f"W{w + 1}"
+            wave_name = ("A", "B", "C", "D")[w] if w < 4 else f"W{w + 1}"
             rep: dict = {
                 "wave": wave_name,
                 "room": room_label(room),
@@ -1363,11 +1377,11 @@ def race_book(
                     return
             rep["status"] = status
 
-            # Wave C 兜底补枪：末波若被 decline/error 且仍无人胜出，等 T+1.00s（或即刻 +0.3s）删旧建新再打一次
+            # Wave E 兜底补枪：末波（D）若被 decline/error 且仍无人胜出，等 T+4.50s（或即刻 +0.3s）删旧建新再打一次
             is_last_wave = w == num_waves - 1
             if is_last_wave and status in ("decline", "error") and not won_event.is_set():
                 if scheduled_snipe and fire_at:
-                    _sleep_until_local(float(fire_at) + 1.00 + offset_sec)
+                    _sleep_until_local(float(fire_at) + 4.50 + offset_sec)
                 else:
                     time.sleep(0.30)
                 if not won_event.is_set():
@@ -1377,9 +1391,9 @@ def race_book(
                     try:
                         eid, link = _create_event(cli)
                     except Exception as exc:  # noqa: BLE001
-                        rep["error"] = f"WaveC建日程失败: {type(exc).__name__} {str(exc)[:60]}"
+                        rep["error"] = f"WaveE建日程失败: {type(exc).__name__} {str(exc)[:60]}"
                     else:
-                        rep["wave"] = f"{wave_name}→C"
+                        rep["wave"] = f"{wave_name}→E"
                         t_fire_local = time.time()
                         t_fire_mono = time.perf_counter()
                         if fire_at:
@@ -1393,17 +1407,17 @@ def race_book(
                             )
                             rep["attach_ms"] = (time.perf_counter() - t_fire_mono) * 1000.0
                             rep["status"] = _poll_and_claim(
-                                cli, room, eid, link, "C", t_fire_mono, rep
+                                cli, room, eid, link, "E", t_fire_mono, rep
                             )
                             rep["error"] = ""
                         except Exception as exc:  # noqa: BLE001
-                            rep["error"] = f"WaveC: {type(exc).__name__} {str(exc)[:70]}"
+                            rep["error"] = f"WaveE: {type(exc).__name__} {str(exc)[:70]}"
                             rep["status"] = "error"
 
             slot_reports[(w, idx)] = rep
 
         for (w, i), msg in pre_errors.items():
-            wave_name = ("A", "B")[w] if w < 2 else f"W{w + 1}"
+            wave_name = ("A", "B", "C", "D")[w] if w < 4 else f"W{w + 1}"
             slot_reports[(w, i)] = {
                 "wave": wave_name,
                 "room": room_label(rooms[i]),
@@ -1430,7 +1444,7 @@ def race_book(
                 else:
                     to_delete = [eid for eid in created_eids if eid != winner["event_id"]]
             if to_delete:
-                with ThreadPoolExecutor(max_workers=min(8, len(to_delete))) as ex:
+                with ThreadPoolExecutor(max_workers=min(6, len(to_delete))) as ex:
                     futs = [
                         ex.submit(_delete_event, clients[k % len(clients)], eid)
                         for k, eid in enumerate(to_delete)
@@ -1444,7 +1458,7 @@ def race_book(
             cli.close()
 
     head = f"📅 {_fmt_when(start, end)}"
-    mode_tag = "B+C双波错峰并发" if scheduled_snipe else "并行并发"
+    mode_tag = "4波密铺并发" if scheduled_snipe else "并行并发"
     clock_info = f"时钟校准 local-server={offset_sec:+.2f}s"
     detail_lines = []
     for w, i in slots:
