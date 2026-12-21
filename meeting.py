@@ -1103,10 +1103,10 @@ def _proactive_user_token(fs) -> str | None:
     return fs.user_token()
 
 
-# 与 MomobitCli (0.000, 0.050, 0.120, 0.240, 0.420, 0.700, 1.100, 1.700, 2.600, 3.800, 5.200, 6.800 /
-#                9.5, 13.5, 18.5, 25.0, 33.0, 43.0) 精准前移交错：每一波都卡在 Cli 对应波次之前、零毫秒撞车
-_RACE_EARLY_OFFSETS = (-0.025, 0.085, 0.180, 0.330, 0.560, 0.900)
-_RACE_JIT_OFFSETS = (1.400, 2.150, 3.200, 4.500, 6.000, 8.2, 11.5, 16.0, 22.0, 29.0, 38.0)
+# 复盘 12-20 (+4.75s) & 12-21 (+5.20s) 两次实战：飞书 08:00 实际在 +4.3s~+5.5s 开闸；
+# 前段稀疏防 [190004] 限流，中段 4.3~6.2s 密铺预建，并与 MomobitCli (3.8/5.2/6.8s) 精准交错
+_RACE_EARLY_OFFSETS = (0.020, 0.800, 2.000, 3.300, 4.300, 4.850, 5.450, 6.200)
+_RACE_JIT_OFFSETS = (7.5, 9.0, 11.5, 15.0, 20.0, 28.0, 38.0)
 
 
 def _race_wave_name(w: int) -> str:
@@ -1245,13 +1245,13 @@ def race_book(
                     except Exception:  # noqa: BLE001
                         pass
 
-        # 2) 分批并行预建早期波次的空日程骨架（每批最多 8 个，间隔 0.30s 防突发限流）
+        # 2) 分批并行预建早期波次的空日程骨架（每批最多 8 个，间隔 0.35s 防突发限流）
         pre_events: dict[tuple[int, int], tuple[str, str]] = {}
         pre_errors: dict[tuple[int, int], str] = {}
         batch_size = 8
         for b_start in range(0, early_total, batch_size):
             if b_start > 0:
-                time.sleep(0.30)
+                time.sleep(0.35)
             batch = early_slots[b_start : b_start + batch_size]
             with ThreadPoolExecutor(max_workers=min(batch_size, len(batch))) as ex:
                 fut_map = {
@@ -1357,7 +1357,7 @@ def race_book(
             try:
                 if is_jit:
                     if scheduled_snipe and fire_at:
-                        _sleep_until_local(float(fire_at) + wave_offsets[w] - 0.35 + offset_sec)
+                        _sleep_until_local(float(fire_at) + wave_offsets[w] - 1.50 + offset_sec)
                     if won_event.is_set():
                         rep["status"] = "skipped_won"
                         slot_reports[(w, idx)] = rep
