@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 CACHE = HERE / ".cache" / "jobs.json"
 KEEP_DONE_DAYS = 7
 MAX_JOBS = 50
+_LOCK = threading.Lock()
 
 
 def load() -> list[dict]:
@@ -62,9 +64,10 @@ def add(fire_at: float, text: str, chat: str, kind: str = "meeting") -> dict:
         "result": "",
         "created": time.time(),
     }
-    items = load()
-    items.append(job)
-    save(items)
+    with _LOCK:
+        items = load()
+        items.append(job)
+        save(items)
     return job
 
 
@@ -93,26 +96,28 @@ def due(now: float | None = None, *, lead_meeting: float = 0.0) -> list[dict]:
 
 def defer(job_id: str, seconds: float, reason: str = "") -> None:
     """这次没跑成（多半是网络/DNS 还没回来），过一会儿再试，别把任务标成完成丢掉。"""
-    items = load()
-    for job in items:
-        if job.get("id") == job_id:
-            job["attempts"] = int(job.get("attempts") or 0) + 1
-            job["retry_at"] = time.time() + max(1.0, float(seconds))
-            job["last_error"] = (reason or "")[:400]
-            break
-    save(items)
+    with _LOCK:
+        items = load()
+        for job in items:
+            if job.get("id") == job_id:
+                job["attempts"] = int(job.get("attempts") or 0) + 1
+                job["retry_at"] = time.time() + max(1.0, float(seconds))
+                job["last_error"] = (reason or "")[:400]
+                break
+        save(items)
 
 
 def mark(job_id: str, ok: bool, result: str) -> None:
-    items = load()
-    for job in items:
-        if job.get("id") == job_id:
-            job["done"] = True
-            job["ok"] = bool(ok)
-            job["result"] = (result or "")[:2000]
-            job["finished"] = time.time()
-            break
-    save(items)
+    with _LOCK:
+        items = load()
+        for job in items:
+            if job.get("id") == job_id:
+                job["done"] = True
+                job["ok"] = bool(ok)
+                job["result"] = (result or "")[:2000]
+                job["finished"] = time.time()
+                break
+        save(items)
 
 
 def pending() -> list[dict]:
@@ -124,20 +129,21 @@ def pending() -> list[dict]:
 
 def cancel(index: int) -> dict | None:
     """按 1 起的序号取消一个待执行任务。"""
-    items = load()
-    waiting = [j for j in items if not j.get("done")]
-    waiting.sort(key=lambda j: float(j.get("fire_at") or 0))
-    if index < 1 or index > len(waiting):
-        return None
-    target = waiting[index - 1]
-    for job in items:
-        if job.get("id") == target["id"]:
-            job["done"] = True
-            job["ok"] = False
-            job["result"] = "已取消"
-            break
-    save(items)
-    return target
+    with _LOCK:
+        items = load()
+        waiting = [j for j in items if not j.get("done")]
+        waiting.sort(key=lambda j: float(j.get("fire_at") or 0))
+        if index < 1 or index > len(waiting):
+            return None
+        target = waiting[index - 1]
+        for job in items:
+            if job.get("id") == target["id"]:
+                job["done"] = True
+                job["ok"] = False
+                job["result"] = "已取消"
+                break
+        save(items)
+        return target
 
 
 def fmt(job: dict) -> str:

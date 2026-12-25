@@ -1138,6 +1138,8 @@ class Bridge:
         self._last_attention: dict[str, float] = {}
         self._pending_send: dict[str, dict] = {}
         self._known_ids: set[str] = set()  # 已经在查名字的 open_id，避免重复起线程
+        self._active_jobs: set[str] = set()
+        self._active_jobs_lock = threading.Lock()
         self.memory = Memory()
         self.sessions = SessionStore(
             idle_sec=settings.session_idle_sec,
@@ -2641,7 +2643,11 @@ class Bridge:
             sleep_sec = float(JOB_TICK_SEC)
             try:
                 now = time.time()
+                with self._active_jobs_lock:
+                    active = set(self._active_jobs)
                 for job in _jobs.pending():
+                    if job.get("id") in active:
+                        continue
                     retry_at = float(job.get("retry_at") or 0)
                     if retry_at:
                         target = retry_at
@@ -2663,8 +2669,9 @@ class Bridge:
                     log("job loop failed (resume):\n" + traceback.format_exc())
 
     def _run_due_jobs(self) -> None:
-        """跑到点的任务；迟到很久的先等网络就绪，免得拿 DNS 错误把任务判死。"""
-        due = _jobs.due(lead_meeting=JOB_PREARM_SEC)
+        """跑到点的任务；迟到很久的先等网络就绪，多个会议室任务并发预热避免串行误点。"""
+        with self._active_jobs_lock:
+            due = [j for j in _jobs.due(lead_meeting=JOB_PREARM_SEC) if j.get("id") not in self._active_jobs]
         if not due:
             return
         stale, fresh = [], []
@@ -2687,7 +2694,31 @@ class Bridge:
                     _jobs.defer(job.get("id", ""), NET_RETRY_BASE, "唤醒后网络还没就绪")
                 return
         for job in due:
-            self._run_job(job)
+            if job.get("kind") == "meeting":
+                jid = job.get("id", "?")
+                with self._active_jobs_lock:
+                    if jid in self._active_jobs:
+                        continue
+                    prior_active = len(self._active_jobs)
+                    self._active_jobs.add(jid)
+
+                def _run_async(j: dict = job, _jid: str = jid, _prior: int = prior_active) -> None:
+                    try:
+                        # 同批多时段抢房时错开预热 4s，避免预建空日程阶段撞限流；实际发枪仍按各自 fire_at 同步
+                        if _prior > 0 and (float(j.get("fire_at") or 0) - time.time()) > 12:
+                            delay = min(6.0, 4.0 * _prior)
+                            log(f"job {_jid} 并发预热错峰等待 {delay:.1f}s（已有 {_prior} 条在跑）")
+                            time.sleep(delay)
+                        self._run_job(j)
+                    except Exception:  # noqa: BLE001
+                        log(f"async job {_jid} failed:\n" + traceback.format_exc())
+                    finally:
+                        with self._active_jobs_lock:
+                            self._active_jobs.discard(_jid)
+
+                threading.Thread(target=_run_async, name=f"job-{jid}", daemon=True).start()
+            else:
+                self._run_job(job)
 
     def _notify_job(self, job: dict, body: str, ok: bool | None = True) -> None:
         """把任务结果发回给主人。ok=None 表示中间态（比如"还在等网络重试"）。"""

@@ -598,16 +598,20 @@ def book(room: dict, start: datetime, end: datetime, title: str = "", descriptio
     return {"ok": True, "status": status, "event_id": eid, "link": link, "label": label}
 
 
+_BOOKINGS_LOCK = threading.Lock()
+
+
 def _remember(rec: dict) -> None:
-    items: list[dict] = []
-    if BOOKINGS.exists():
-        try:
-            items = json.loads(BOOKINGS.read_text("utf-8"))
-        except Exception:  # noqa: BLE001
-            items = []
-    items = [x for x in items if x.get("event_id") != rec["event_id"]]
-    items.append(rec)
-    BOOKINGS.write_text(json.dumps(items[-30:], ensure_ascii=False, indent=1), "utf-8")
+    with _BOOKINGS_LOCK:
+        items: list[dict] = []
+        if BOOKINGS.exists():
+            try:
+                items = json.loads(BOOKINGS.read_text("utf-8"))
+            except Exception:  # noqa: BLE001
+                items = []
+        items = [x for x in items if x.get("event_id") != rec["event_id"]]
+        items.append(rec)
+        BOOKINGS.write_text(json.dumps(items[-30:], ensure_ascii=False, indent=1), "utf-8")
 
 
 def sync(days: int = 45) -> list[dict]:
