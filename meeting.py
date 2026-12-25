@@ -1107,10 +1107,8 @@ def _proactive_user_token(fs) -> str | None:
     return fs.user_token()
 
 
-# 复盘 12-20 (+4.75s) & 12-21 (+5.20s) 两次实战：飞书 08:00 实际在 +4.3s~+5.5s 开闸；
-# 前段稀疏防 [190004] 限流，中段 4.3~6.2s 密铺预建，并与 MomobitCli (3.8/5.2/6.8s) 精准交错
-_RACE_EARLY_OFFSETS = (0.020, 0.800, 2.000, 3.300, 4.300, 4.850, 5.450, 6.200)
-_RACE_JIT_OFFSETS = (7.5, 9.0, 11.5, 15.0, 20.0, 28.0, 38.0)
+_RACE_EARLY_OFFSETS = (0.020, 0.800, 2.000, 4.300, 5.450, 6.200)
+_RACE_JIT_OFFSETS = (7.5, 12.0, 20.0, 38.0)
 
 
 def _race_wave_name(w: int) -> str:
